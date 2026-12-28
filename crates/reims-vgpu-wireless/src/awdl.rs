@@ -289,8 +289,9 @@ impl Files {
     #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn go(&self, now: Instant) -> bool {
         let went = *self.0.lock();
-        let since = went.and_then(|went| now.checked_duration_since(went));
-        since.is_some_and(|since| since < IDLE)
+        // The station can take its time before the link notes a packet on another thread.
+        // Such a packet is the freshest of all.
+        went.is_some_and(|went| now.saturating_duration_since(went) < IDLE)
     }
 }
 
@@ -576,6 +577,10 @@ impl State {
 
     /// Ends the link, and says nothing of it to the guest.
     fn off(&mut self) {
+        if let Power::On { end, .. } = &mut self.power {
+            end.waits_no_more();
+        }
+        self.ready();
         self.log_counts();
         for (all, n) in self.before.iter_mut().zip(self.said) {
             *all = all.saturating_add(n);

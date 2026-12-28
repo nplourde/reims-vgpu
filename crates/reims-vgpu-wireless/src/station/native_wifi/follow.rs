@@ -89,6 +89,8 @@ struct Joining {
     ending: bool,
     /// Why a try of it failed.
     reason: u32,
+    /// Why the network was not joined by WPA2, where this is the second join of it, by WPA3.
+    by_wpa2: Option<JoinFailure>,
 }
 
 impl Joining {
@@ -102,6 +104,11 @@ impl Joining {
     /// Whether it is tried with the key of the user's profile, and the guest has one of its own.
     fn by_another_key(&self) -> bool {
         matches!(self.way, Way::Saved(_)) && !matches!(self.join.key, Key::None)
+    }
+
+    /// Whether it is tried by a new profile for WPA2, of a network that has WPA3 too.
+    fn has_wpa3_left(&self) -> bool {
+        matches!(self.way, Way::New(_)) && self.join.security == Security::Wpa2Wpa3
     }
 }
 
@@ -565,7 +572,8 @@ impl Follower {
         match doing {
             Some((_, Doing::Join)) => {
                 if let Some(joining) = self.join.take() {
-                    self.refuse(unmade(code), joining.over, now);
+                    let failure = self.for_the_guest(&joining, unmade(code));
+                    self.refuse(failure, joining.over, now);
                 }
             }
             Some((_, Doing::Back)) => {
@@ -648,7 +656,8 @@ impl Follower {
             return;
         }
         if up && joining.ending {
-            // It came about after all, as its end was on the way.
+            // It came about after all, as its end was on the way: no key was wrong.
+            joining.by_wpa2 = None;
             self.fail(JoinFailure::Timeout, now);
             self.ended = None;
             if self.back.is_none() {
@@ -678,15 +687,24 @@ impl Follower {
             self.ended = None;
             return;
         }
-        // The user's profile may hold a key that is not the network's any more.
-        let other = joining.by_another_key();
-        let joining = self.join.take_if(|_| other && failure == JoinFailure::Key);
-        let made = match joining {
-            Some(Joining { join, due, .. }) => self.make(join, due, false, now),
+        // The user's profile may hold a key that is not the network's any more. And a network of
+        // both may take the guest's password by WPA3 where it does not by WPA2.
+        let other = joining.by_another_key() && failure == JoinFailure::Key;
+        let by_wpa3 =
+            joining.has_wpa3_left() && matches!(failure, JoinFailure::Key | JoinFailure::Security);
+        let made = match self.join.take_if(|_| other || by_wpa3) {
+            Some(Joining { join, due, .. }) => {
+                let by_wpa2 = by_wpa3.then_some(failure);
+                let made = self.make(join, due, false, by_wpa2, now);
+                made.map_err(|failure| by_wpa2.unwrap_or(failure))
+            }
             None => Err(failure),
         };
         if let Err(failure) = made {
-            self.join = None;
+            let failure = match self.join.take() {
+                Some(joining) => self.for_the_guest(&joining, failure),
+                None => failure,
+            };
             self.misses = Some(now + HEARD_FOR);
             self.report(Report::JoinFailed(failure));
             self.back(now);
@@ -855,7 +873,7 @@ impl Follower {
         let found = saved.find(fits);
         self.stale = stale;
         let Some((profile, _)) = found else {
-            return self.make(join, due, running, now);
+            return self.make(join, due, running, None, now);
         };
         self.act(Act::By(profile.clone()), Doing::Join)?;
         self.join = Some(Joining {
@@ -866,6 +884,7 @@ impl Follower {
             started: false,
             ending: false,
             reason: SUCCESS,
+            by_wpa2: None,
         });
         Ok(())
     }
@@ -888,12 +907,14 @@ impl Follower {
         saved
     }
 
-    /// Joins by a new profile with the guest's key.
+    /// Joins by a new profile with the guest's key: of a network that has WPA2 and WPA3 by WPA2, and
+    /// by WPA3 where it was not joined `by_wpa2` for this reason.
     fn make(
         &mut self,
         mut join: Join,
         due: Instant,
         over: bool,
+        by_wpa2: Option<JoinFailure>,
         now: Instant,
     ) -> Result<(), JoinFailure> {
         let points = self.points(now).unwrap_or_default();
@@ -924,7 +945,7 @@ impl Follower {
         let six = |network: &Network| network.band == Band::Six;
         let six = named.iter().any(|heard| six(&heard.network))
             || self.kept.of(&join.name, self.on()).any(six);
-        if six && join.security == Security::Wpa2Wpa3 {
+        if (six || by_wpa2.is_some()) && join.security == Security::Wpa2Wpa3 {
             join.security = Security::Wpa3;
         }
         let taken = self
@@ -947,6 +968,7 @@ impl Follower {
             started: false,
             ending: false,
             reason: SUCCESS,
+            by_wpa2,
         });
         Ok(())
     }
@@ -970,7 +992,8 @@ impl Follower {
     }
 
     /// `failure` as the guest is to hear it. A key that was the user's profile's, and refused as the
-    /// join's time was over, says nothing of the guest's own.
+    /// join's time was over, says nothing of the guest's own. And what WPA2 failed for stands where
+    /// WPA3 failed too, which this radio may not have: a password that was wrong is told as wrong.
     fn for_the_guest(&mut self, joining: &Joining, failure: JoinFailure) -> JoinFailure {
         match &joining.way {
             Way::Saved(profile) if failure == JoinFailure::Key && joining.by_another_key() => {
@@ -979,6 +1002,7 @@ impl Follower {
                 }
                 JoinFailure::Timeout
             }
+            Way::New(_) if failure != JoinFailure::Key => joining.by_wpa2.unwrap_or(failure),
             _ => failure,
         }
     }

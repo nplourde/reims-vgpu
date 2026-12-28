@@ -201,13 +201,15 @@ impl HttpRange {
             len: 0,
             cache: Mutex::default(),
         };
-        let (_, total) = s.get(0, 0).with_context(|| format!("reach {url}"))?;
+        let (_, total) = s.get(0, 0, true).with_context(|| format!("reach {url}"))?;
         s.len = total;
         Ok(s)
     }
 
-    /// Bytes `a..=b` of the file, and the file's length.
-    fn get(&self, a: u64, b: u64) -> Result<(Vec<u8>, u64)> {
+    /// Bytes `a..=b` of the file, and the file's length. A request that fails is made four times
+    /// in all, over 14 s, which a connection that comes back is given; but the first one of a file,
+    /// `opening` it, is made once where no route leads out ([`crate::net::no_route`]).
+    fn get(&self, a: u64, b: u64, opening: bool) -> Result<(Vec<u8>, u64)> {
         let mut last = None;
         for attempt in 0..4 {
             if attempt > 0 {
@@ -222,6 +224,9 @@ impl HttpRange {
                     continue;
                 }
                 Ok((_, r)) => r,
+                Err(e) if opening && crate::net::no_route() => {
+                    return Err(e.context("this computer has no network connection"));
+                }
                 Err(e) => {
                     last = Some(e);
                     continue;
@@ -276,7 +281,7 @@ impl HttpRange {
         let a = index * BLOCK;
         let b = (a + BLOCK).min(self.len) - 1;
         let (data, _) = self
-            .get(a, b)
+            .get(a, b, false)
             .map_err(|e| io::Error::other(format!("{e:#}")))?;
         let mut c = self.cache.lock().unwrap();
         if c.blocks.len() >= CACHED
@@ -399,6 +404,31 @@ mod tests {
         let short = HttpRange::open_with(&s.url("/short"), Client::local()).unwrap();
         let e = short.read_at(5, &mut buf).unwrap_err().to_string();
         assert!(e.contains("answered bytes 0-1048574 for 0-1048575"), "{e}");
+    }
+
+    /// With no route out, a file's first request is its only one: no other try is waited for.
+    #[test]
+    fn a_file_opened_with_no_network_fails_at_once() {
+        crate::net::NO_ROUTE_HERE.set(Some(true));
+        // Each try's connection is closed unanswered, and counted.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = tries.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(s);
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/a.ipsw");
+        let e = HttpRange::open_with(&url, Client::local()).err().unwrap();
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1, "{e:#}");
+        let said = format!("{e:#}");
+        assert!(
+            said.contains("this computer has no network connection"),
+            "{said}"
+        );
     }
 
     #[test]

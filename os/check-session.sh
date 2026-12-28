@@ -106,6 +106,17 @@ check "sway takes the configuration" test "$rc" == 0
 check "sway reports nothing in it" \
     bash -c "! grep -E 'Error|error on line|Warning on line|\[ERROR\]' '$out/config.log'"
 
+# Each program that a key of sway's configuration runs is there: in the session as installed above,
+# or, as this container goes without the reimsos package's drivers and network, named among the
+# packages it brings.
+brought=$(LC_ALL=C pacman -Si reimsos/reimsos | sed -n 's/^Depends On *: //p')
+while read -r program; do
+    # shellcheck disable=SC2016 # the inner shell's
+    check "a key's $program is installed" \
+        bash -c 'command -v "$1" > /dev/null || grep -qwF -- "$1" <<< "$2"' _ "$program" "$brought"
+done < <(sed -nE "s/^[^#]*bindsym .* exec +(--no-startup-id +)?'?([^ '$]+).*/\\2/p" \
+    /etc/sway/config /etc/sway/config.d/*.conf | sort -u)
+
 # The keyboard as the installer sets it, and sway started as ly does, after /etc/profile.
 install -d /etc/X11/xorg.conf.d
 cat > /etc/X11/xorg.conf.d/00-keyboard.conf << 'EOF'
@@ -273,6 +284,21 @@ check "sway has one bar" test "$(as swaymsg -t get_bar_config | jq length)" == 1
 for key in Windows+Enter Windows+D Windows+Shift+Q Windows+Shift+E; do
     check "the bar names $key" grep -qF "$key: " <<< "$line"
 done
+
+# On a screen narrower than its texts the hints give way, rather than run on over the clock and
+# past the screen's end. A battery and a network's long name make a laptop's screen as narrow.
+back=$(sed -n '/window#waybar {/,/}/s/^ *background: #\([0-9a-f]\{6\}\);$/\1/p' /usr/lib/reimsos/waybar.css)
+ends_clean() {
+    local w
+    for w in 800 790 780; do
+        as swaymsg output HEADLESS-1 resolution "${w}x600" > /dev/null
+        sleep 2
+        [[ $(as grim -t ppm -g "$((w - 4)),0 4x26" - | tail -c $((4 * 26 * 3)) |
+            od -An -v -tx1 -w3 | tr -d ' ' | sort -u) == "$back" ]] || return 1
+    done
+}
+check "the bar's texts end before a narrow screen does" ends_clean
+picture 9-narrow
 
 as swaymsg exit > /dev/null 2>&1 || true
 

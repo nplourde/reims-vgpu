@@ -649,12 +649,17 @@ void ageTimerFired(thread_call_param_t, thread_call_param_t)
 	thread_call_enter(releaseCall);
 }
 
+// How many blocks kept for each reason are logged (finishRelease); the releases line counts all.
+constexpr UInt32 kKeptLogged = 16;
+
 // A release done with: answered OK, the block goes out again; refused, or never posted, it is
-// kept until a context close posts it again (rgfxBlockReleased). A release not answered in time
-// never comes here before its answer (retireReleases).
+// kept until a context close posts it again (rgfxBlockReleased); with the GPU lost, for good, its
+// pages wired (rgfxBlockLost). A release not answered in time never comes here before its answer
+// (retireReleases).
 void finishRelease(const RgfxReleaseEntry &e, bool answered)
 {
 	const bool ok = answered && e.status == RGFX_STATUS_OK;
+	const bool lost = answered && e.status == RGFX_STATUS_LOST;
 	IOLockLock(contextLock);
 	// Answered OK, a cached block's pages hold its cache: its surface's locks go on, and its
 	// surface and the surface's wire are let go, before the block can be anyone else's. A kept
@@ -662,9 +667,11 @@ void finishRelease(const RgfxReleaseEntry &e, bool answered)
 	// copies the cache into the pages at that release's answer. Only while the block is still
 	// this release's, as it is until this answer (rgfxBlockFreeOwner keeps a releasing block past
 	// its owner's close), and not another block's at its offset, whose own release holds its
-	// surface. What it held goes out of the lock.
+	// surface. What it held goes out of the lock. With the GPU lost no copy of the cache comes, and
+	// no release posted again brings one, so the locks, and a new block of the surface, go on too,
+	// over what the pages hold: they would wait for good.
 	RgfxReleasedSurface gone = {};
-	if (ok && rgfxBlockReleasingAt(blockTable, e.offset, e.serial))
+	if ((ok || lost) && rgfxBlockReleasingAt(blockTable, e.offset, e.serial))
 		rgfxSurfaceCacheReleased(e.offset, &gone);
 	if (e.flags & RGFX_BLOCK_RELEASE_NO_CLIENT) {
 		dormantStats.unread++;
@@ -677,7 +684,10 @@ void finishRelease(const RgfxReleaseEntry &e, bool answered)
 		dormantStats.changes++;
 	}
 	void *wired = nullptr;
-	rgfxBlockReleased(blockTable, e.offset, e.serial, ok, &wired);
+	if (!lost)
+		rgfxBlockReleased(blockTable, e.offset, e.serial, ok, &wired);
+	else if (rgfxBlockLost(blockTable, e.offset, e.serial, gone.wired ? gone.wire : nullptr))
+		gone.wire = nullptr;
 	rgfxLatencyAdd(releaseStats.latency, nanosSince(e.freedAt, mach_absolute_time()));
 	releaseStats.kept += !ok;
 	// The release of a block let go for its age that copies is done with, answered or not: the
@@ -694,10 +704,14 @@ void finishRelease(const RgfxReleaseEntry &e, bool answered)
 	// and let go of its surface, out of the lock.
 	rgfxSurfaceCacheLetGo(gone);
 	unwire(wired);
-	if (!ok)
+	// The first of each kind: with the GPU lost, every block let go of is kept.
+	static char said;
+	const char *why = lost       ? "the device's GPU is lost and may still write it"
+	                  : answered ? "the device refused its release"
+	                             : "its release was not posted";
+	if (!ok && rgfxFirstCalls(&said, lost ? 2 : answered, kKeptLogged))
 		IOLog("RgfxAccelerator: context %u's block 0x%llx (0x%llx bytes) is kept: %s\n",
-		      e.context, e.offset, e.size,
-		      answered ? "the device refused its release" : "its release was not posted");
+		      e.context, e.offset, e.size, why);
 }
 
 // Retires every release answered. One waiting past kReleaseAnswerMs is logged, once, and stays in
@@ -1054,19 +1068,20 @@ bool RgfxAccelerator::startContexts()
 		ageTimer = aging;
 		state.combinedRegion = combined;
 		__atomic_store_n(&releaseLock, rlock, __ATOMIC_RELEASE);
-		const UInt32 features = readRegister(RGFX_REG_FEATURES_LO);
+		featureCopy.keep(readFeatureWord());
+		const uint64_t features = featureWord();
 		surfacePages = (features & RGFX_FEATURE_SURFACE_PAGES) != 0;
 		surfaceHoldTaken =
 		    (readRegister(RGFX_REG_DRIVER_FEATURES_EXT) & RGFX_FEATURE_EXT_SURFACE_HOLD) != 0;
 #if RGFX_GUEST_ARM64
-		pages16k = (featureWord() & RGFX_FEATURE_PAGES_16K) != 0;
+		pages16k = (features & RGFX_FEATURE_PAGES_16K) != 0;
 #endif
 		surfaceCache = surfacePages && (features & RGFX_FEATURE_SURFACE_CACHE) != 0;
-		cacheEvery = surfaceCache && (featureWord() & RGFX_FEATURE_SURFACE_CACHE_EVERY) != 0;
+		cacheEvery = surfaceCache && (features & RGFX_FEATURE_SURFACE_CACHE_EVERY) != 0;
 		rgfxSurfaceCacheSetGrows(cacheEvery);
 		// Deferred blocks where the kext took the feature, and no mapper device maps the surfaces'
 		// pages.
-		if (surfaceCache && (featureWord() & RGFX_FEATURE_SURFACE_DEFERRED)) {
+		if (surfaceCache && (features & RGFX_FEATURE_SURFACE_DEFERRED)) {
 			OSDictionary *matching = IOService::serviceMatching(kSurfaceMapperService);
 			IOService *mapper = matching ? IOService::copyMatchingService(matching) : nullptr;
 			OSSafeReleaseNULL(matching);
@@ -1075,7 +1090,7 @@ bool RgfxAccelerator::startContexts()
 				    (static_cast<UInt64>(readRegister(RGFX_REG_DEFERRED_BUDGET_HI)) << 32) |
 				    readRegister(RGFX_REG_DEFERRED_BUDGET_LO);
 				deferCarries = deferredBudget != 0 &&
-				               (featureWord() & RGFX_FEATURE_SURFACE_DEFERRED_CARRY) != 0;
+				               (features & RGFX_FEATURE_SURFACE_DEFERRED_CARRY) != 0;
 			} else
 				IOLog("RgfxAccelerator: the guest's IOSurfaces have a mapper device (%s): no "
 				      "block is deferred\n",
@@ -1108,7 +1123,7 @@ bool RgfxAccelerator::startContexts()
 		contextUnits = rgfxContextUnitsFor(maxBufferLength);
 		// The doorbell pages, where the kext took them and BAR 4 is mapped: every context rings
 		// through the kext's doorbell call otherwise, as before the pages.
-		if (featureWord() & RGFX_FEATURE_DOORBELL_PAGES) {
+		if (features & RGFX_FEATURE_DOORBELL_PAGES) {
 			IODeviceMemory *bar = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress4);
 			IOMemoryMap *map = bar && bar->getLength() >= RGFX_DOORBELLS_SIZE
 			                       ? pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress4)
@@ -1126,6 +1141,11 @@ bool RgfxAccelerator::startContexts()
 				                                                                 : "not mapped");
 		}
 		keepZeroMaps(region);
+		// The state's thread calls, and the control function of every surface's device cache
+		// (RgfxAcceleratorLocks.cpp), reach this accelerator by pointer, for the kernel's life as
+		// the state: so it is kept as long, past a stop that leaves surfaces behind (a device
+		// taken away, its drivers stopped and their clients gone).
+		retain();
 		__atomic_store_n(&contextLock, lock, __ATOMIC_RELEASE);
 		IOLog("RgfxAccelerator: blocks 0x%llx-0x%llx, %u contexts of %u GiB of GPU addresses "
 		      "(maxBufferLength %llu MiB), surfaces %s, deferred blocks' budget %llu MiB; "
@@ -1342,17 +1362,20 @@ IOReturn RgfxAccelerator::givePoolBlock(UInt32 context, UInt64 offset, UInt64 le
 	return tell(RGFX_CMD_POOL_GIVE, give);
 }
 
-IOReturn RgfxAccelerator::takePrivateBlock(UInt32 context, UInt64 length, UInt64 *gpuAddress,
-                                           UInt64 *blockLength)
+IOReturn RgfxAccelerator::takePrivateBlock(UInt32 context, UInt64 length, UInt32 holds,
+                                           UInt64 *gpuAddress, UInt64 *blockLength,
+                                           UInt32 *mixes)
 {
 	*gpuAddress = 0;
 	*blockLength = 0;
+	*mixes = 0;
 	if (!(featureWord() & RGFX_FEATURE_PRIVATE_BLOCKS))
 		return kIOReturnUnsupported;
 	if (!rgfxPrivateTakeLength(length))
 		return kIOReturnBadArgument;
 	RgfxPrivateTake take = {};
 	take.context = context;
+	take.holds = holds;
 	take.length = length;
 	RgfxPrivateBlock answer = {};
 	UInt32 answered = 0;
@@ -1390,6 +1413,7 @@ IOReturn RgfxAccelerator::takePrivateBlock(UInt32 context, UInt64 length, UInt64
 	}
 	*gpuAddress = answer.gpu_address;
 	*blockLength = answer.length;
+	*mixes = answer.mixes;
 	return kIOReturnSuccess;
 }
 
@@ -3567,7 +3591,8 @@ IOReturn RgfxAccelerator::pagesBlock(RgfxAcceleratorUserClient *client, UInt32 c
 		md->release();
 		return kIOReturnNotPermitted;
 	}
-	return pagesBlockOver(client, context, md, range.length, md, offset, size, wiring.flags,
+	return pagesBlockOver(client, context, md, range.length, md, offset, size,
+	                      rgfxPagesFlagsSent(wiring.flags, client->isWindowServer(), featureExt()),
 	                      gpuAddress, writableMake);
 }
 
@@ -3686,7 +3711,8 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 			own->release();
 	}
 	UInt64 viewAddress = 0;
-	IOReturn r = written ? postPages(context, at, bytes, at, length, count, flags, nullptr,
+	UInt32 status = RGFX_STATUS_OK;
+	IOReturn r = written ? postPages(context, at, bytes, at, length, count, flags, &status,
 	                                 nullptr, &viewAddress)
 	                     : kIOReturnUnsupported;
 	// The device has no view of a block it never heard of, or refused: the block goes back as if
@@ -3701,7 +3727,7 @@ IOReturn RgfxAccelerator::pagesBlockOver(RgfxAcceleratorUserClient *client, UInt
 		}
 		IOLockUnlock(contextLock);
 		unwire(dropped);
-		return kIOReturnUnsupported;
+		return status == RGFX_STATUS_NO_MEMORY ? kIOReturnCannotWire : kIOReturnUnsupported;
 	}
 	if (r == kIOReturnSuccess)
 		r = tellBlock(RGFX_CMD_BLOCK_GRANT, context, at, bytes);

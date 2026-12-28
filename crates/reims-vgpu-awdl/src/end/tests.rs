@@ -468,6 +468,68 @@ fn a_caller_that_sleeps_until_told_sends_as_much_as_one_that_asks_all_the_time()
     assert!(turns < 300, "{turns}");
 }
 
+/// When a packet that waits since 30 TU goes to the peer, there in `slots` of a round that began
+/// `off` after ours, for a caller that comes back when it is told or, if it doesn't sleep, all the
+/// time. `says` is when the peer is heard once more, with a round that began `then` after ours.
+fn goes_at(slots: Slots, off: i64, says: Option<(u64, i64)>, sleeps: bool) -> Option<u64> {
+    let zero = |off: i64| (ROUND * 100).checked_add_signed(off).unwrap();
+    let start = zero(0);
+    let mut end = End::new(ME, ALL, start);
+    let mut now = start + 30 * TU;
+    end.heard(&peer_says(slots, zero(off), now), now, true, None);
+    end.packet(PEER, &[0x60; 90], now).unwrap();
+    let mut says = says.map(|(at, then)| (start + at, zero(then)));
+    while now < start + 2 * ROUND {
+        if let Some((at, zero)) = says
+            && now >= at
+        {
+            // A node that is far from where it was is believed the second time.
+            for _ in 0..2 {
+                end.heard(&peer_says(slots, zero, now), now, true, None);
+            }
+            says = None;
+        }
+        while end.next_event(now).is_some() {}
+        if end.next_frame(now).is_some() {
+            return Some(now - start);
+        }
+        let next = if sleeps {
+            let next = end.wakes_at(now);
+            assert!(next > now, "it would not sleep at {now}");
+            next
+        } else {
+            now + 16
+        };
+        now = says.map_or(next, |(at, _)| next.min(at));
+    }
+    None
+}
+
+#[test]
+fn a_caller_that_sleeps_until_told_meets_a_node_by_that_node_s_own_time() {
+    const OFF: i64 = 2 * TU as i64;
+    let eight = 8 * SLOT + GUARD;
+    // Two TU after ours: at our own guard the node is not yet past its own, and it is gone by the
+    // time our next slot is.
+    let at = goes_at(Slots(1 << 8), OFF, None, true);
+    assert_eq!(at, Some(eight + 2 * TU));
+    for slots in [1 << 8, 0b11 << 8, 1 << 15 | 1, 0b101 << 6] {
+        for off in [-30_000, -OFF, -1, 0, 1, 1000, OFF, 30_000, 60_000] {
+            let slots = Slots(slots);
+            let (asleep, awake) = [true, false].map(|s| goes_at(slots, off, None, s)).into();
+            let (asleep, awake) = (asleep.unwrap(), awake.unwrap());
+            assert!(
+                (awake - 16..=awake).contains(&asleep),
+                "{slots:?} {off}: {asleep}, not {awake}"
+            );
+        }
+    }
+    // The node's time is another while the packet waits.
+    let says = Some((200 * TU, OFF));
+    let at = goes_at(Slots(1 << 8), 20_000, says, true);
+    assert_eq!(at, Some(eight + 2 * TU));
+}
+
 #[test]
 fn a_caller_with_nothing_to_do_now_sleeps() {
     // A radio that is elsewhere in the first slots, and a caller that takes no events.
@@ -989,4 +1051,156 @@ fn a_stream_with_one_packet_at_a_time_does_not_shut_out_another() {
     }
     let part = had[0] * 100 / (had[0] + had[1]);
     assert!((35..=55).contains(&part), "{had:?}");
+}
+
+/// As while the host joins a network, which takes the radio off the card for a moment.
+#[test]
+fn a_radio_on_no_slot_sends_nothing_and_loses_nothing() {
+    let mut end = End::new(ME, ALL, 0);
+    end.heard(&peer_says(Slots::ALL, 0, 0), 0, true, None);
+    let mut own = Vec::new();
+    element::add(&mut own, element::VERSION, &[0x34, 1]);
+    end.periodic(PERIODIC, &own, 110, 0).unwrap();
+    for n in 0..20_u8 {
+        end.packet(PEER, &[0x60 | (n % 4); 1400], GUARD).unwrap();
+    }
+    let given: Vec<_> = std::iter::from_fn(|| end.next_frame(GUARD)).collect();
+    assert_eq!(given.len(), MOST_WITH_RADIO);
+    end.serve(Served {
+        channel: 6,
+        slots: Slots::default(),
+    });
+    for send in given {
+        end.sent(send.number, false, 2 * GUARD);
+    }
+    let mut now = 2 * GUARD;
+    while now < ROUND / 2 {
+        assert_eq!(end.next_frame(now), None, "{now}");
+        events(&mut end, now);
+        let wakes = end.wakes_at(now);
+        assert!(wakes > now, "{now}");
+        now = wakes;
+    }
+    end.serve(ALL);
+    let sent = sends(&mut end, &mut now, ROUND);
+    let data = sent.iter().filter(|(_, s)| s.one.is_some());
+    assert_eq!(data.count(), 20);
+    assert_eq!(end.counts().late + end.counts().unheard, 0);
+}
+
+#[test]
+fn the_second_packet_of_a_connection_waits_for_the_answer_to_the_first() {
+    let known = || {
+        let mut end = End::new(ME, ALL, 0);
+        end.heard(&peer_says(Slots::ALL, 0, 2), 2, true, None);
+        events(&mut end, 2);
+        end
+    };
+    let mut number = 0;
+    let mut data = |to, packet: &[u8]| {
+        number += 1;
+        frame::write_data(to, PEER, number, packet)
+    };
+    let given = |end: &mut End, now| -> Vec<Vec<u8>> {
+        let packet = |e| match e {
+            Event::Packet { packet, .. } => Some(packet),
+            _ => None,
+        };
+        events(end, now).into_iter().filter_map(packet).collect()
+    };
+    let none = Vec::<Vec<u8>>::new();
+    let answers = |carries, port: u16| {
+        let mut p = packet_of(carries, 0, 100, 0);
+        p[42..44].copy_from_slice(&port.to_be_bytes());
+        p
+    };
+    let packets: Vec<_> = (0..5).map(|n| packet_of(UDP, 5_000, 1_200, n)).collect();
+    let other = packet_of(UDP, 6_000, 1_200, 0);
+
+    // Three at once: the first alone goes to the guest, and what is of another connection. The rest
+    // go once the guest answers this one, in their order, and nothing waits after that.
+    let mut end = known();
+    for packet in packets.iter().take(3).chain([&other]) {
+        end.heard(&data(ME, packet), 1_000, true, None);
+    }
+    assert_eq!(given(&mut end, 1_010), [packets[0].clone(), other.clone()]);
+    end.packet(PEER, &answers(UDP, 7_000), 2_000).unwrap();
+    end.packet(PEER, &answers(TCP, 5_000), 2_000).unwrap();
+    assert_eq!(given(&mut end, 2_000), none);
+    end.packet(PEER, &answers(UDP, 5_000), 3_000).unwrap();
+    end.heard(&data(ME, &packets[3]), 3_000, true, None);
+    assert_eq!(given(&mut end, 3_000), packets[1..4]);
+    // But where it was silent for long.
+    end.heard(&peer_says(Slots::ALL, 0, 3), 30_000 + KNOWN_FOR, true, None);
+    for packet in &packets[3..] {
+        end.heard(&data(ME, packet), 30_000 + KNOWN_FOR, true, None);
+    }
+    assert_eq!(given(&mut end, 30_000 + KNOWN_FOR), packets[3..4]);
+
+    // A guest that doesn't answer gets them a while later, and its caller is told when.
+    let mut end = known();
+    for packet in &packets {
+        end.heard(&data(ME, packet), 1_000, true, None);
+    }
+    assert_eq!(given(&mut end, 1_010), packets[..1]);
+    let wakes = end.wakes_at(1_010);
+    assert!((1_010..=1_000 + ANSWERS).contains(&wakes), "{wakes}");
+    assert_eq!(given(&mut end, 999 + ANSWERS), none);
+    assert_eq!(given(&mut end, 1_000 + ANSWERS), packets[1..]);
+
+    // The guest's own connection is no new one, nor is a packet for a group, or one of none.
+    let mut end = known();
+    end.packet(PEER, &answers(UDP, 5_000), 500).unwrap();
+    for packet in &packets {
+        end.heard(&data(ME, packet), 1_000, true, None);
+    }
+    assert_eq!(given(&mut end, 1_000), packets);
+    let mut end = known();
+    let part = packet_of(44, 5_000, 1_200, 0);
+    for (to, packet) in [
+        (Address::ALL, &packets[0]),
+        (Address::ALL, &packets[1]),
+        (ME, &part),
+        (ME, &part),
+    ] {
+        end.heard(&data(to, packet), 1_000, true, None);
+    }
+    assert_eq!(given(&mut end, 1_000).len(), 4);
+
+    // The radio moves, or the link goes: they wait no longer.
+    for moves in [true, false] {
+        let mut end = known();
+        for packet in &packets {
+            end.heard(&data(ME, packet), 1_000, true, None);
+        }
+        if moves {
+            let channel = 149;
+            end.serve(Served { channel, ..ALL });
+        } else {
+            end.waits_no_more();
+        }
+        assert_eq!(given(&mut end, 1_100), packets);
+    }
+
+    // Nor where they are more than a first message.
+    let mut end = known();
+    let many: Vec<_> = (0..20).map(|n| packet_of(UDP, 5_000, 100, n)).collect();
+    for (at, packet) in many.iter().enumerate() {
+        end.heard(&data(ME, packet), 1_000, true, None);
+        let all = if at < MOST_BEHIND { 1 } else { at + 1 };
+        assert_eq!(end.events.len(), all, "{at}");
+    }
+    assert_eq!(given(&mut end, 1_000), many);
+
+    // New connections without end fill no memory.
+    let mut end = known();
+    for port in 0..1_000 {
+        for n in 0..3 {
+            let packet = packet_of(TCP, port, 100, n);
+            end.heard(&data(ME, &packet), 1_000, true, None);
+        }
+    }
+    assert_eq!((end.known.len(), end.new.len()), (MOST_KNOWN, MOST_KNOWN));
+    end.waits_no_more();
+    assert_eq!(end.events.len(), MOST_EVENTS);
 }

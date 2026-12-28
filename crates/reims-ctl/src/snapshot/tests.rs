@@ -1,6 +1,7 @@
 use super::*;
 use crate::testenv::{Env, qemu_img_for, run_qemu_img as run};
 use crate::vm::{Entry, HostDiskChoice, Registry, Vmapple};
+use reims_restore::sys::steps::Turns;
 use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 
@@ -37,7 +38,7 @@ pub(crate) fn raw_image(p: &Path, fill: u8) {
     use crate::os::FileExt;
     let f = std::fs::File::create(p).unwrap();
     f.write_all_at(&vec![fill; 2 * MIB as usize], 0).unwrap();
-    f.set_len(4 * MIB).unwrap();
+    reims_restore::sys::set_len(&f, 4 * MIB).unwrap();
 }
 
 /// Writes `fill` over the first 2 MiB of the qcow2 disk `disk`, through qemu-img, which keeps
@@ -106,7 +107,7 @@ pub(super) fn filled(fill: u8) -> Vec<u8> {
 /// An x86-64 VM `t` in the registry, on a qcow2 disk filled with `a` where `img` makes one, else
 /// on a raw one, with its OVMF variables and OpenCore image (any bytes: a snapshot reads none
 /// of them).
-pub(super) fn x86_vm(env: &Env, img: Option<&Path>) -> Vm {
+pub(crate) fn x86_vm(env: &Env, img: Option<&Path>) -> Vm {
     let dir = env.root.join("vms").join("t");
     std::fs::create_dir_all(&dir).unwrap();
     let mut c = crate::vm::tests::x86_64_config();
@@ -617,6 +618,252 @@ fn a_restore_cut_off_at_any_step_is_refused_until_run_again_which_finishes_it() 
     }
 }
 
+/// A VM with a snapshot and all that a restore of it puts back: a qcow2 disk, a raw one, its files,
+/// one it did not have then, and its settings.
+struct Whole {
+    env: Env,
+    img: PathBuf,
+    vm: Vm,
+    p: Parts,
+}
+
+impl Whole {
+    fn new(tag: &str, test: &str) -> Option<Whole> {
+        let env = Env::new(tag);
+        let img = qemu_img_for(&env, test)?;
+        let vm = x86_vm(&env, Some(&img));
+        raw_image(&vm.dir.join("data.img"), b'a');
+        let p = Parts {
+            disks: vec![
+                ("disk.qcow2".into(), ImageFormat::Qcow2),
+                ("data.img".into(), ImageFormat::Raw),
+            ],
+            files: vec![
+                "OVMF_VARS.fd".into(),
+                "opencore.qcow2".into(),
+                "later.bin".into(),
+            ],
+            left_out: Vec::new(),
+            memory: false,
+        };
+        Some(Whole { env, img, vm, p })
+    }
+
+    fn take(&self, name: &str) -> Result<Snapshot> {
+        let vm = Vm::load(&self.vm.dir)?;
+        take_parts(
+            &vm,
+            &self.p,
+            Some(name),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+    }
+
+    fn restore(&self, name: &str) -> Result<String> {
+        let vm = Vm::load(&self.vm.dir)?;
+        restore(&vm, name, &mut |_| {}, &AtomicBool::new(false))
+    }
+
+    /// Changes all that a snapshot keeps.
+    fn change(&self) {
+        let dir = &self.vm.dir;
+        write_qcow2(&self.img, &self.vm.disk(), b'b');
+        raw_image(&dir.join("data.img"), b'b');
+        std::fs::write(dir.join("OVMF_VARS.fd"), b"vars two").unwrap();
+        std::fs::write(dir.join("opencore.qcow2"), b"opencore two").unwrap();
+        std::fs::write(dir.join("later.bin"), b"later").unwrap();
+        let mut changed = Vm::load(dir).unwrap();
+        changed.config.cpus = 2;
+        changed.save().unwrap();
+    }
+
+    /// Each part of the VM, by whether it is as it was before [`Whole::change`].
+    fn parts(&self) -> Vec<(&'static str, Option<bool>)> {
+        let dir = &self.vm.dir;
+        let is = |now: Vec<u8>, a: &[u8], b: &[u8]| match now {
+            n if n == a => Some(true),
+            n if n == b => Some(false),
+            _ => None,
+        };
+        let read = |f: &str| std::fs::read(dir.join(f)).unwrap_or_default();
+        let disk = read_qcow2(&self.img, &self.vm.disk());
+        vec![
+            ("disk", is(disk, &filled(b'a'), &filled(b'b'))),
+            ("data", is(read("data.img"), &filled(b'a'), &filled(b'b'))),
+            ("vars", is(read("OVMF_VARS.fd"), b"vars one", b"vars two")),
+            (
+                "opencore",
+                is(read("opencore.qcow2"), b"opencore one", b"opencore two"),
+            ),
+            ("later", is(read("later.bin"), b"", b"later")),
+            (
+                "settings",
+                match Vm::load(dir).unwrap().config.cpus {
+                    4 => Some(true),
+                    2 => Some(false),
+                    _ => None,
+                },
+            ),
+        ]
+    }
+
+    /// Whether every part is as it was before [`Whole::change`], or, `then` false, after it.
+    fn all(&self, then: bool) -> bool {
+        self.parts().iter().all(|(_, is)| *is == Some(then))
+    }
+
+    /// What a restore left beside the VM's files or in its `snapshots`, but for the small files a
+    /// save that a dying host cut off leaves ([`crate::record::beside`]).
+    fn left(&self) -> Vec<String> {
+        let mut left = leftovers(&self.vm);
+        left.retain(|f| !f.ends_with(".tmp"));
+        left
+    }
+
+    /// Keeps the VM's directory, for [`Whole::back`].
+    fn keep(&self) {
+        copy_dir(&self.vm.dir, &self.env.root.join("kept"));
+    }
+
+    /// Puts the VM's directory back as it was kept.
+    fn back(&self) {
+        std::fs::remove_dir_all(&self.vm.dir).unwrap();
+        copy_dir(&self.env.root.join("kept"), &self.vm.dir);
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let (from, name) = (e.as_ref().unwrap().path(), e.unwrap().file_name());
+        if from.is_dir() {
+            copy_dir(&from, &to.join(name));
+        } else {
+            std::fs::copy(&from, to.join(name)).unwrap();
+        }
+    }
+}
+
+/// A restore of which one step is refused, or which is cut off at it, leaves the VM as it was, or
+/// says that it is to be run again; never a VM of which some is the snapshot's and some is not
+/// that would start so. The next restore ends whole, with nothing left beside the VM's files.
+fn a_restore_refused_or_cut_off_at_any_step_leaves_no_mix(turns: Turns) {
+    let Some(w) = Whole::new("snap-refused", "a_restore_refused_or_cut_off") else {
+        return;
+    };
+    w.take("s").unwrap();
+    w.change();
+    w.keep();
+    let mut bad = Vec::new();
+    let look = |answer: Result<String>, step: &str| {
+        let waits = cut_off(&w.vm).is_some();
+        if !waits && !w.all(answer.is_ok()) {
+            bad.push(format!("{step}: {answer:?}, and {:?}", w.parts()));
+        }
+        tidy(&w.vm, &w.p, &mut |_| {});
+        let left = w.left();
+        let again = w.restore("s");
+        let after = w.left();
+        let inside = tags(&w.vm.disk()).len();
+        if again.is_err()
+            || !w.all(true)
+            || inside != 1
+            || !after.is_empty()
+            || !(waits || left.is_empty())
+        {
+            let parts = w.parts();
+            bad.push(format!(
+                "{step}, run again: {again:?}, {parts:?}, {inside} inside, {left:?}, {after:?}"
+            ));
+        }
+        w.back();
+    };
+    let steps = turns.take(|turn| turn.run(|| w.restore("s")), look);
+    assert!(steps.len() * turns.of > 30, "{steps:#?}");
+    assert_eq!(bad, Vec::<String>::new());
+}
+crate::testenv::share_turns!(
+    a_restore_refused_or_cut_off_at_any_step_leaves_no_mix,
+    "copy vm.toml"
+);
+
+/// A take of which one step is refused, or which is cut off at it, changes nothing of the VM, and
+/// has the snapshot whole or not at all; the next take ends whole, and leaves nothing of the first.
+fn a_take_refused_or_cut_off_at_any_step_is_whole_or_not_there(turns: Turns) {
+    let Some(w) = Whole::new("snap-take-refused", "a_take_refused_or_cut_off") else {
+        return;
+    };
+    w.keep();
+    let mut bad = Vec::new();
+    let look = |answer: Result<Snapshot>, step: &str| {
+        let there = names(&w.vm) == ["s"];
+        if there != answer.is_ok() || !w.all(true) {
+            bad.push(format!("{step}: {answer:?}, and {:?}", w.parts()));
+        }
+        let next = w.take("next");
+        let (inside, after) = (tags(&w.vm.disk()).len(), w.left());
+        let listed = names(&w.vm).len();
+        if next.is_err() || inside != listed || !after.is_empty() {
+            bad.push(format!(
+                "{step}, then: {next:?}, {inside} inside, {after:?}"
+            ));
+        }
+        w.change();
+        for name in names(&w.vm) {
+            if let e @ Err(_) = w.restore(&name) {
+                bad.push(format!("{step}: a restore of {name}: {e:?}"));
+            } else if !w.all(true) {
+                bad.push(format!("{step}: a restore of {name}: {:?}", w.parts()));
+            }
+        }
+        w.back();
+    };
+    let steps = turns.take(|turn| turn.run(|| w.take("s")), look);
+    assert!(steps.len() * turns.of > 15, "{steps:#?}");
+    assert_eq!(bad, Vec::<String>::new());
+}
+crate::testenv::share_turns!(a_take_refused_or_cut_off_at_any_step_is_whole_or_not_there);
+
+/// A delete of which one step is refused, or which is cut off at it, keeps the snapshot whole or
+/// takes it off the list, for good; the next one before a start frees what is left of it, and the
+/// VM and its other snapshot stay as they are.
+fn a_delete_refused_or_cut_off_at_any_step_keeps_the_snapshot_or_ends(turns: Turns) {
+    let Some(w) = Whole::new("snap-delete-refused", "a_delete_refused_or_cut_off") else {
+        return;
+    };
+    w.take("s").unwrap();
+    w.take("other").unwrap();
+    w.change();
+    w.keep();
+    let mut bad = Vec::new();
+    let delete = || delete(&Vm::load(&w.vm.dir)?, "s", &mut |_| {});
+    let look = |answer: Result<String>, step: &str| {
+        finish_deletes(&w.vm, &mut |_| {});
+        let listed = names(&w.vm);
+        let (inside, after) = (tags(&w.vm.disk()).len(), w.left());
+        let gone = !listed.iter().any(|n| n == "s");
+        if (answer.is_ok() && !gone) || inside != listed.len() || !after.is_empty() || !w.all(false)
+        {
+            bad.push(format!(
+                "{step}: {answer:?}, {listed:?}, {inside} inside, {after:?}"
+            ));
+        }
+        for name in listed {
+            if let e @ Err(_) = w.restore(&name) {
+                bad.push(format!("{step}: a restore of {name}: {e:?}"));
+            } else if !w.all(true) {
+                bad.push(format!("{step}: a restore of {name}: {:?}", w.parts()));
+            }
+        }
+        w.back();
+    };
+    let steps = turns.take(|turn| turn.run(delete), look);
+    assert!(steps.len() * turns.of > 2, "{steps:#?}");
+    assert_eq!(bad, Vec::<String>::new());
+}
+crate::testenv::share_turns!(a_delete_refused_or_cut_off_at_any_step_keeps_the_snapshot_or_ends);
+
 /// Marks one cluster past the end of the qcow2 image at `disk` as in use, which no table refers
 /// to: what qemu-img leaves where it is cut off between raising a refcount and writing the table
 /// that refers to the cluster.
@@ -636,7 +883,7 @@ fn leak_a_cluster(disk: &Path) {
     let block = u64::from_be_bytes(e);
     let index = f.metadata().unwrap().len().div_ceil(cluster);
     assert!(index < cluster / bytes, "past the first refcount block");
-    f.set_len((index + 1) * cluster).unwrap();
+    reims_restore::sys::set_len(&f, (index + 1) * cluster).unwrap();
     let mut one = vec![0u8; bytes as usize];
     *one.last_mut().unwrap() = 1;
     f.write_all_at(&one, block + index * bytes).unwrap();
@@ -873,8 +1120,8 @@ fn a_raw_disk_where_no_reflink_is_made_is_copied_in_full_or_refused() {
         use crate::os::FileExt;
         let f = std::fs::File::create(p).unwrap();
         f.write_all_at(&vec![7u8; 3 * MIB as usize], 0).unwrap();
+        reims_restore::sys::set_len(&f, 64 * MIB).unwrap();
         f.write_all_at(b"tail", 60 * MIB).unwrap();
-        f.set_len(64 * MIB).unwrap();
     }
     let none = |_: &Path, _: &Path| -> std::result::Result<(), String> {
         Err("tmpfs makes no reflinks".to_string())
@@ -991,6 +1238,39 @@ fn an_arm64_vm_s_snapshot_keeps_its_auxiliary_storage() {
     assert_eq!(leftovers(&vm), Vec::<String>::new());
 }
 
+/// An arm64 VM's qcow2 disk is kept inside itself, as an x86-64 VM's is, and goes back with the
+/// small files.
+#[test]
+fn an_arm64_vms_qcow2_disk_goes_back_to_its_snapshot() {
+    let env = Env::new("snap-arm64-qcow2");
+    let Some(img) = qemu_img_for(&env, "an_arm64_vms_qcow2_disk_goes_back") else {
+        return;
+    };
+    let mut vm = arm64_vm(&env);
+    let raw = vm.disk();
+    vm.config.disk = "disk.qcow2".into();
+    vm.config.disk_format = ImageFormat::Qcow2;
+    let args = ["convert", "-f", "raw", "-O", "qcow2"].map(std::ffi::OsStr::new);
+    let disk = vm.disk();
+    run(
+        &img,
+        &[&args[..], &[raw.as_os_str(), disk.as_os_str()]].concat(),
+    );
+    vm.save().unwrap();
+    let before = read_qcow2(&img, &disk);
+    std::fs::write(vm.aux_trimmed(), b"nvram one").unwrap();
+    let cancel = AtomicBool::new(false);
+    let kept = take(&vm, Some("one"), &mut |_| {}, &cancel).unwrap();
+    assert_eq!(kept.disks[0].how, How::Internal);
+    write_qcow2(&img, &disk, b'b');
+    std::fs::write(vm.aux_trimmed(), b"nvram two").unwrap();
+    assert_ne!(read_qcow2(&img, &disk), before);
+    restore(&vm, "one", &mut |_| {}, &cancel).unwrap();
+    assert_eq!(read_qcow2(&img, &disk), before);
+    assert_eq!(std::fs::read(vm.aux_trimmed()).unwrap(), b"nvram one");
+    assert_eq!(leftovers(&vm), Vec::<String>::new());
+}
+
 /// An arm64 VM whose first boot is left, with the restore's copies beside its disk, is refused a
 /// snapshot, which it could not start from once that boot is finished; nothing of one is made.
 #[test]
@@ -1079,7 +1359,7 @@ fn a_running_vm_is_refused_and_names_are_checked() {
     assert!(rename(&vm, "one", "").is_err());
     assert!(rename(&vm, "one", "a\nb").is_err());
     assert!(take(&vm, Some(&"x".repeat(65)), &mut |_| {}, &cancel).is_err());
-    let mut qemu = runtime::test_qemu(&vm.pidfile(), 60);
+    let mut qemu = runtime::test_qemu(&vm.pidfile());
     let refused = [
         take(&vm, Some("three"), &mut |_| {}, &cancel).map(|_| String::new()),
         restore(&vm, "one", &mut |_| {}, &cancel),
@@ -1265,7 +1545,8 @@ fn a_snapshots_files_and_then_its_name_are_on_the_disk_once_taken() {
         assert!(synced.contains(&want), "{rel}");
     }
     // The record under the name its save gives it till it is whole.
-    let record = synced.last().unwrap();
+    let is_file = |s: &&Synced| matches!(s.holds, Holds::Bytes(_));
+    let record = synced.iter().rfind(is_file).unwrap();
     assert_eq!(record.path.parent(), Some(&*part));
     assert_ne!(record.path.file_name(), Some(RECORD.as_ref()));
     assert_eq!(record.holds, held(RECORD));

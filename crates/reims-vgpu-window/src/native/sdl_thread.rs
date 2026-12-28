@@ -17,7 +17,7 @@ mod keymap;
 mod question;
 mod render;
 pub(crate) mod sdl;
-mod ui;
+pub(in crate::native) mod ui;
 
 use std::sync::Arc;
 
@@ -64,8 +64,8 @@ pub(crate) fn follow_video() {
 }
 
 /// Has the UI thread make a pass, in which it looks at what a thread of a drag's has done
-/// (`super::windows::drag::pass`).
-#[cfg(target_os = "windows")]
+/// (`super::windows::drag::pass`, `super::linux::x11_dnd_pass`).
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(super) fn make_a_pass() {
     ui::post(|| {});
 }

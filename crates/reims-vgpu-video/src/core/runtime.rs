@@ -188,8 +188,11 @@ pub struct Bell {
 
 impl Bell {
     /// A bell no one has rung.
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            rings: Mutex::new(Rings(0)),
+            rung: Condvar::new(),
+        }
     }
 
     /// Wakes every wait on the bell, to ask its question again: after the change it answers, from
@@ -462,6 +465,11 @@ mod counted {
                 runtime,
                 looks: Mutex::new(HashMap::new()),
             }
+        }
+
+        /// The runtime counted, as a virtual one, whose clock a test moves.
+        pub fn counted(&self) -> &R {
+            &self.runtime
         }
 
         /// How many waits `thread` has made on the runtime so far: each [`Bell`] wait's

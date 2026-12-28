@@ -61,19 +61,25 @@ pub mod game;
 pub mod geometry;
 pub mod grab;
 pub mod handle;
-// Live host-drag events: a Windows window's own OLE drop target reports enter/over/leave/drop
-// through this client; other platforms have no live target yet.
+// Live host-drag events: a window with its own OS drop target (Windows' OLE target, Linux's
+// X11 XDND target) reports enter/over/leave/drop through this client.
 #[cfg_attr(
-    not(target_os = "windows"),
+    not(any(target_os = "windows", target_os = "linux")),
     allow(
         dead_code,
-        reason = "only Windows has an OLE drop target of its own so far"
+        reason = "only Windows and Linux (X11 or Wayland) have a live drop target of their own"
     )
 )]
 pub(crate) mod host_drag;
-// A Windows host's alone, whose OLE drag it hands files to; its decisions are tested on every host.
-#[cfg(any(target_os = "windows", test))]
+// The host's own drag of files dragged out of the guest: Windows runs OLE's, Linux X11 runs
+// XDND's and Linux Wayland a wl_data_source (`native/windows/drag.rs`,
+// `native/linux/x11_dnd/source.rs`, `native/linux/wayland_dnd/source.rs`). Its decisions are
+// tested on every host.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 pub(crate) mod drag_out;
+// The files of the drags of an X server and a Wayland compositor, tested on every host.
+#[cfg(any(target_os = "linux", test))]
+mod drag_uri;
 mod icon;
 mod input;
 pub mod keymap;
@@ -83,12 +89,20 @@ mod pace;
 mod present;
 pub mod screens;
 pub mod scroll;
+mod shake;
 mod surface;
 #[cfg_attr(
     target_os = "macos",
     allow(dead_code, reason = "SDL's windows alone tell most of these lines")
 )]
 mod told;
+// The guest's trackpad under the host's touchpad: Windows alone tells its windows where the fingers
+// are (`native/windows/touchpad.rs`). Its decisions are tested on every host.
+#[cfg_attr(
+    not(target_os = "windows"),
+    allow(dead_code, reason = "the others tell of a pinch or a twist alone")
+)]
+mod touch;
 pub mod winsys;
 
 // The SDL3 window, Linux's and Windows's (`native/sdl_thread.rs`).
@@ -104,16 +118,17 @@ pub mod shape_checks {
     pub use crate::native::shape_checks::*;
 }
 
-pub use close::{title_note, vm_disk_full, vm_failed, vm_resetting, vm_saving};
+pub use close::{title_note, vm_disk_full, vm_disk_waits, vm_failed, vm_resetting, vm_saving};
 pub use config::{
     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, GuestScroll,
-    KeyFn, Landed, MomentumPhase, PointerBeyond, PointerFn, PointerMotion, ResumeFn, ScrollEvent,
-    ScrollFn, ScrollPhase, WindowCallbacks, WindowConfig,
+    GuestTouch, KeyFn, Landed, MomentumPhase, PointerBeyond, PointerFn, PointerMotion, ResumeFn,
+    ScrollEvent, ScrollFn, ScrollPhase, WindowCallbacks, WindowConfig,
 };
 pub use handle::{DrawnCursor, DrawnOverlay, FrameSink, Glyph, ImagePlace, PixelRect, Window};
 pub use keys::{guest_resumed, guest_started};
-pub use present::{Drawn, Look, Presenter, VulkanTarget, WindowSystem};
+pub use present::{Drawn, Look, PresentTimes, Presenter, Screened, VulkanTarget, WindowSystem};
 pub use screens::HostScreen;
+pub use touch::{HALF_HEIGHT as TOUCH_HALF_HEIGHT, HALF_WIDTH as TOUCH_HALF_WIDTH};
 
 #[cfg(test)]
 mod features;

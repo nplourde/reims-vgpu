@@ -5,7 +5,8 @@
 //!
 //! The window sends an [`Ask`] for each thing the person does and gets a [`Board`], all there is
 //! to show, each time that differs from the last. Texts that name the terminal interface's keys
-//! come without them ([`plain`]).
+//! come without them ([`plain`]), and in two parts where the window shows the first alone, with
+//! the rest behind a "?" ([`Words`], [`Field::told`]).
 //!
 //! The thread sleeps until something happens. While a VM runs or work is under way it reads the
 //! VMs' states each second, and each 5 s where the window is without the focus. Else nothing wakes
@@ -23,10 +24,12 @@ pub use runtime::InstallGuide;
 /// reims-ctl's version, as `reims-ctl --version` gives it.
 pub const VERSION: &str = crate::release::VERSION;
 
+pub use super::LOGS_TIP;
 pub use super::VmCommand;
 pub use crate::commands::{of as commands, sentence};
-pub use crate::form::{Field, Form, Taken, Value};
+pub use crate::form::{Field, Form, OPTIONAL, REQUIRED, Taken, Value};
 pub use crate::host::Os;
+pub use crate::words::{MOST, Words, first as words};
 
 /// What the person did in the window.
 #[derive(Clone, Debug)]
@@ -146,8 +149,6 @@ pub struct Board {
     /// This computer's system, as "Linux".
     pub host: String,
     pub version: String,
-    /// QEMU's version, or None where it is not installed.
-    pub qemu: Option<String>,
     /// The kinds of VM this computer runs, its own first.
     pub kinds: Vec<Kind>,
     pub vms: Vec<Card>,
@@ -157,6 +158,8 @@ pub struct Board {
     pub dialog: Option<Dialog>,
     /// What reims-ctl doctor finds, once it has looked.
     pub checks: Option<Vec<Check>>,
+    /// This computer is being checked, for the first time or again.
+    pub checking: bool,
     /// Windows is asked to turn its Hypervisor Platform on, or does.
     pub turning_on: bool,
     /// The services installed on this computer that are from an earlier reims-ctl.
@@ -198,8 +201,12 @@ pub struct Check {
     pub ok: bool,
     /// The part, as a person names it.
     pub what: String,
-    /// What is so of it, and what to do where it doesn't work, in whole sentences.
-    pub detail: String,
+    /// Its name or number where it works; else what is wrong and what to do.
+    pub said: String,
+    /// What explains that.
+    pub more: String,
+    /// The commands to run, which `said` calls "this".
+    pub run: Vec<String>,
     /// It is the Windows Hypervisor Platform, which is off: [`Ask::TurnOn`] turns it on.
     pub can_turn_on: bool,
     /// What [`Ask::Mend`] does about it.
@@ -271,12 +278,19 @@ impl Card {
 /// The selected VM's details.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct More {
+    /// What it does now, in a few words; or why its settings can't be read.
     pub state: String,
+    /// What explains the state.
+    pub about: String,
+    /// What to do before something is lost, in a line.
+    pub warn: Option<String>,
     /// Its settings, each with its name.
     pub facts: Vec<(String, String)>,
     /// What is known to be wrong with it here, and what its start said that asks something of the
     /// person.
     pub problems: Vec<Problem>,
+    /// Those were looked for.
+    pub looked: bool,
     /// What else its start said, while it runs.
     pub started: Vec<String>,
     /// How to install macOS in it, while it has an installer.
@@ -320,7 +334,10 @@ pub enum Dialog {
     },
     Question {
         title: String,
+        /// What to know to answer it.
         body: String,
+        /// The rest.
+        more: String,
         answers: Vec<Answer>,
     },
     /// This computer's USB devices, or its disks, to give the VM.
@@ -391,7 +408,7 @@ pub struct Device {
     /// It is here now.
     pub here: bool,
     /// Why the VM can't be given it.
-    pub why_not: Option<String>,
+    pub why_not: Option<Words>,
 }
 
 /// A snapshot.
@@ -407,6 +424,8 @@ pub struct Shot {
 pub struct Download {
     pub name: String,
     pub what: String,
+    /// It is one that reims-ctl downloads.
+    pub known: bool,
     pub size: String,
     /// Why it can't be deleted now.
     pub in_use: Option<String>,
@@ -534,6 +553,7 @@ struct Desk {
     /// but told to.
     stopping: BTreeMap<String, (Instant, Duration)>,
     checks: Option<Vec<Check>>,
+    checking: bool,
     turning_on: bool,
     /// Windows turned its Hypervisor Platform on, which works after a restart.
     turned_on: bool,
@@ -552,6 +572,8 @@ fn run(tx: &Sender<Event>, rx: &Receiver<Event>, mut sink: Sink) {
     let host = Host::current();
     let mut updated = Vec::new();
     crate::migrate::run(&mut |s| updated.push(s.to_string()));
+    // Where it changed no VM there is nothing to know.
+    let updated = crate::migrate::changed(updated);
     let mut app = App::new(host).unwrap_or_else(|e| {
         let mut app = App::with(host);
         app.say(&format!("{e:#}"), Level::Error);
@@ -585,6 +607,7 @@ fn run(tx: &Sender<Event>, rx: &Receiver<Event>, mut sink: Sink) {
             at_close = None;
         }
         let event = match desk.reads_after() {
+            #[expect(clippy::disallowed_methods, reason = "a person's next word")]
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(t) => rx.recv_timeout(t),
         };
@@ -641,6 +664,7 @@ impl Desk {
             seen: BTreeMap::new(),
             stopping: BTreeMap::new(),
             checks: None,
+            checking: false,
             turning_on: false,
             turned_on: false,
             mending: false,
@@ -726,6 +750,7 @@ impl Desk {
                     self.app.status = None;
                 }
                 self.checks = Some(c);
+                self.checking = false;
             }
             Event::TurnedOn(r) => {
                 self.turning_on = false;
@@ -958,8 +983,16 @@ impl Desk {
             }
             Ask::Submit(form) => self.submit(form),
             Ask::Close => {
+                // The name of a snapshot is asked over the list of them.
+                let list = match &app.overlay {
+                    Some(Overlay::Form(FormKind::Snapshot { vm, .. }, _)) => Some(vm.clone()),
+                    _ => None,
+                };
                 self.put_away();
                 self.go_back();
+                if let Some(vm) = list.filter(|_| self.app.overlay.is_none()) {
+                    self.app.open_snapshots_of(&vm);
+                }
                 self.app.open_waiting();
             }
             Ask::Answer(to, i) => {
@@ -1202,7 +1235,7 @@ impl Desk {
 
     /// Has a thread look at this computer as reims-ctl doctor does.
     fn check_host(&mut self) {
-        self.checks = None;
+        self.checking = true;
         let (host, tx) = (self.app.host, self.tx.clone());
         std::thread::spawn(move || {
             let gpus = match host.os {
@@ -1385,14 +1418,16 @@ impl Desk {
         Board {
             host: app.host.os.to_string(),
             version: VERSION.to_string(),
-            qemu: app.qemu.clone(),
             kinds: (Profile::supported_on(app.host).iter())
-                .map(|p| Kind {
-                    id: p.id(),
-                    label: profile_label(*p),
-                    how: p.describe(app.host).to_string(),
-                    emulated: p.accel(app.host) == "tcg",
-                    why_not: cannot_make(*p, app.host),
+                .map(|p| {
+                    let engine = crate::engine::known(*p, app.host);
+                    Kind {
+                        id: p.id(),
+                        label: macos_of(*p),
+                        how: p.describe_on(app.host, engine.as_deref()),
+                        emulated: crate::engine::emulated(*p, app.host, engine.as_deref()),
+                        why_not: cannot_make(*p, app.host),
+                    }
                 })
                 .collect(),
             vms,
@@ -1402,6 +1437,7 @@ impl Desk {
                 .map(|(s, level)| (plain(app.brief.as_ref().unwrap_or(s)), tone(*level))),
             dialog: self.dialog(),
             checks: self.checks.clone(),
+            checking: self.checking,
             turning_on: self.turning_on,
             services: self.services.clone(),
             no_update: self.no_update.as_deref().map(plain),
@@ -1433,12 +1469,16 @@ impl Desk {
             }
         };
         let config = r.vm.as_ref().ok().map(|vm| &vm.config);
-        let menu = app.menu_of(r, false);
+        let mut menu = app.menu_of(r, false);
         // The menu of one in the list alone needs Delete's; the page of the selected one the rest.
-        let blocked = (menu.iter())
+        let mut blocked: Vec<(VmCommand, String)> = (menu.iter())
             .filter(|(c, _)| selected || *c != VmCommand::Suspend)
             .filter_map(|(c, _)| Some((*c, plain(&app.blocked(r, *c)?))))
             .collect();
+        for (c, label, why) in app.at_another_time(r) {
+            menu.push((c, label));
+            blocked.push((c, why));
+        }
         Card {
             name: r.name.clone(),
             look,
@@ -1477,13 +1517,16 @@ impl Desk {
             }
         };
         let mut facts = describe(vm, self.app.host, r.paused.as_ref());
-        let state = facts.remove(0).1;
+        let state = plain(&facts.remove(0).1);
+        let facts = facts.into_iter().filter_map(|(k, v)| fact(vm, k, v));
         let of_audio = vm.config.incompatibilities();
         let mut problems: Vec<Problem> = Vec::new();
         let began = self.began(r);
         for p in (r.reset.iter())
             .chain(r.problems.iter().flatten())
             .chain(began.iter().flat_map(|b| &b.heed))
+            // Many a PC has no microphone, which is nothing to mend in the VM: This computer says it.
+            .filter(|p| *p != crate::qemu::NO_MICROPHONE)
         {
             let no_sound = of_audio.contains(p);
             let said = match no_sound {
@@ -1498,10 +1541,32 @@ impl Desk {
         if began.is_some_and(|b| b.cut.is_some()) {
             problems.push(CUT.into());
         }
+        let saved = crate::suspend::since(vm).filter(|_| r.pid.is_none());
+        let state = match &saved {
+            Some(since) => {
+                let since = when(since, &crate::os::now_stamp("%Y-%m-%d"));
+                Words::new(
+                    format!("suspended since {since}"),
+                    "Resume VM brings it back where it was.",
+                )
+            }
+            None => {
+                let (state, heed) = state_in_words(&state, r.paused.is_some());
+                // How the last run ended, and to start it again, is no word for one that starts.
+                let starts = r.pid.is_none() && self.app.starting.contains_key(&r.name);
+                if let Some(heed) = heed.filter(|_| !starts) {
+                    problems.insert(0, heed.as_str().into());
+                }
+                state
+            }
+        };
         More {
-            state: plain(&state),
-            facts,
+            state: state.said,
+            about: state.more,
+            warn: saved.map(|_| crate::suspend::before_an_update_in_short(vm)),
+            facts: facts.collect(),
             problems,
+            looked: r.problems.is_some(),
             started: (began.iter())
                 .flat_map(|b| b.done.iter().chain(&b.cut))
                 .map(|s| plain(s))
@@ -1519,6 +1584,7 @@ impl Desk {
                 form.error = None;
                 for field in &mut form.fields {
                     field.help = plain(&field.help);
+                    field.tip = field.tip.as_deref().map(plain);
                     if let Some((_, said)) = &mut field.over {
                         *said = plain(said);
                     }
@@ -1554,16 +1620,26 @@ impl Desk {
                 body,
                 options,
                 ..
-            } => Dialog::Question {
-                title: title.clone(),
-                body: plain(body),
-                answers: options.iter().map(|(l, a)| answer(l, a)).collect(),
-            },
+            } => {
+                let shares = |(_, a): &(_, Action)| matches!(a, Action::InstallSharing(_));
+                let words = match options.iter().any(shares) {
+                    true => bluetooth_sharing::in_short_here(app.host),
+                    false => Words::of(body),
+                };
+                let words = words.map(plain);
+                Dialog::Question {
+                    title: title.clone(),
+                    body: words.said,
+                    more: words.more,
+                    answers: options.iter().map(|(l, a)| answer(l, a)).collect(),
+                }
+            }
             Overlay::Downloads { items, .. } => Dialog::Downloads {
                 rows: (items.iter())
                     .map(|i| Download {
                         name: i.name(),
                         what: i.what.clone(),
+                        known: i.what != crate::downloads::UNKNOWN,
                         size: crate::downloads::size(i.bytes).to_string(),
                         in_use: i.in_use.as_deref().map(plain),
                     })
@@ -1585,10 +1661,10 @@ impl Desk {
                 let running = app.runs(vm);
                 let mut view = disks_view(vm, running, &rows, own, most, None);
                 for i in 0..rows.len() {
-                    for hint in disks_view(vm, running, &rows, own, most, Some(i)).hints {
-                        if !view.hints.contains(&hint) {
-                            view.hints.push(hint);
-                        }
+                    let hint = disks_view(vm, running, &rows, own, most, Some(i)).hints;
+                    let hint = hint.join("\n");
+                    if !hint.is_empty() && !view.hints.contains(&hint) {
+                        view.hints.push(hint);
                     }
                 }
                 given(vm, true, view)
@@ -1635,12 +1711,12 @@ fn given(vm: &str, disks: bool, v: GivenView) -> Dialog {
                 name: r.name,
                 what: r.what,
                 notes: (r.notes.iter())
-                    .filter(|n| !r.why.as_ref().is_some_and(|why| repeats(why, n)))
+                    .filter(|n| !r.why.as_ref().is_some_and(|w| repeats(&w.joined(" "), n)))
                     .map(|n| plain(n))
                     .collect(),
                 given: r.given,
                 here: r.here,
-                why_not: r.why.as_deref().map(plain),
+                why_not: r.why.as_ref().map(|w| w.map(plain)),
             })
             .collect(),
         hints: v.hints.iter().map(|h| plain(h)).collect(),
@@ -1693,26 +1769,94 @@ fn number(p: &Screen) -> u64 {
 
 /// What the window says of a VM without sound devices ([`crate::vm::VmConfig::incompatibilities`]),
 /// beside what gives it them.
-const NO_SOUND: &str = "Audio is off. Without it, Safari in this VM can't play YouTube or other \
-                        streaming video.";
+const NO_SOUND: &str = "Audio is off, so Safari in this VM can't play streaming video, such as \
+                        YouTube.";
 
 /// What the window says of a VM that this computer's shutdown cuts the power of
 /// ([`runtime::launch_note`]).
-const CUT: &str = "Shut this VM down before you shut this computer down: it would lose its power \
-                   with it, and what is unsaved in it.";
+const CUT: &str = "Shut this VM down before this computer, or its unsaved work is lost.";
 
 /// What is said once the person put an update of [`Services`] off.
 const LATER: &str = "you can update them at any time under This computer";
+
+/// The macOS that a VM of `p` runs, as a person knows it.
+fn macos_of(p: Profile) -> &'static str {
+    match p {
+        Profile::Q35X86_64 => "Intel macOS",
+        Profile::VmappleArm64 => "Apple silicon macOS",
+    }
+}
+
+/// `line`, a VM's state ([`runtime::state_line`]), and what explains it; and what is for the page
+/// itself, where it says what to do about it: of one that stands still (`paused`), and of one that
+/// ended by a fault.
+fn state_in_words(line: &str, paused: bool) -> (Words, Option<String>) {
+    let Some((state, why)) = line.split_once(": ") else {
+        return (Words::new(line, ""), None);
+    };
+    let named = why.starts_with("macOS") || why.starts_with("reims-");
+    let why = match named {
+        true => format!("{}.", why.trim_end_matches('.')),
+        false => crate::form::sentence(why),
+    };
+    match paused || why.contains(". ") {
+        true => (Words::new(state, ""), Some(why)),
+        // How one was turned off is nobody's question.
+        false if state == "stopped" => (Words::new(state, ""), None),
+        false => (Words::new(state, why), None),
+    }
+}
+
+/// `stamp`, a "2026-12-25 09:14:03", by its time alone where it is of `today`, and without its
+/// seconds.
+fn when(stamp: &str, today: &str) -> String {
+    let short = stamp.rsplit_once(':').map_or(stamp, |(minutes, _)| minutes);
+    let time = short.strip_prefix(today).unwrap_or(short);
+    time.trim().to_string()
+}
+
+/// The setting `k` of `vm` as the window lists it, its value `v` in fewer words; None for what the
+/// page has at its top.
+fn fact(vm: &Vm, k: String, v: String) -> Option<(String, String)> {
+    let c = &vm.config;
+    let same = |of: &str| v == of;
+    let up_to = |end: &str| v.split(end).next().unwrap_or(&v).to_string();
+    let v = match k.as_str() {
+        "cpus" if same(&c.cpus.to_string()) => return None,
+        "memory" => return None,
+        "kind" => macos_of(c.profile).into(),
+        "graphics" => up_to(","),
+        "display" | "displays" => up_to(", whose "),
+        "gpu" if v.starts_with("automatic: the only GPU") => "automatic".into(),
+        // In the VM's own directory, which is a line of its own.
+        "opencore" => match v.strip_prefix(paths::tilde(&vm.dir).as_str()) {
+            Some(name) => name.trim_start_matches(['/', '\\']).into(),
+            None => v,
+        },
+        _ => v,
+    };
+    Some((k, v))
+}
 
 /// What [`bluetooth_sharing::renewal`] says in a few words, without the command that a button stands
 /// for.
 fn out_of_date(said: &str) -> String {
     let what = said.split_once(": ").map_or(said, |(what, _)| what);
-    plain(what).replace("from an earlier version of reims-vgpu", "out of date")
+    let said = plain(what).replace("from an earlier version of reims-vgpu", "out of date");
+    said.trim_start_matches("this computer's ").to_string()
 }
 
 /// What the terminal interface's texts say of its keys, and what a window says in its place.
 const KEYED: &[(&str, &str)] = &[
+    // The window has a button of its own for a suspended VM: Resume VM.
+    (
+        "until it is back. Start it first",
+        "until it is back. Resume it first",
+    ),
+    (
+        "is suspended. Start it, then",
+        "is suspended. Resume it, then",
+    ),
     (runtime::KEYS_SENT, "asked macOS to shut down"),
     (runtime::ENDING, "macOS is off; the VM is still closing"),
     (" (Ctrl-C starts the VM now)", ""),
@@ -1779,16 +1923,31 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "press U in reims-ctl or run reims-ctl update-opencore {}.",
-        "choose Make a new OpenCore image, under Advanced.",
+        "make a New OpenCore image, under Advanced.",
     ),
     (
         "reims-ctl update-opencore {} makes it",
-        "Make a new OpenCore image, under Advanced, makes it",
+        "New OpenCore image, under Advanced, makes it",
     ),
     (" (reims-ctl eject {})", ""),
     (
         "reims-ctl start {} brings it back",
-        "Start VM brings it back",
+        "Resume VM brings it back",
+    ),
+    ("reims-ctl start {} finishes it", "Start VM finishes it"),
+    (
+        "reims-ctl view {} shows its screen",
+        "this page shows its screen",
+    ),
+    (
+        "reims-ctl report {} zips what a bug report needs",
+        "Bug report, under Advanced, zips what one needs",
+    ),
+    (" (reims-ctl resume {}, or R in the interface)", ""),
+    (" (reims-ctl stop {} --force)", ""),
+    (
+        "run reims-ctl usb, which offers to add it, or run this:",
+        "to add it, run this:",
     ),
     (
         "reims-ctl doctor says why",
@@ -1870,31 +2029,40 @@ fn choices_file() -> PathBuf {
     paths::config_dir().join("gui.toml")
 }
 
-/// Whether the window shows every option, as the person last chose ([`remember_every_option`]).
-pub fn every_option() -> bool {
-    std::fs::read_to_string(choices_file())
-        .ok()
-        .and_then(|t| t.parse::<toml::Table>().ok())
-        .and_then(|t| t.get("every_option")?.as_bool())
-        .unwrap_or(false)
+/// What the person chose of the window itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct Choices {
+    /// It shows every option of a form.
+    pub every_option: bool,
+    /// The VMs whose audio is off and which it is no longer to say so of.
+    pub silent: Vec<String>,
 }
 
-/// Keeps whether the window shows every option, from a thread of its own, as a write to a disk
-/// can take its time; one that can't be written is not kept. The threads of two choices made
-/// quickly write one after the other, each the choice as it is then, so the file ends with the
-/// last one, whichever thread ran first.
-pub fn remember_every_option(on: bool) -> std::thread::JoinHandle<()> {
-    static LAST: AtomicBool = AtomicBool::new(false);
+/// The [`Choices`], as they were last made ([`remember`]).
+pub fn choices() -> Choices {
+    (std::fs::read_to_string(choices_file()).ok())
+        .and_then(|t| toml::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Keeps `choices`, from a thread of its own, as a write to a disk can take its time; what can't be
+/// written is not kept. The threads of two choices made quickly write one after the other, each the
+/// choices as they are then, so the file ends with the last ones, whichever thread ran first.
+pub fn remember(choices: Choices) -> std::thread::JoinHandle<()> {
+    static LAST: Mutex<Option<Choices>> = Mutex::new(None);
     static WRITING: Mutex<()> = Mutex::new(());
-    LAST.store(on, Ordering::SeqCst);
+    *lock(&LAST) = Some(choices);
     let file = choices_file();
     std::thread::spawn(move || {
-        let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = lock(&WRITING);
         if let Some(dir) = file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let on = LAST.load(Ordering::SeqCst);
-        let _ = crate::record::replace(&file, format!("every_option = {on}\n").as_bytes());
+        let last = lock(&LAST).clone().unwrap_or_default();
+        if let Ok(text) = toml::to_string(&last) {
+            let _ = crate::record::replace(&file, text.as_bytes());
+        }
     })
 }
 

@@ -14,6 +14,7 @@
  * Usage: harness             run every check; exit 0 on success
  *        harness die-null    a NULL device given to a function without a status (the process
  *                            aborts)
+ *        harness check-gpu   the GPU's check alone
  */
 /* glibc declares POSIX's nanosleep, mkstemp and ftruncate under -std=c11 only when asked;
  * macOS declares them regardless. */
@@ -128,6 +129,7 @@ static void check_graphics(void) {
                                NULL,
                                NULL,
                                NULL,
+                               NULL,
                                NULL};
     RvgGraphicsDeviceConfig c = {
         sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0};
@@ -217,6 +219,8 @@ static void check_graphics(void) {
     /* A VM stopped for a full disk is told to the windows, which this device has none of. */
     rvg_graphics_device_disk_full(d, true);
     rvg_graphics_device_disk_full(d, false);
+    rvg_graphics_device_disk_waits(d, true);
+    rvg_graphics_device_disk_waits(d, false);
     rvg_graphics_device_vm_failed(d, true);
     rvg_graphics_device_vm_failed(d, false);
     /* The display read back: 1920 x 1080 with no window, and with no scanout it shows black, B,
@@ -715,6 +719,39 @@ static int refused_create(void) {
     _Exit(failures ? 1 : 0);
 }
 
+/* The GPU's check, in a process that made no device, as QEMU's reims-gpu-check object asks for it
+ * for reims-ctl's report. Its lines go to stdout, which tests/c_harness.rs reads. */
+static int check_gpu(void) {
+    bool right = rvg_check_gpu();
+    bool may_exit = rvg_quiesce_for_exit(60000);
+    printf("harness: the GPU check answered %s, quiesce %s\n", right ? "true" : "false",
+           may_exit ? "true" : "false");
+    fflush(NULL);
+    _Exit(0);
+}
+
+/* Many devices made and released one after another in one process: at each make the library asks
+ * and checks the GPU's video driver, beside what the device before left running and ending. */
+static int many_opens(void) {
+    for (int i = 0; i < 8; i++) {
+        RvgGraphicsCallbacks cb;
+        memset(&cb, 0, sizeof cb);
+        cb.struct_size = sizeof cb;
+        RvgGraphicsDeviceConfig c = {
+            sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, 0};
+        RvgGraphicsDevice *d = NULL;
+        CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
+        CHECK(d != NULL);
+        rvg_graphics_device_release(d);
+        printf("harness: device %d opened and let go\n", i + 1);
+        fflush(NULL);
+    }
+    bool may_exit = rvg_quiesce_for_exit(60000);
+    printf("harness: after its opens, quiesce answered %s\n", may_exit ? "true" : "false");
+    fflush(NULL);
+    _Exit(failures ? 1 : 0);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "die-null") == 0) {
         rvg_graphics_device_reset(NULL);
@@ -723,6 +760,12 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "refused-create") == 0) {
         return refused_create();
+    }
+    if (argc > 1 && strcmp(argv[1], "check-gpu") == 0) {
+        return check_gpu();
+    }
+    if (argc > 1 && strcmp(argv[1], "many-opens") == 0) {
+        return many_opens();
     }
     check_status();
     check_graphics();

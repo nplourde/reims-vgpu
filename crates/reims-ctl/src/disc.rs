@@ -289,10 +289,16 @@ fn head(files: &[(&str, u64, i64)], now: i64) -> Result<(Vec<u8>, Vec<u32>)> {
     Ok((out, starts))
 }
 
-/// Refuses a disc of `files` past the space `free` that `dir` has for it.
+/// Refuses a disc of `files` past the space `free` that `dir` has for it, or past what `dir`'s file
+/// system holds in one file.
 fn refuse_no_room(files: &[Sent], dir: &Path, free: u64) -> Result<()> {
     let need = (files.iter()).map(|f| f.bytes.next_multiple_of(SECTOR as u64) + SECTOR as u64);
     let need = need.sum::<u64>() + (1 << 20);
+    let takes = format!(
+        "the disc of these files takes {}",
+        crate::reims_util::size(need)
+    );
+    crate::create::check_fits(dir, need, &takes, "send fewer at a time")?;
     if need > free {
         bail!(
             "not enough space to send them: the copy takes {}, and {} has {} free",
@@ -308,9 +314,7 @@ fn refuse_no_room(files: &[Sent], dir: &Path, free: u64) -> Result<()> {
 /// the file system keeps one.
 fn blank(path: &Path) -> std::io::Result<File> {
     let file = File::create(path)?;
-    // One that keeps none has to have the space, or says so next.
-    let _ = reims_restore::sys::set_sparse(&file);
-    file.set_len(DVD)?;
+    reims_restore::sys::set_len(&file, DVD)?;
     Ok(file)
 }
 

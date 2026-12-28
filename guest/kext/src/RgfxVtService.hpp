@@ -1,12 +1,11 @@
 /*
  * RgfxVtService: the kext's VideoToolbox service (design.md, "Decided", 17), of the class
- * VideoToolboxParavirtualizationSupport looks for in an arm64 guest, and in an x86-64 macOS 26
- * guest (docs/video/devices.md), AppleVideoToolboxParavirtualizationDriver: where it finds one
- * and opens it, the guest's
- * VideoToolbox counts itself as running in a guest and sends its host side `vtpv` messages, which
- * the service carries to the device as VT_MESSAGEs. It is a child of display 0's framebuffer,
- * published by it where the guest took VT_MESSAGES and the host's caps list a decoder, and
- * stopped with it.
+ * VideoToolboxParavirtualizationSupport looks for, AppleVideoToolboxParavirtualizationDriver:
+ * where it finds one and opens it, the guest's VideoToolbox counts itself as running in a guest
+ * and sends its host side `vtpv` messages, which the service carries to the device as
+ * VT_MESSAGEs. It is a child of display 0's framebuffer, published by it where the guest took
+ * VT_MESSAGES, the host's caps list a decoder and rgfxVtServesRelease takes the guest's release,
+ * an x86-64 guest's macOS 14 alone (docs/video/devices.md), and stopped with it.
  *
  * Its user client, AppleVideoToolboxParavirtualizationUserClient, of the class name the guest's
  * sandboxes let a process open (VideoToolbox's encoder and decoder XPC services' profiles and
@@ -23,7 +22,8 @@
  *    task), and answers the host's status for it, as its output and its return. A surface the
  *    task cannot see, or more lends than the service holds, answers kVTParameterErr, posting
  *    nothing;
- *  - 4: moves the host messages kept while the queue was full into it.
+ *  - 4: moves the host messages kept while the queue was full into it, and queues again those
+ *    the process's reader left in it, which rings it for them (RgfxVtReader).
  * Its notification port, type 0, is the queue's.
  *
  * A lent surface is held, retained and its memory wired, from the send until the host's `rels`
@@ -170,6 +170,9 @@ public:
 private:
 	IOReturn sizeBuffer(IOExternalMethodArguments *a);
 	IOReturn sendMessage(IOExternalMethodArguments *a);
+	// Takes the messages the process's reader left in the queue back, before those kept: whether
+	// those kept may be queued. Under lock.
+	bool takeBackLeft();
 	// Moves the kept messages into the queue while it has room. Under lock.
 	void deliverKept();
 	// Lets go of the service's routes, once.
@@ -193,6 +196,7 @@ private:
 	bool portSet;
 	mach_port_t port;
 	OSArray *kept;
+	RgfxVtReader reader;
 	bool gone;
 	// Under the service's lock: whether the client's routes were let go of, for good
 	// (RgfxVtRoutes::closeClient).

@@ -28,7 +28,8 @@ pub fn of(said: &str) -> Vec<String> {
         }
     };
     for (i, line) in said.lines().map(str::trim).enumerate() {
-        if i > 0 && (line.starts_with("echo '") || line.starts_with("sudo ")) {
+        let own = ["echo '", "printf '", "sudo "];
+        if i > 0 && own.iter().any(|c| line.starts_with(c)) {
             add(line);
             continue;
         }
@@ -48,19 +49,42 @@ pub fn of(said: &str) -> Vec<String> {
     all
 }
 
-/// `said` without the command it ends with, for where [`of`] shows that below it: "…that this Mac
-/// doesn't have, mesa: run brew install mesa" ends in "mesa.".
+/// `said` without the commands it names, for where [`of`] shows those below it: "add yourself to
+/// the kvm group and log in again", and "…that this Mac doesn't have, mesa: run brew install mesa"
+/// ends in "mesa.".
 pub fn sentence(said: &str) -> String {
-    let before = of(said)
-        .iter()
-        .find_map(|c| said.strip_suffix(c.as_str())?.strip_suffix("run "));
-    match before {
-        Some(b) => match b.strip_suffix(": ") {
-            Some(whole) => format!("{whole}."),
-            None => format!("{b}run this:"),
-        },
-        None => said.to_string(),
+    let all = of(said);
+    let own = |line: &str| all.iter().any(|c| c == line.trim());
+    let mut s = (said.lines().enumerate())
+        .filter(|(i, line)| *i == 0 || !own(line))
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for c in &all {
+        let last = s.strip_suffix('.').unwrap_or(&s).strip_suffix(c.as_str());
+        if let Some(before) = last.and_then(|b| b.strip_suffix(": run ")) {
+            s = format!("{before}.");
+            continue;
+        }
+        if let Some(before) = last.filter(|b| b.to_lowercase().ends_with("run ")) {
+            s = format!("{before}this:");
+            continue;
+        }
+        if let Some(before) = last.and_then(|b| b.strip_suffix(": ")) {
+            s = format!("{before}:");
+            continue;
+        }
+        for (named, this) in [
+            (format!(" ({c})"), ""),
+            (format!("un {c}"), "un this"),
+            (format!("then {c}"), "then run this"),
+            (format!("with {c}"), "with this"),
+            (format!("({c}"), "(this"),
+        ] {
+            s = s.replace(&named, this);
+        }
     }
+    s
 }
 
 /// Whether a command begins where `rest` does.
@@ -105,7 +129,7 @@ fn ended(word: &str) -> &str {
 mod tests {
     use super::{of, sentence};
     use crate::disks::{HostDisk, fix, user};
-    use crate::host::{Arch, Host, Os, kvm_fix};
+    use crate::host::{Arch, Host, Os, Profile, kvm_fix};
     use crate::{install, runtime};
     use std::io::{Error, ErrorKind};
 
@@ -114,7 +138,7 @@ mod tests {
         assert_eq!(of(said), commands, "{said}");
     }
 
-    /// A sentence leaves out the command it ends with, and stays whole where it goes on after one.
+    /// A sentence leaves out the commands that are shown below it.
     #[test]
     fn a_command_shown_below_its_sentence_is_not_in_it_too() {
         let short = |said: &str, to: &str| assert_eq!(sentence(said), to);
@@ -123,13 +147,40 @@ mod tests {
             "install Homebrew (https://brew.sh), then run brew install glib mesa",
             "install Homebrew (https://brew.sh), then run this:",
         );
-        for whole in [
+        short(
+            "Install Homebrew, then run brew install mesa.",
+            "Install Homebrew, then run this:",
+        );
+        short(
             "run brew install mesa vulkan-loader (VMs run on mesa's driver)",
+            "run this (VMs run on mesa's driver)",
+        );
+        short(
             "add yourself to the kvm group (sudo usermod -aG kvm $USER) and log in again",
-            "nothing to run",
-        ] {
-            short(whole, whole);
-        }
+            "add yourself to the kvm group and log in again",
+        );
+        short(
+            "add them to apt's sources, then sudo apt install -t trixie-backports linux-image-amd64, \
+             and restart",
+            "add them to apt's sources, then run this, and restart",
+        );
+        short(
+            "Load it with sudo modprobe udmabuf, and keep it",
+            "Load it with this, and keep it",
+        );
+        short(
+            "load KVM (sudo modprobe kvm_intel, or kvm_amd on an AMD CPU)",
+            "load KVM (this, or kvm_amd on an AMD CPU)",
+        );
+        short(
+            "give it to you:\nsudo chown $USER /dev/sdb",
+            "give it to you:",
+        );
+        short(
+            "give it to you: sudo chown $USER /dev/sdb",
+            "give it to you:",
+        );
+        short("nothing to run", "nothing to run");
     }
 
     /// Every sentence of reims-ctl's own that names a command for this computer, as the code that
@@ -182,8 +233,8 @@ mod tests {
                 &["sudo usermod -aG render $USER"],
             );
         }
-        let note = runtime::map_count_note(65_530, 8192).unwrap();
-        let (_, raise) = runtime::max_map_count(8192);
+        let note = runtime::map_count_note(65_530, 8192, Profile::Q35X86_64).unwrap();
+        let (_, raise) = runtime::max_map_count(8192, Profile::Q35X86_64);
         names(
             &note,
             &[&format!("sudo sysctl -w vm.max_map_count={raise}")],

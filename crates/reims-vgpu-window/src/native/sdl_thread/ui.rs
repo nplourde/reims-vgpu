@@ -60,7 +60,8 @@
 //! the keyboard, which SDL passes over, lifts what the focused window's input holds once the batch
 //! of events it came in has been handed over (`super::sdl`'s module doc). An X server's
 //! touchpad's scrolling says there when its fingers lift, which SDL drops
-//! (`super::super::x11_fingers_event`).
+//! (`super::super::x11_fingers_event`), and the XDND messages of a window's own drop target are
+//! consumed there (`super::super::x11_dnd_event`).
 //!
 //! **The window system** the windows open through on Linux is chosen as SDL's video starts, by the
 //! GPU of the sink of the window whose opening starts the UI thread (`crate::winsys`,
@@ -391,6 +392,7 @@ fn start_video_through(choice: Choice) -> bool {
     let kind = unsafe { SDL_RegisterEvents(1) };
     WAKE.store(kind, Ordering::Release);
     let driver = super::sdl::video_driver();
+    crate::winsys::opens(&driver);
     log::info!(
         "windows open through SDL's {driver} driver{}",
         driver_note(&driver, super::sdl::wayland_session(), choice)
@@ -448,6 +450,11 @@ fn serve(started: bool) {
         run_jobs();
         #[cfg(target_os = "windows")]
         super::super::windows::drag::pass();
+        #[cfg(target_os = "linux")]
+        {
+            super::super::x11_dnd_pass();
+            super::super::wayland_dnd_pass();
+        }
         if has_window() && !DESKTOP_ENDED.get() {
             wait_in_sdl();
         } else {
@@ -484,12 +491,20 @@ fn wait_in_sdl() {
     // SAFETY: an all-zero event is a valid one for SDL to fill.
     let mut event: SDL_Event = unsafe { std::mem::zeroed() };
     #[cfg(target_os = "linux")]
-    let wait = if crate::sdl::shell::settling() {
-        SETTLE_MS
-    } else {
-        // SAFETY: SDL's clock.
-        let now = unsafe { SDL_GetTicksNS() };
-        crate::sdl::shell::swipe_wait(now).unwrap_or(WAIT_MS)
+    let wait = {
+        let base = if crate::sdl::shell::settling() {
+            SETTLE_MS
+        } else {
+            // SAFETY: SDL's clock.
+            let now = unsafe { SDL_GetTicksNS() };
+            crate::sdl::shell::swipe_wait(now).unwrap_or(WAIT_MS)
+        };
+        let x11 = super::super::x11_dnd_wait();
+        let wayland = super::super::wayland_dnd_wait();
+        x11.into_iter()
+            .chain(wayland)
+            .min()
+            .map_or(base, |drag| base.min(drag))
     };
     #[cfg(target_os = "windows")]
     let wait = super::super::windows::drag::wait().unwrap_or(WAIT_MS);
@@ -573,12 +588,17 @@ static KEYBOARD_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// SDL's hook of every X11 event, on this thread, before SDL handles it (the module doc): a
 /// window's `FocusOut` in `NotifyGrab` mode, which SDL passes over as a global hot key's, marks
-/// the keyboard taken, and a touchpad's scrolling tells of its fingers
-/// (`super::super::x11_fingers_event`). Every event goes on to SDL.
+/// the keyboard taken, a touchpad's scrolling tells of its fingers
+/// (`super::super::x11_fingers_event`), and the XDND messages of the window's own drop target
+/// are consumed there (`super::super::x11_dnd_event`). Every other event goes on to SDL.
 #[cfg(target_os = "linux")]
 unsafe extern "C" fn x11_event(_userdata: *mut std::ffi::c_void, event: *mut XEvent) -> bool {
     // SAFETY: SDL's event, with a generic one's data fetched, on the thread SDL runs on.
     unsafe { super::super::x11_fingers_event(event.cast()) };
+    // SAFETY: as above.
+    if unsafe { super::super::x11_dnd_event(event.cast()) } {
+        return false;
+    }
     // SAFETY: SDL hands an Xlib `XEvent`, a union whose every member starts with the event's type
     // and which is larger than a focus event, so a focus event's fields are in it.
     let focus = unsafe { &*event.cast::<FocusChange>() };
@@ -613,6 +633,10 @@ fn dispatch(event: &SDL_Event) {
     // SAFETY: every event starts with its type.
     let kind = unsafe { event.r#type };
     if kind == WAKE.load(Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if super::super::wayland_dnd_event(event) {
         return;
     }
     #[cfg(target_os = "linux")]
@@ -828,7 +852,7 @@ fn mode_pixels(points: i32, density: f64) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::native) mod tests {
     use super::*;
 
     /// A screen whose current mode has a rate, at a pixel a point, answers without SDL's list of
@@ -1043,7 +1067,7 @@ mod tests {
 
     unsafe extern "C" {
         /// The C library's `exit`, which runs the exit handlers, as QEMU's exit does.
-        fn exit(status: i32) -> !;
+        pub(in crate::native) fn exit(status: i32) -> !;
     }
 
     /// Writes `line` to standard error at once.
@@ -1137,7 +1161,7 @@ mod tests {
     /// Starts the UI thread of a test's child on SDL's offscreen driver, which the parent names
     /// ([`offscreen_child`]), or on SDL's own where it names none ([`sdl_child`]), as [`run`] does
     /// but for the choice, and waits for SDL's video to run.
-    fn serve_offscreen() {
+    pub(in crate::native) fn serve_offscreen() {
         QUEUE.lock().phase = Phase::Starting;
         std::thread::Builder::new()
             .name(OFFSCREEN_UI.into())
@@ -1177,7 +1201,7 @@ mod tests {
 
     /// Runs `test` again in a child, with `var` set to its name and SDL's settings `sdl` in its
     /// environment: the child's standard error, once it exited with 0.
-    fn sdl_child(test: &str, var: &str, sdl: &[(&str, &str)]) -> String {
+    pub(in crate::native) fn sdl_child(test: &str, var: &str, sdl: &[(&str, &str)]) -> String {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture", "--test-threads=1"])
             .env(var, test)
@@ -1600,7 +1624,9 @@ mod tests {
     }
 
     /// Runs `job` on the UI thread and answers what it answered, within 5 s.
-    fn on_ui<R: Send + 'static>(job: impl FnOnce() -> R + Send + 'static) -> R {
+    pub(in crate::native) fn on_ui<R: Send + 'static>(
+        job: impl FnOnce() -> R + Send + 'static,
+    ) -> R {
         on_ui_within(Duration::from_secs(5), job)
     }
 
@@ -1617,7 +1643,7 @@ mod tests {
     }
 
     /// Waits for `so`, up to 5 s; `what` names it where it does not come.
-    fn until(what: &str, so: impl Fn() -> bool) {
+    pub(in crate::native) fn until(what: &str, so: impl Fn() -> bool) {
         for _ in 0..5000 {
             if so() {
                 return;
@@ -1675,12 +1701,25 @@ mod tests {
     /// While the host has no screen, as while its last one sleeps with its link dropped, a window
     /// keeps the screen it was told, its rates among it, and its layout, whatever the window system
     /// says of it meanwhile, so its guest is told no other modes; once a screen is back it is told
-    /// that one and laid out again. In a child, on SDL's offscreen driver, as SDL's video is the
-    /// process's
+    /// that one and laid out again, and its display's sink is told that the screen changed. In a
+    /// child, on SDL's offscreen driver, as SDL's video is the process's
     #[test]
     fn a_window_keeps_its_screen_and_layout_while_the_host_has_none() {
         use crate::handle::{Window, title};
+        use crate::present::{Presenter, VulkanTarget};
         use crate::sdl::shell;
+
+        /// Counts the changes of the window's screen it is told.
+        #[derive(Default)]
+        struct Sink(AtomicU32);
+        impl FrameSink for Sink {
+            fn presenter(&self, _target: &dyn VulkanTarget) -> Option<Box<dyn Presenter>> {
+                None
+            }
+            fn screen_changed(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
 
         const TEST: &str = "native::sdl_thread::ui::tests::\
                             a_window_keeps_its_screen_and_layout_while_the_host_has_none";
@@ -1688,6 +1727,8 @@ mod tests {
         if std::env::var(CHILD).as_deref() == Ok(TEST) {
             serve_offscreen();
             let window = Window::new(crate::WindowConfig::default(), 0, title(0));
+            let sink = Arc::new(Sink::default());
+            window.give_sink(Arc::clone(&sink) as Arc<dyn FrameSink>);
             let opening = Arc::clone(&window);
             on_ui(move || {
                 // Made with no Vulkan surface: nothing is drawn.
@@ -1704,6 +1745,8 @@ mod tests {
                 opening.fills(Some(told.clone()));
                 let laid = layout();
                 assert_ne!(laid, crate::geometry::Layout::default());
+                let told_sink = || sink.0.load(Ordering::Relaxed);
+                let before = told_sink();
 
                 SCREENLESS.store(true, Ordering::Relaxed);
                 // SAFETY: the window is SDL's, on this thread.
@@ -1712,11 +1755,13 @@ mod tests {
                 assert_eq!(opening.screen().as_ref(), Some(&told));
                 assert_eq!(opening.filled_screen().as_ref(), Some(&told));
                 assert_eq!(layout(), laid);
+                assert_eq!(told_sink(), before);
 
                 SCREENLESS.store(false, Ordering::Relaxed);
                 shell::screens_changed();
                 assert_ne!(opening.filled_screen().expect("SDL's screen"), told);
                 assert_ne!(layout(), laid);
+                assert_eq!(told_sink(), before + 1);
                 say("kept, then told");
             });
             // SAFETY: the C library's exit, which never returns.

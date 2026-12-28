@@ -1,9 +1,10 @@
 //! A VM: its directory, and the settings in its `vm.toml`.
 //!
-//! A VM's directory holds its `vm.toml`, its disks (unless a disk was used in place), its
-//! firmware copies, `qemu.pid` while QEMU runs, the QMP socket where the path is short enough,
-//! and `logs/`. The registry (`vms.toml` in the config directory) lists each VM by its name and
-//! directory, so a VM may live anywhere.
+//! A VM's directory holds its `vm.toml`, its disks (unless a disk was used in place),
+//! `disk.starts` (what the guest's starts read, `crate::runtime::starts`), its firmware copies,
+//! `qemu.pid` while QEMU runs, the QMP socket where the path is short enough, and `logs/`. The
+//! registry (`vms.toml` in the config directory) lists each VM by its name and directory, so a VM
+//! may live anywhere.
 //!
 //! A save writes `vm.toml` over the file as it is ([`Vm::save`]), so settings a newer reims-ctl
 //! added stay, in their place and form, when an older one saves the VM.
@@ -58,7 +59,13 @@ pub(crate) const RETIRED_PER_VM: [&str; 5] = [
 pub struct VmConfig {
     pub name: String,
     pub profile: Profile,
+    /// Its vCPUs, all of its cores' threads together.
     pub cpus: u32,
+    /// The threads of each of an x86-64 VM's cores, 1 or 2: `cpus` is that many times the cores.
+    /// None, as every VM has where nobody chose it, lays `cpus` out by the host at each start
+    /// ([`crate::create::cpu_layout`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads_per_core: Option<u32>,
     pub memory_mib: u64,
     /// The system disk, relative to the VM's directory unless absolute.
     pub disk: PathBuf,
@@ -282,8 +289,8 @@ impl Graphics {
     /// Its name for the interface's choice and `show`.
     pub fn describe(self) -> &'static str {
         match self {
-            Graphics::ReimsVgpu => "reims-vgpu, its own GPU device and macOS drivers",
-            Graphics::VmwareSvga => "VMware SVGA, no GPU acceleration",
+            Graphics::ReimsVgpu => "reims-vgpu, with macOS drivers",
+            Graphics::VmwareSvga => "VMware SVGA, no acceleration",
         }
     }
 
@@ -1159,7 +1166,8 @@ pub struct Q35 {
     /// made the VM's image new, as [`crate::opencore::OLD_IMAGE`] or
     /// [`crate::opencore::OLD_QCOW2`] by its format: the one file the next such renewal replaces,
     /// or removes where it keeps an image of the other format, while its bytes are these
-    /// ([`crate::opencore::renew_keeping`]).
+    /// ([`crate::opencore::renew_keeping`]). Two of them, a space between, while a renewal puts
+    /// another image there, and after one that was stopped at it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencore_kept: Option<String>,
     /// OVMF's code and variables (copies in the VM's directory).
@@ -1313,6 +1321,16 @@ fn serial_in(args: &[String]) -> Option<&str> {
                 .then(|| of("value="))
                 .flatten()
         })
+}
+
+/// Whether QEMU's arguments `args` name the machine's firmware, by `-bios` or by the `firmware` of a
+/// `-machine`, either of which goes before the one reims-ctl gives.
+fn firmware_in(args: &[String]) -> bool {
+    args.windows(2).any(|w| match w[0].trim_start_matches('-') {
+        "bios" => true,
+        "machine" | "M" => w[1].split(',').any(|o| o.starts_with("firmware=")),
+        _ => false,
+    })
 }
 
 /// An ECID in settings: written as `"0x…"`, and read from that, from decimal text, or from an
@@ -1479,10 +1497,52 @@ pub fn parse_usb_port(p: &str) -> Option<(u32, &str)> {
 }
 
 impl VmConfig {
+    /// Refuses settings no VM can have, and those that lack the ones of its machine.
     pub fn check(&self) -> Result<()> {
+        self.check_settings()?;
+        match self.profile {
+            Profile::Q35X86_64 if self.q35.is_none() => {
+                bail!("{}: no [q35] settings", self.name)
+            }
+            Profile::VmappleArm64 if self.vmapple.is_none() => {
+                bail!("{}: no [vmapple] settings", self.name)
+            }
+            _ => {}
+        }
+        if self.q35.as_ref().is_some_and(|q| q.installer.is_some())
+            && let Err(e) = check_installer_memory(self.memory_mib)
+        {
+            bail!(
+                "{}: {e}: give it more, or eject the installer if macOS is installed",
+                self.name
+            );
+        }
+        if let Some(s) = self.vmapple.as_ref().and_then(|v| v.serial.as_ref()) {
+            check_serial(s).with_context(|| self.name.clone())?;
+        }
+        Ok(())
+    }
+
+    /// [`VmConfig::check`] but for the machine's own settings, which a create has only once the VM
+    /// is made.
+    pub fn check_settings(&self) -> Result<()> {
         check_name(&self.name)?;
         if self.cpus == 0 || self.cpus > 256 {
             bail!("cpus must be 1 to 256, not {}", self.cpus);
+        }
+        match self.threads_per_core {
+            None => {}
+            Some(_) if self.profile != Profile::Q35X86_64 => {
+                bail!("threads per core are an x86-64 VM's: an arm64 VM's cores have one each")
+            }
+            Some(1) => {}
+            Some(2) if self.cpus.is_multiple_of(2) => {}
+            Some(2) => bail!(
+                "{} CPUs can't be cores of 2 threads each: give an even number of CPUs, or 1 \
+                 thread per core",
+                self.cpus
+            ),
+            Some(n) => bail!("threads per core must be 1 or 2, not {n}"),
         }
         if self.memory_mib < LEAST_MEMORY_MIB {
             bail!("memory must be at least 2 GB, not {} MB", self.memory_mib);
@@ -1496,26 +1556,19 @@ impl VmConfig {
         check_mac(&self.network.mac)?;
         self.network.check().with_context(|| self.name.clone())?;
         self.check_usb()?;
-        self.check_host_disks()?;
-        match self.profile {
-            Profile::Q35X86_64 if self.q35.is_none() => {
-                bail!("{}: no [q35] settings", self.name)
-            }
-            Profile::VmappleArm64 if self.vmapple.is_none() => {
-                bail!("{}: no [vmapple] settings", self.name)
-            }
-            _ => {}
-        }
-        if let Some(s) = self.vmapple.as_ref().and_then(|v| v.serial.as_ref()) {
-            check_serial(s).with_context(|| self.name.clone())?;
-        }
-        Ok(())
+        self.check_host_disks()
     }
 
     /// The serial number the VM's extra QEMU arguments give an arm64 VM, which goes before
     /// [`Vmapple::serial`].
     pub fn serial_in_extra_args(&self) -> Option<&str> {
         serial_in(&self.extra_args)
+    }
+
+    /// Whether the VM's extra QEMU arguments give it a firmware of the user's own in place of the
+    /// Ambrosia that reims-ctl pins.
+    pub fn firmware_in_extra_args(&self) -> bool {
+        firmware_in(&self.extra_args)
     }
 
     /// Gives an arm64 VM the serial number `serial`, or a random one for `new`. Refused where the
@@ -1626,11 +1679,11 @@ impl VmConfig {
 
 impl VmConfig {
     /// What in these settings the VM's guest does not work with, each a sentence to show the
-    /// user: audio off, without which the streaming players of Apple's browser fail
-    /// (docs/qemu.md, "x86-64 macOS guests: audio").
+    /// user; empty for an arm64 VM. For an x86-64 VM: audio off, without which the streaming
+    /// players of Apple's browser fail (docs/qemu.md, "x86-64 macOS guests: audio").
     pub fn incompatibilities(&self) -> Vec<String> {
         let mut w = Vec::new();
-        if !self.audio.enabled {
+        if self.profile == Profile::Q35X86_64 && !self.audio.enabled {
             w.push(format!(
                 "Audio is off, and without an audio device an x86-64 macOS guest's Safari can't \
                  play YouTube or other streaming video. Turn it on; to keep the guest silent, \
@@ -1649,6 +1702,29 @@ pub fn stop_timeout(secs: u64) -> Option<std::time::Duration> {
 
 /// The least memory a VM has.
 pub const LEAST_MEMORY_MIB: u64 = 2048;
+
+/// The least memory of a VM with a macOS installer attached: what every installer reims-ctl
+/// downloads starts with. macOS 26's keeps what it writes in a file system in memory whose size,
+/// 2.5 GB, is its own and not the VM's: where the kernel can't give that, the mount fails, launchd
+/// panics with `boot task failure: restore-datapartition`, and the VM restarts without end.
+/// **Measured** with the recovery images Apple offered in December 2026: macOS 26's panics so at
+/// each boot in 2.5 GB, and starts in 3 GB; macOS 14's starts in 2.5 GB. Which macOS an installer
+/// holds is not known of an image the user gives, so the least is one for all.
+pub const INSTALLER_LEAST_MEMORY_MIB: u64 = 3072;
+
+/// Refuses less memory than a VM with a macOS installer has at least
+/// ([`INSTALLER_LEAST_MEMORY_MIB`]).
+pub fn check_installer_memory(memory_mib: u64) -> Result<()> {
+    if memory_mib < INSTALLER_LEAST_MEMORY_MIB {
+        bail!(
+            "a VM with a macOS installer needs at least {} of memory, not {}, as macOS 26's \
+             doesn't start with less",
+            format_mib(INSTALLER_LEAST_MEMORY_MIB),
+            format_mib(memory_mib)
+        );
+    }
+    Ok(())
+}
 
 /// What [`check_name`] takes.
 pub const NAME_IS: &str = "1 to 64 letters, digits, '-', '_' or '.', not starting with '-' or '.'";
@@ -2182,8 +2258,8 @@ impl Registry {
     }
 
     /// Fails where the registry's lock can't be opened, so that no change of it can be made
-    /// ([`changing`]), with what mends that: asked before a create's download, which would
-    /// otherwise end in a VM that is on no list.
+    /// ([`changing`]), with what mends that, or where its disk has no room for a longer list: asked
+    /// before a create's download, which would otherwise end in a VM that is on no list.
     pub fn changeable() -> Result<()> {
         let path = paths::registry_file().with_extension("lock");
         std::fs::create_dir_all(paths::config_dir()).map_err(|e| unopened(&path, e))?;
@@ -2195,7 +2271,17 @@ impl Registry {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        Ok(())
+        // A list with one VM more, beside it: a full disk is told of here too.
+        let file = paths::registry_file();
+        let beside = crate::record::beside(&paths::real(&file));
+        let mut more = std::fs::read(&file).unwrap_or_default();
+        more.resize(more.len() + 4096, b'#');
+        let wrote = crate::record::private_file(&beside).and_then(|mut f| {
+            std::io::Write::write_all(&mut f, &more)?;
+            reims_restore::sys::synced(&f)
+        });
+        let _ = reims_restore::sys::steps::remove_file(&beside);
+        wrote.with_context(|| format!("the list of VMs, {}, can't be written", paths::tilde(&file)))
     }
 
     fn change_within<T>(
@@ -2270,8 +2356,9 @@ impl Registry {
 
 /// How long a change of the registry waits for another reims-ctl that holds it and changes
 /// nothing ([`changing`]). A change takes milliseconds, and seconds where the disk is busy, as its
-/// save waits for the disk.
-const CHANGE_WAIT: Duration = Duration::from_secs(30);
+/// save waits for the disk. A test's waits longer: it may run where a drive takes longer than this
+/// for one save.
+const CHANGE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 30 });
 
 /// How long a change waits before it says what for ([`Registry::change_once_free`]).
 const CHANGE_TELL: Duration = Duration::from_secs(1);
@@ -3110,11 +3197,54 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&past);
     }
 
+    /// A VM with a macOS installer attached has at least the memory the installer starts with, and
+    /// one without can have less.
+    #[test]
+    fn a_vm_with_an_installer_has_the_memory_it_starts_with() {
+        let mut c = x86_64_config();
+        c.memory_mib = INSTALLER_LEAST_MEMORY_MIB;
+        c.check().unwrap();
+        c.memory_mib = 2560;
+        assert_eq!(
+            c.check().unwrap_err().to_string(),
+            "t: a VM with a macOS installer needs at least 3 GB of memory, not 2560 MB, as macOS \
+             26's doesn't start with less: give it more, or eject the installer if macOS is \
+             installed"
+        );
+        c.q35.as_mut().unwrap().installer = None;
+        c.check().unwrap();
+    }
+
+    /// A core's threads are 1 or 2, two of an even count alone, and an arm64 VM's settings name
+    /// none; a VM's file has none where nobody chose them.
+    #[test]
+    fn a_core_has_one_or_two_threads() {
+        let checked = |cpus, threads| {
+            let c = VmConfig {
+                cpus,
+                threads_per_core: threads,
+                ..x86_64_config()
+            };
+            c.check().map_err(|e| format!("{e:#}"))
+        };
+        for (cpus, threads) in [(7, None), (7, Some(1)), (16, Some(2))] {
+            assert_eq!(checked(cpus, threads), Ok(()));
+        }
+        let odd = checked(7, Some(2)).unwrap_err();
+        let said = "7 CPUs can't be cores of 2 threads each: give an even number of CPUs";
+        assert!(odd.contains(said), "{odd}");
+        let three = checked(12, Some(3)).unwrap_err();
+        assert!(three.contains("must be 1 or 2, not 3"), "{three}");
+        let file = toml::to_string(&x86_64_config()).unwrap();
+        assert!(!file.contains("threads_per_core"), "{file}");
+    }
+
     pub(crate) fn x86_64_config() -> VmConfig {
         VmConfig {
             name: "t".into(),
             profile: Profile::Q35X86_64,
             cpus: 4,
+            threads_per_core: None,
             memory_mib: 8192,
             disk: "disk.qcow2".into(),
             disk_format: ImageFormat::Qcow2,
@@ -3864,7 +3994,7 @@ pub(crate) mod tests {
     }
 
     /// The registry's lock as another process, 4242, holds it.
-    fn changing_by_another() -> std::fs::File {
+    pub(crate) fn changing_by_another() -> std::fs::File {
         let file = paths::registry_file();
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let lock = std::fs::File::create(file.with_extension("lock")).unwrap();
@@ -3920,6 +4050,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// A list of VMs that can't be written, as one on a full disk can't, is told of before a create
+    /// downloads: the look for it writes a longer one beside it, and leaves nothing.
+    #[test]
+    fn a_list_that_cannot_be_written_is_told_of_at_once() {
+        let env = crate::testenv::Env::new("registry-unwritable");
+        Registry::change(&mut |_| {}, |reg| reg.add("a", &env.root.join("a"))).unwrap();
+        let list = paths::registry_file();
+        let before = std::fs::read(&list).unwrap();
+        let names = || std::fs::read_dir(list.parent().unwrap()).unwrap().count();
+        Registry::changeable().unwrap();
+        let there = names();
+        let mut told = Vec::new();
+        reims_restore::sys::steps::refused_in_turn(
+            |turn| turn.run(Registry::changeable),
+            |answer, step| {
+                assert_eq!(std::fs::read(&list).unwrap(), before, "{step}");
+                if let Err(e) = answer {
+                    let e = format!("{e:#}");
+                    assert!(
+                        e.contains("the list of VMs") && names() == there,
+                        "{step}: {e}"
+                    );
+                    told.push(step.split(' ').next().unwrap().to_string());
+                }
+            },
+        );
+        assert_eq!(told, ["private_file", "sync"]);
+    }
+
     /// A lock that can't be opened for a moment, as where a virus scanner holds it on Windows, ends
     /// no change, also at the end of a wait for another reims-ctl: its time runs from the first open
     /// that failed, not from the wait's start. Here its mode keeps the file from the test's user,
@@ -3933,23 +4092,33 @@ pub(crate) mod tests {
             return;
         }
         let _env = crate::testenv::Env::new("registry-lock-held-a-moment");
-        let wait = Duration::from_secs(3);
-        let began = Instant::now();
-        let other = changing_by_another();
-        let theirs = std::thread::spawn(move || {
-            let until = |t: Duration| std::thread::sleep(t.saturating_sub(began.elapsed()));
-            let lock = paths::registry_file().with_extension("lock");
-            let mode = |m| std::fs::set_permissions(&lock, PermissionsExt::from_mode(m)).unwrap();
-            until(wait * 2 / 3);
-            mode(0o000);
-            until(wait * 4 / 3);
-            drop(other);
-            mode(0o644);
-        });
-        let ours = |reg: &mut Registry| reg.add("ours", Path::new("/vms/ours"));
-        let changed = Registry::change_within(Some(wait), &mut |_| (), ours);
-        theirs.join().unwrap();
-        changed.unwrap();
+        // Where the host was so busy that the lock closed only after the wait's end, or stayed
+        // closed for as long as one, the round says nothing: a longer one follows.
+        for wait in [3, 12, 48].map(Duration::from_secs) {
+            let other = changing_by_another();
+            let began = Instant::now();
+            let theirs = std::thread::spawn(move || {
+                let until = |t: Duration| std::thread::sleep(t.saturating_sub(began.elapsed()));
+                let lock = paths::registry_file().with_extension("lock");
+                let mode =
+                    |m| std::fs::set_permissions(&lock, PermissionsExt::from_mode(m)).unwrap();
+                until(wait * 2 / 3);
+                let closes = began.elapsed();
+                mode(0o000);
+                let closed = began.elapsed();
+                until(wait * 4 / 3);
+                drop(other);
+                mode(0o644);
+                closed < wait && began.elapsed() - closes < wait
+            });
+            let ours = |reg: &mut Registry| reg.add("ours", Path::new("/vms/ours"));
+            let changed = Registry::change_within(Some(wait), &mut |_| (), ours);
+            if theirs.join().unwrap() {
+                return changed.unwrap();
+            }
+            let _ = std::fs::remove_file(paths::registry_file());
+        }
+        panic!("this host never closed and opened a file within a minute's wait");
     }
 
     /// A change waits for another's however long they take together, as long as it gets them done;
@@ -3957,30 +4126,48 @@ pub(crate) mod tests {
     #[test]
     fn a_change_of_the_registry_waits_while_another_gets_its_own_done() {
         let _env = crate::testenv::Env::new("registry-long-changes");
+        // They go on past two whole waits, and say how many changes they made and the longest they
+        // went without one.
         let busy = |lets_go: Duration| {
+            let mut last = Instant::now();
             let lock = changing_by_another();
             std::thread::spawn(move || {
                 let since = Instant::now();
+                let mut longest = Duration::ZERO;
                 let mut reg = Registry::load().unwrap();
-                // Written with no wait for the drive, as `save` waits: that can take longer than
-                // the change below waits for one.
+                // Written with no wait for the drive, as `save` waits.
                 while since.elapsed() < lets_go {
                     std::thread::sleep(Duration::from_millis(100));
                     let name = format!("theirs{}", reg.vms.len());
                     reg.add(&name, Path::new("/vms/theirs")).unwrap();
                     let list = toml::to_string(&reg).unwrap();
                     std::fs::write(paths::registry_file(), list).unwrap();
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
                 }
                 drop(lock);
-                reg.vms.len()
+                (reg.vms.len(), longest.max(last.elapsed()))
             })
         };
-        let other = busy(Duration::from_secs(5));
-        let wait = Some(Duration::from_secs(2));
-        let ours = |reg: &mut Registry| reg.add("ours", Path::new("/vms/ours"));
-        Registry::change_within(wait, &mut |_| (), ours).unwrap();
-        let theirs = other.join().unwrap();
-        assert_eq!(Registry::load().unwrap().vms.len(), theirs + 1);
+        // Where the host was so busy that they changed nothing for a whole wait, its refusal was
+        // right and the round says nothing: a longer one follows.
+        let waited = [2, 12, 48]
+            .map(Duration::from_secs)
+            .into_iter()
+            .any(|wait| {
+                let other = busy(wait * 5 / 2);
+                let ours = |reg: &mut Registry| reg.add("ours", Path::new("/vms/ours"));
+                let changed = Registry::change_within(Some(wait), &mut |_| (), ours);
+                let (theirs, longest) = other.join().unwrap();
+                if changed.is_err() && longest >= wait {
+                    std::fs::remove_file(paths::registry_file()).unwrap();
+                    return false;
+                }
+                changed.unwrap();
+                assert_eq!(Registry::load().unwrap().vms.len(), theirs + 1);
+                true
+            });
+        assert!(waited, "this host kept a file from being written for 48 s");
 
         // Let go of once the wait has said for whom it waits.
         let mut stuck = Some(changing_by_another());
@@ -4309,7 +4496,7 @@ pub(crate) mod tests {
         .unwrap();
 
         // A QEMU that reims-ctl started from the recorded directory, which names its pid file so.
-        let mut qemu = crate::runtime::test_qemu(&pidfile_in(&dir), 30);
+        let mut qemu = crate::runtime::test_qemu(&pidfile_in(&dir));
         let reg = Registry::load().unwrap();
         let vm = reg.open("old").unwrap();
         let running = crate::runtime::running(&vm);
@@ -4425,6 +4612,8 @@ pub(crate) mod tests {
             w[0].contains("reims-ctl set t --audio-backend none"),
             "{w:?}"
         );
+        c.profile = Profile::VmappleArm64;
+        assert!(c.incompatibilities().is_empty());
     }
 
     /// Silent audio keeps the sound devices, and heard again leaves a backend that was picked.
@@ -4538,6 +4727,20 @@ pub(crate) mod tests {
             let e = check_serial(bad).unwrap_err().to_string();
             assert!(e.contains("1 to 31 letters and digits"), "{bad}: {e}");
         }
+    }
+
+    /// A firmware that extra QEMU arguments give is found as `-bios` and as a `-machine`'s
+    /// `firmware`, and in no other argument.
+    #[test]
+    fn a_firmware_in_the_extra_arguments_is_found() {
+        let of = |args| firmware_in(&split_args(args, "--extra-args").unwrap());
+        assert!(of("-bios /tmp/own.bin"));
+        assert!(of("-vnc :1 --bios own.bin"));
+        assert!(of("-machine gic-version=3,firmware=own.bin"));
+        assert!(of("-M firmware=own.bin"));
+        assert!(!of(""));
+        assert!(!of("-machine gic-version=3 -device x,firmware=y"));
+        assert!(!of("-drive file=-bios"));
     }
 
     /// The serial number extra QEMU arguments give is found in both of `-global`'s forms, the last

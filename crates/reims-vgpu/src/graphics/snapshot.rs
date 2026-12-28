@@ -22,8 +22,10 @@ use reims_vgpu_graphics::wire::{
     RGFX_CMD_OBJECT_DESTROY, RGFX_SURFACE_PAGES_PRIVATE, RgfxPageRun, RgfxSurfacePages,
     RgfxSurfacePagesLayout, RgfxTextureDescriptor,
 };
+use reims_vgpu_video::paravirt::SavedSession;
+use reims_vgpu_video::paravirt::message::GuestUuid;
 use reims_vgpu_vulkan::core::platform::Platform;
-use reims_vgpu_vulkan::core::platform::icb::{KeptCommands, KeptDraw};
+use reims_vgpu_vulkan::core::platform::icb::{KeptCommands, KeptCompute, KeptDispatch, KeptDraw};
 use reims_vgpu_vulkan::core::platform::made_again::{ImportCapture, Number};
 use reims_vgpu_vulkan::core::platform::resource::Texture as _;
 use reims_vgpu_vulkan::core::platform::texture_contents::ContentsInfo;
@@ -31,7 +33,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::error::Error;
 use crate::pool::{
-    BlockCapture, MemoryClass, PoolCarveSnapshot, PoolPieceSnapshot, PoolSnapshot,
+    BlockCapture, BlockHolds, MemoryClass, PoolCarveSnapshot, PoolPieceSnapshot, PoolSnapshot,
     PrivateBlockSnapshot, PrivateBlocksSnapshot, ReplayIdentity, SavedObjectBlock,
 };
 use crate::refused::Refused;
@@ -49,7 +51,7 @@ pub(crate) const SNAPSHOT_MAGIC: &[u8; 8] = b"RVGSNAP1";
 /// Moves with every change of the header's layout and of what a record of it means. metal2vulkan's
 /// replay identity tells only whether a captured block or import means the same to it, not whether
 /// another build of this library wrote the save.
-pub(crate) const SNAPSHOT_VERSION: u32 = 15;
+pub(crate) const SNAPSHOT_VERSION: u32 = 19;
 
 /// The snapshot's last bytes, behind its blocks'.
 pub(crate) const SNAPSHOT_END: [u8; 8] = *b"RVGSNEND";
@@ -209,6 +211,8 @@ pub(crate) struct VgpuSnapshot {
     /// The command buffers the guest's processes were still encoding whose first ops had come.
     pub(crate) early: Vec<SavedEarly>,
     pub(crate) live_values: LiveValues,
+    /// The sessions the guest has open of VideoToolbox's paravirtual path.
+    pub(crate) paravirtual_videos: Vec<SavedSession>,
 }
 
 struct Enc(Vec<u8>);
@@ -249,6 +253,7 @@ impl Enc {
                 self.u64(c.gpu_address);
                 self.u64(c.opaque_buffer_address);
                 self.u64(c.opaque_memory_address);
+                self.u8(u8::from(c.buffers_only));
             }
         }
     }
@@ -379,6 +384,7 @@ impl<'a> Dec<'a> {
                     opaque_buffer_address: self.u64()?,
                     opaque_memory_address: self.u64()?,
                     imported: false,
+                    buffers_only: self.flag()?,
                 }))
             }
             _ => None,
@@ -402,6 +408,21 @@ impl<'a> Dec<'a> {
             },
             strides: self.read_vec(4, Dec::u32)?,
             barrier: self.flag()?,
+            compute: match self.flag()? {
+                false => None,
+                true => Some(KeptCompute {
+                    dispatch: match self.flag()? {
+                        false => None,
+                        true => Some(KeptDispatch {
+                            threads: self.flag()?,
+                            grid: [self.u32()?, self.u32()?, self.u32()?],
+                            threadgroup: [self.u32()?, self.u32()?, self.u32()?],
+                        }),
+                    },
+                    threadgroup_memory: self.read_vec(4, Dec::u32)?,
+                    imageblock: [self.u32()?, self.u32()?],
+                }),
+            },
         })
     }
     fn entries(&mut self) -> Option<Vec<[f32; 4]>> {
@@ -624,6 +645,10 @@ impl VgpuSnapshot {
             e.u32(b.context);
             e.u64(b.len);
             e.u64(b.serial);
+            e.u8(match b.holds {
+                BlockHolds::Anything => 0,
+                BlockHolds::Buffers => 1,
+            });
             e.capture(b.capture);
         });
 
@@ -753,6 +778,17 @@ impl VgpuSnapshot {
                 }
                 e.list(&kept.strides, |e, &stride| e.u32(stride));
                 e.u8(u8::from(kept.barrier));
+                e.u8(u8::from(kept.compute.is_some()));
+                if let Some(compute) = &kept.compute {
+                    e.u8(u8::from(compute.dispatch.is_some()));
+                    if let Some(dispatch) = compute.dispatch {
+                        e.u8(u8::from(dispatch.threads));
+                        let sizes = [dispatch.grid, dispatch.threadgroup];
+                        sizes.as_flattened().iter().for_each(|&axis| e.u32(axis));
+                    }
+                    e.list(&compute.threadgroup_memory, |e, &length| e.u32(length));
+                    compute.imageblock.iter().for_each(|&side| e.u32(side));
+                }
             });
         });
         e.u64(self.next_identifier);
@@ -777,6 +813,10 @@ impl VgpuSnapshot {
                 e.bytes(bytes);
             });
         }
+        e.list(&self.paravirtual_videos, |e, video| {
+            e.0.extend_from_slice(&video.uuid.0);
+            e.bytes(&video.bytes);
+        });
         e.0
     }
 
@@ -844,12 +884,17 @@ impl VgpuSnapshot {
         };
 
         let pb_serial = d.u64()?;
-        let blocks = d.read_vec(29, |d| {
+        let blocks = d.read_vec(30, |d| {
             Some(PrivateBlockSnapshot {
                 gpu_address: d.u64()?,
                 context: d.u32()?,
                 len: d.u64()?,
                 serial: d.u64()?,
+                holds: match d.u8()? {
+                    0 => BlockHolds::Anything,
+                    1 => BlockHolds::Buffers,
+                    _ => return None,
+                },
                 capture: d.capture()?,
             })
         })?;
@@ -969,7 +1014,7 @@ impl VgpuSnapshot {
             };
             Some((of, info))
         })?;
-        let object_blocks = d.read_vec(58, |d| {
+        let object_blocks = d.read_vec(59, |d| {
             Some(SavedObjectBlock {
                 obj_id: d.u64()?,
                 capture: d.capture()??,
@@ -986,7 +1031,7 @@ impl VgpuSnapshot {
         let kept_commands = d.read_vec(12, |d| {
             Some(SavedKept {
                 obj_id: d.u64()?,
-                kept: d.read_vec(22, Dec::kept)?,
+                kept: d.read_vec(23, Dec::kept)?,
             })
         })?;
         let next_identifier = d.u64()?;
@@ -1007,6 +1052,12 @@ impl VgpuSnapshot {
             surface_caches: d.read_vec(16, |d| Some((d.u64()?, d.bytes()?)))?,
             video_sessions: d.read_vec(16, |d| Some((d.u64()?, d.bytes()?)))?,
         };
+        let paravirtual_videos = d.read_vec(24, |d| {
+            Some(SavedSession {
+                uuid: GuestUuid(d.take(16)?.try_into().ok()?),
+                bytes: d.bytes()?,
+            })
+        })?;
         if d.remaining() != 0 {
             return None;
         }
@@ -1031,6 +1082,7 @@ impl VgpuSnapshot {
             displays,
             early,
             live_values,
+            paravirtual_videos,
         })
     }
 }
@@ -1150,6 +1202,7 @@ mod tests {
             displays: Vec::new(),
             early: Vec::new(),
             live_values: LiveValues::default(),
+            paravirtual_videos: Vec::new(),
         }
     }
 
@@ -1162,10 +1215,10 @@ mod tests {
         with_tail.push(0xAA);
         assert!(VgpuSnapshot::decode(&with_tail).is_none());
 
-        assert_eq!(encoded.len(), 166);
+        assert_eq!(encoded.len(), 170);
         for offset in [
             12usize, 20, 28, 36, 52, 69, 73, 85, 89, 93, 97, 101, 105, 109, 113, 117, 122, 126,
-            138, 142, 146, 150, 154, 158, 162,
+            138, 142, 146, 150, 154, 158, 162, 166,
         ] {
             let mut bad = encoded.clone();
             bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1284,10 +1337,16 @@ mod tests {
             context: 1,
             len: 0x2000,
             serial: 1,
+            holds: BlockHolds::Anything,
             capture: None,
         };
         held.private_blocks.blocks = vec![block.clone()];
         assert_eq!(whole(&held), Ok(()));
+        for holds in [BlockHolds::Buffers, BlockHolds::Anything] {
+            held.private_blocks.blocks[0].holds = holds;
+            let read = VgpuSnapshot::decode(&held.encode()).unwrap();
+            assert_eq!(read.private_blocks.blocks[0].holds, holds);
+        }
         held.private_blocks.blocks[0].len = 0x1fff;
         assert!(whole(&held).is_err());
 
@@ -1339,6 +1398,7 @@ mod tests {
                 draw: None,
                 strides: Vec::new(),
                 barrier: true,
+                compute: None,
             };
             SavedKept {
                 obj_id,
@@ -1403,9 +1463,14 @@ mod tests {
             opaque_buffer_address: 5,
             opaque_memory_address: 6,
             imported: false,
+            buffers_only: false,
         };
         let class = MemoryClass::Shared;
-        snap.object_blocks = [capture, BlockCapture { class, ..capture }]
+        let buffers = BlockCapture {
+            buffers_only: true,
+            ..capture
+        };
+        snap.object_blocks = [capture, buffers, BlockCapture { class, ..capture }]
             .map(|capture| SavedObjectBlock { obj_id: 9, capture })
             .to_vec();
         snap.command_zeros = Some(capture);
@@ -1421,6 +1486,20 @@ mod tests {
             draw: None,
             strides: Vec::new(),
             barrier: true,
+            compute: None,
+        };
+        let dispatched = |dispatch| KeptCommands {
+            compute: Some(KeptCompute {
+                dispatch,
+                threadgroup_memory: vec![0, 48],
+                imageblock: [32, 16],
+            }),
+            ..plain.clone()
+        };
+        let threads = |threads| KeptDispatch {
+            threads,
+            grid: [7, 6, 5],
+            threadgroup: [4, 3, 2],
         };
         let lines = |index_type| KeptCommands {
             pipeline: 8,
@@ -1434,7 +1513,15 @@ mod tests {
         };
         snap.kept_commands = vec![SavedKept {
             obj_id: 9,
-            kept: vec![plain.clone(), lines(None), lines(Some(0)), lines(Some(1))],
+            kept: vec![
+                plain.clone(),
+                lines(None),
+                lines(Some(0)),
+                lines(Some(1)),
+                dispatched(None),
+                dispatched(Some(threads(false))),
+                dispatched(Some(threads(true))),
+            ],
         }];
         snap.next_identifier = 77;
         snap.libraries = vec![SavedLibrary(vec![1, 2, 3])];

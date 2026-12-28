@@ -1,5 +1,6 @@
 //! Spares made ahead, off the asker's thread: [`Spares`], which keeps as many spares of an ask as
-//! the guest has decodes in flight (`exported`'s surfaces over Direct3D 11 textures, on Windows).
+//! the guest has decodes in flight (`exported`'s surfaces over Direct3D 11 textures, on Windows),
+//! or as many as its owner sets (`images_ahead`'s, the images of large surfaces).
 //!
 //! An ask takes a spare kept for it, where one is, and hands over to a thread of the spares' own,
 //! which nothing waits for, the makes that bring the ask's spares, kept and being made, back up to
@@ -11,8 +12,8 @@
 //! than the time between two asks, and a run of asks as long as the decodes in flight finds one
 //! each.
 //!
-//! An ask that finds no spare while the spares' thread is making one for it waits for that make
-//! and takes what it made, rather than making its own beside it: two makes at once each took two
+//! An ask that finds no spare while the spares' thread is making one for it, or is about to, waits
+//! for that make and takes what it made, rather than making its own beside it: two makes at once each took two
 //! to three times one alone (**measured**, 2026-11-19, Intel UHD 630, a macOS guest's 4K H.264
 //! playback with its pictures held: in a pass whose asks outran the spares' thread, 78 makes on
 //! the ring took 29.2 ms each and the spares' thread's 162 took 21.0 ms, where the same pass
@@ -23,8 +24,9 @@
 //! and in a refusal scope: a death there makes no spare, is logged once, and ends the makes handed
 //! over with it. At most [`MOST_SPARES`] spares are kept at once, of every ask, the oldest dropped
 //! past them, and the depth is no more than that; the spares go with the [`Spares`], once a make
-//! running then has returned. A spare goes only by an ask's take, so one kept for an ask that
-//! comes no more stays until newer asks push it out, or the [`Spares`] goes.
+//! running then has returned. A spare goes by an ask's take, so one kept for an ask that
+//! comes no more stays until newer asks push it out, the [`Spares`] goes, or its owner lets go of
+//! the old ones ([`Spares::age`]).
 //!
 //! Counted ([`SpareCodes`]): each ask as it uses a spare or finds none, each that waited for a
 //! make with its wait's nanoseconds and the longest, each spare the spares' thread makes, and
@@ -51,7 +53,7 @@ pub(super) const MOST_SPARES: usize = 8;
 /// How long an ask waits at most, in nanoseconds, for the make of its spare running (the module
 /// doc), woken at once as the make ends, before it makes its own: a bound past any one make
 /// measured, so an ask never hangs on a make.
-const TAKE_WAIT_NS: u64 = 100_000_000;
+pub(super) const TAKE_WAIT_NS: u64 = 100_000_000;
 
 /// The kinds a [`Spares`] counts (`reims_vgpu_vulkan::answer::count_measure`): the asks that used a
 /// spare and those that found none, those that waited for a make running, the nanoseconds they
@@ -93,8 +95,9 @@ struct Kept<K, T> {
 }
 
 struct KeptState<K, T> {
-    /// The spares, each with its ask, the oldest first.
-    ready: VecDeque<(K, T)>,
+    /// The spares, each with its ask and when it was kept, by [`Spares::now`]'s clock in
+    /// nanoseconds, the oldest first.
+    ready: VecDeque<(K, u64, T)>,
     /// The ask of each make handed over and not yet done.
     making: Vec<K>,
     /// The ask of the make running, from its gate's take to its spare kept.
@@ -107,8 +110,17 @@ where
 {
     /// The spares of `ask`, kept and being made.
     fn of(&self, ask: &K) -> usize {
-        let ready = self.ready.iter().filter(|(k, _)| k == ask).count();
+        let ready = self.ready.iter().filter(|(k, ..)| k == ask).count();
         ready + self.making.iter().filter(|k| *k == ask).count()
+    }
+
+    /// Whether the make running is `ask`'s, or none runs and one of `ask`'s was handed over: the
+    /// spares' thread is about to begin it, or is between two of a run.
+    fn next_for(&self, ask: &K) -> bool {
+        match &self.running {
+            Some(running) => running == ask,
+            None => self.making.contains(ask),
+        }
     }
 
     /// `n` makes of `ask` done.
@@ -160,22 +172,28 @@ where
         self.depth.store(depth, Ordering::Relaxed);
     }
 
-    /// A spare kept for `ask`, the oldest, no longer kept; where none is and the make running is
-    /// `ask`'s, the spare it keeps, waited for (the module doc); `None` where none is, or the
+    /// A spare kept for `ask`, the oldest, no longer kept; where none is and the make running, or
+    /// about to, is `ask`'s, the spare it keeps, waited for (the module doc); `None` where none is, or the
     /// make made none or ran past the wait. Counted either way, and the wait.
+    #[cfg(any(windows, test))]
     pub(super) fn take(&self, ask: &K) -> Option<T> {
+        self.take_within(ask, TAKE_WAIT_NS)
+    }
+
+    /// `take`, its wait of at most `bound` nanoseconds.
+    pub(super) fn take_within(&self, ask: &K, bound: u64) -> Option<T> {
         let mut state = self.kept.state.lock();
         let (mut waited, mut by) = (None, u64::MAX);
         let taken = loop {
-            if let Some(at) = state.ready.iter().position(|(k, _)| k == ask) {
-                break state.ready.remove(at).map(|(_, spare)| spare);
+            if let Some(at) = state.ready.iter().position(|(k, ..)| k == ask) {
+                break state.ready.remove(at).map(|(.., spare)| spare);
             }
-            if state.running.as_ref() != Some(ask) {
+            if !state.next_for(ask) {
                 break None;
             }
             if waited.is_none() {
                 waited = Some((self.now)());
-                by = now_ns().saturating_add(TAKE_WAIT_NS);
+                by = now_ns().saturating_add(bound);
             }
             let left = by.saturating_sub(now_ns());
             if left == 0 {
@@ -208,11 +226,27 @@ where
     /// being made, up to the depth, made one at a time and each kept once made, the oldest spare
     /// dropped past [`MOST_SPARES`]. `make`'s `None` makes no spare, and ends those makes.
     /// Nothing waits for them.
+    #[cfg(any(windows, test))]
     pub(super) fn want(&self, ask: K, make: impl FnMut() -> Option<T> + Send + 'static) {
+        self.hand_over(ask, make, false);
+    }
+
+    /// `want`, where no spare of another ask is kept or being made; else nothing, so all
+    /// the spares are of one ask and no more than the depth.
+    pub(super) fn want_alone(&self, ask: K, make: impl FnMut() -> Option<T> + Send + 'static) {
+        self.hand_over(ask, make, true);
+    }
+
+    /// `want`'s hand-over, or, where `alone`, [`Self::want_alone`]'s.
+    fn hand_over(&self, ask: K, make: impl FnMut() -> Option<T> + Send + 'static, alone: bool) {
         let depth = self.depth.load(Ordering::Relaxed);
         let need = {
             let mut state = self.kept.state.lock();
-            let need = depth.saturating_sub(state.of(&ask));
+            let of = state.of(&ask);
+            if alone && of < state.ready.len() + state.making.len() {
+                return;
+            }
+            let need = depth.saturating_sub(of);
             state.making.extend(std::iter::repeat_n(ask.clone(), need));
             need
         };
@@ -222,23 +256,45 @@ where
         let kept = Arc::clone(&self.kept);
         let gate = Arc::clone(&self.gate);
         let codes = self.codes;
+        let now = Arc::clone(&self.now);
         (self.maker).submit(
             0,
-            Box::new(move || kept.make_spares(&ask, need, make, &gate, codes)),
+            Box::new(move || kept.make_spares(&ask, need, make, &gate, (codes, &now))),
         );
+    }
+
+    /// Lets go of the spares kept for `most` nanoseconds or more at `now`, each counted as
+    /// dropped: when the oldest left will have been, or, where none is left, when to look again
+    /// while one is being made; `None` where there is nothing to wait for.
+    pub(super) fn age(&self, now: u64, most: u64) -> Option<u64> {
+        let (gone, next) = {
+            let mut state = self.kept.state.lock();
+            let old = (state.ready.iter())
+                .take_while(|&&(_, at, _)| at.saturating_add(most) <= now)
+                .count();
+            let gone: Vec<_> = state.ready.drain(..old).collect();
+            let making = (!state.making.is_empty()).then_some(now);
+            let oldest = state.ready.front().map(|&(_, at, _)| at);
+            (gone, oldest.or(making).map(|at| at.saturating_add(most)))
+        };
+        for _ in &gone {
+            reims_vgpu_vulkan::answer::count_measure(self.codes.dropped);
+        }
+        let_go_of(gone);
+        next
     }
 
     /// Waits until no make is handed over or runs (tests only).
     #[cfg(test)]
-    fn settle(&self) {
+    pub(super) fn settle(&self) {
         self.maker.flush();
     }
 
     /// The asks of the spares kept, the oldest first (tests only).
     #[cfg(test)]
-    fn kept(&self) -> Vec<K> {
+    pub(super) fn kept(&self) -> Vec<K> {
         let state = self.kept.state.lock();
-        state.ready.iter().map(|(k, _)| k.clone()).collect()
+        state.ready.iter().map(|(k, ..)| k.clone()).collect()
     }
 }
 
@@ -268,7 +324,7 @@ impl<K: PartialEq + Clone, T> Kept<K, T> {
         need: usize,
         mut make: impl FnMut() -> Option<T>,
         gate: &RwLock<()>,
-        codes: &SpareCodes,
+        (codes, now): (&SpareCodes, &Now),
     ) {
         for left in (0..need).rev() {
             let made = {
@@ -295,14 +351,14 @@ impl<K: PartialEq + Clone, T> Kept<K, T> {
             state.made(ask, if ended { left + 1 } else { 1 });
             let gone = match made {
                 Some(made) if !self.closed.load(Ordering::Acquire) => {
-                    state.ready.push_back((ask.clone(), made));
+                    state.ready.push_back((ask.clone(), now().as_nanos(), made));
                     if state.ready.len() > MOST_SPARES {
-                        state.ready.pop_front()
+                        state.ready.pop_front().map(|(.., gone)| gone)
                     } else {
                         None
                     }
                 }
-                made => made.map(|made| (ask.clone(), made)),
+                made => made,
             };
             drop(state);
             self.ended.notify_all();
@@ -405,6 +461,10 @@ mod tests {
         has_begun.recv().expect("the make begun");
         (spares, go)
     }
+
+    /// The bound of a take whose make ends once the test lets it: a busy host may run the make's
+    /// thread, or the taker's, only after [`TAKE_WAIT_NS`].
+    const LONG_WAIT_NS: u64 = 60_000_000_000;
 
     /// A make of `ask`'s spares that counts its calls in `makes` and its spares' drops in `gone`.
     fn counting(
@@ -523,7 +583,7 @@ mod tests {
         let codes = waited_as("test-spares-waited-for-the-make");
         let (spares, go) = making(codes);
         std::thread::scope(|s| {
-            let taker = s.spawn(|| spares.take(&1));
+            let taker = s.spawn(|| spares.take_within(&1, LONG_WAIT_NS));
             // The make ends once the taker waits for it: a wake its wait loops past.
             while spares.kept.ended.notify_all() == 0 && !taker.is_finished() {
                 std::thread::yield_now();
@@ -534,6 +594,27 @@ mod tests {
         assert_eq!(counted(codes.waited), 1);
         spares.settle();
         assert!(spares.kept().is_empty());
+    }
+
+    /// An ask that comes once its make is handed over, but not begun, waits for it as for one
+    /// running.
+    #[test]
+    fn a_take_waits_for_its_asks_make_about_to_run() {
+        let codes = waited_as("test-spares-waited-for-one-about-to-run");
+        let gate: Arc<RwLock<()>> = Arc::default();
+        let spares: Spares<u32, u32> = Spares::new("test-spares", Arc::clone(&gate), codes, host());
+        let resetting = gate.write();
+        spares.want(1, || Some(7));
+        assert!(spares.take(&2).is_none(), "another's");
+        std::thread::scope(|s| {
+            let taker = s.spawn(|| spares.take_within(&1, LONG_WAIT_NS));
+            while spares.kept.ended.notify_all() == 0 && !taker.is_finished() {
+                std::thread::yield_now();
+            }
+            drop(resetting);
+            assert_eq!(taker.join().expect("the taker"), Some(7));
+        });
+        assert_eq!(counted(codes.waited), 1);
     }
 
     /// An ask waits only for a make of its own kind: one of another finds none at once.
@@ -571,7 +652,7 @@ mod tests {
         let done = AtomicBool::new(false);
         let took = std::thread::scope(|s| {
             s.spawn(|| {
-                let by = now_ns() + 20 * TAKE_WAIT_NS;
+                let by = now_ns() + 100 * TAKE_WAIT_NS;
                 while !done.load(Ordering::SeqCst) && now_ns() < by {
                     spares.kept.ended.notify_all();
                     std::thread::sleep(Duration::from_millis(2));
@@ -582,7 +663,7 @@ mod tests {
             done.store(true, Ordering::SeqCst);
             now_ns() - begun
         });
-        assert!(took < 10 * TAKE_WAIT_NS, "{took} ns");
+        assert!(took < 50 * TAKE_WAIT_NS, "{took} ns");
         go.send(()).expect("the make running");
         spares.settle();
     }
@@ -606,5 +687,35 @@ mod tests {
         spares.settle();
         assert!(made.load(Ordering::SeqCst));
         assert_eq!(spares.kept(), vec![1]);
+    }
+
+    /// Spares kept as long as the bound go, the oldest first, and the next look is as the oldest
+    /// left reaches it; with none kept, a bound on while one is being made, else never.
+    #[test]
+    fn spares_go_once_kept_as_long_as_the_bound() {
+        use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
+
+        let (makes, gone) = (Arc::default(), Arc::new(AtomicUsize::new(0)));
+        let at = Arc::new(AtomicU64::new(100));
+        let clock = Arc::clone(&at);
+        let now: Now = Arc::new(move || MonoTime::from_nanos(clock.load(Ordering::SeqCst)));
+        let spares: Spares<u32, Counted> = Spares::new("test-spares", Arc::default(), &CODES, now);
+        assert_eq!(spares.age(0, 50), None);
+        for (ask, kept_at) in [(1, 100), (2, 130)] {
+            at.store(kept_at, Ordering::SeqCst);
+            spares.want(ask, counting(ask, &makes, &gone));
+            spares.settle();
+        }
+        assert_eq!(spares.age(149, 50), Some(150));
+        assert_eq!(gone.load(Ordering::SeqCst), 0);
+        assert_eq!(spares.age(150, 50), Some(180));
+        assert_eq!((gone.load(Ordering::SeqCst), spares.kept()), (1, vec![2]));
+        assert_eq!(spares.age(180, 50), None);
+        assert_eq!(gone.load(Ordering::SeqCst), 2);
+
+        let (spares, go) = making(waited_as("test-spares-aged-while-made"));
+        assert_eq!(spares.age(1_000, 50), Some(1_050));
+        go.send(()).expect("the make running");
+        spares.settle();
     }
 }

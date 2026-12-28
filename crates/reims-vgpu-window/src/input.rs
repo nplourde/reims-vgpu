@@ -9,16 +9,15 @@
 
 use std::sync::Arc;
 
+use reims_vgpu_vulkan::core::platform::os::{Clock as _, MonoTime};
+use reims_vgpu_vulkan::os::OsClock;
+
 use crate::beyond::{Back, Beyond, Hold, point_of};
 use crate::config::{PointerBeyond, PointerMotion, ScrollEvent, WindowCallbacks};
 use crate::game::Game;
 use crate::geometry::{self, Rect};
 use crate::grab;
-use crate::keys::{KeyEvent, KeyState};
-
-/// Escape's USB usage.
-#[cfg(any(target_os = "windows", test))]
-const USAGE_ESCAPE: u16 = 0x29;
+use crate::keys::{self, KeyEvent, KeyState};
 
 /// What the window knows when an event reaches it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -170,7 +169,7 @@ impl Guest {
 
     /// Whether a drag with the left button alone is under way over this window's display: not one
     /// gone past the image's edge, nor in a game.
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     pub(crate) fn drags(&self) -> bool {
         self.buttons == crate::config::BUTTON_LEFT && !self.is_locked()
     }
@@ -178,7 +177,7 @@ impl Guest {
     /// Whether the guest's pointer is at an edge of `image`, showing `mode`, that no other display
     /// of the guest's meets: within one of the window's points of it, where a pointer past the
     /// image is held too.
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     pub(crate) fn at_outer_edge(&self, image: Rect, mode: (u16, u16)) -> bool {
         let Some(at) = self.last.map(|last| last.at) else {
             return false;
@@ -199,15 +198,18 @@ impl Guest {
     /// The host's own drag takes the guest's over: every key held is lifted, as the host's drag
     /// takes the keys' ups, and Escape is pressed, which ends a drag in macOS with nothing dropped.
     /// The button stays down until [`Self::drag_out_ended`].
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     pub(crate) fn drag_out_starts(&mut self) {
         self.lift_keys();
-        self.send_keys([KeyEvent::down(USAGE_ESCAPE), KeyEvent::up(USAGE_ESCAPE)]);
+        self.send_keys([
+            KeyEvent::down(keys::USAGE_ESCAPE),
+            KeyEvent::up(keys::USAGE_ESCAPE),
+        ]);
     }
 
     /// The host's own drag took the guest's over and ended: the button goes up where the guest
     /// last had it.
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     pub(crate) fn drag_out_ended(&mut self) {
         self.lift_buttons();
     }
@@ -250,9 +252,16 @@ impl Guest {
         }
     }
 
-    /// Queues `events`, keys down and up.
+    /// Queues `events`, keys down and up: every key the guest is told of goes through here, so the
+    /// game's lock knows of each that types ([`Game::typed`]).
     pub(crate) fn send_keys(&mut self, events: impl IntoIterator<Item = KeyEvent>) {
-        self.out.extend(events.into_iter().map(ToHost::Key));
+        let held = self.keys.held_modifiers();
+        for event in events {
+            if event.down && !held.command && !held.control && keys::types(event.usage) {
+                self.game.typed(OsClock::new().now_mono());
+            }
+            self.out.push(ToHost::Key(event));
+        }
     }
 
     /// The buttons changed while away: the guest's desktop sends them where the pointer is.
@@ -344,6 +353,11 @@ impl Guest {
     /// image only in a drag ([`grab::pointer_outside_image`]). A place said while the pointer is
     /// held still is not the person's, and moves nothing.
     pub(crate) fn moved(&mut self, at: &At, keyboard: bool) {
+        self.moved_at(at, keyboard, OsClock::new().now_mono());
+    }
+
+    /// [`Self::moved`], at `now`.
+    fn moved_at(&mut self, at: &At, keyboard: bool, now: MonoTime) {
         if self.is_locked() {
             return;
         }
@@ -351,11 +365,12 @@ impl Guest {
             return;
         };
         let over = geometry::contains(at.image, point);
+        self.game.swept(point, now);
         if keyboard
             && over
             && !self.stands
             && let Some(motion) = self.motion.clone()
-            && let Some(hold) = self.game.begin(motion.as_ref(), point)
+            && let Some(hold) = self.game.begin_at(motion.as_ref(), point, now)
         {
             self.hold = Some(hold);
             return;
@@ -386,8 +401,17 @@ impl Guest {
         if let Some(motion) = self.motion.clone()
             && let Some(hold) = self.game.moved(motion.as_ref(), by, at.cursor_point())
         {
-            self.hold = Some(hold);
+            self.game_ended(hold);
         }
+    }
+
+    /// The pointer drives the guest's mouse no longer, however that ended: it is let go as `hold`
+    /// says, and the motion the guest has yet to be sent is not to move its cursor away from it.
+    fn game_ended(&mut self, hold: Hold) {
+        if let Some(motion) = &self.motion {
+            motion.end();
+        }
+        self.hold = Some(hold);
     }
 
     /// The pointer gone past the image's edge moved by `by`, in the window's points as the host
@@ -431,7 +455,7 @@ impl Guest {
         if let Some(motion) = self.motion.clone()
             && let Some(hold) = self.game.shown(motion.as_ref(), at.cursor_point())
         {
-            self.hold = Some(hold);
+            self.game_ended(hold);
         }
     }
 
@@ -439,7 +463,7 @@ impl Guest {
     /// was held.
     pub(crate) fn lock_refused(&mut self) {
         if let Some(hold) = self.game.refused() {
-            self.hold = Some(hold);
+            self.game_ended(hold);
             return;
         }
         self.let_go_away();
@@ -486,7 +510,7 @@ impl Guest {
     pub(crate) fn let_go(&mut self) {
         self.lift();
         if let Some(hold) = self.game.end() {
-            self.hold = Some(hold);
+            self.game_ended(hold);
         }
         self.let_go_away();
     }
@@ -508,7 +532,7 @@ impl Guest {
     pub(crate) fn release(&mut self) {
         self.lift_keys();
         if let Some(hold) = self.game.released(self.motion.as_deref()) {
-            self.hold = Some(hold);
+            self.game_ended(hold);
         }
         self.let_go_away();
     }
@@ -516,6 +540,8 @@ impl Guest {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::Ordering;
+
     use reims_vgpu_vulkan::core::sync::Mutex;
 
     use super::*;
@@ -523,6 +549,7 @@ pub(crate) mod tests {
     use crate::game::SETTLE_NS;
     use crate::game::tests::Mouse;
     use crate::keys::FLAG_COMMAND;
+    use crate::shake::tests::sweep;
 
     /// A 100×50 image at the window's origin, a 200×100 guest mode, the pointer at `point`.
     fn at(point: (f64, f64)) -> At {
@@ -1004,6 +1031,186 @@ pub(crate) mod tests {
         assert_eq!(mouse.take(), vec![((3, 0), 0, 0)]);
         assert_eq!(input.take_hold(), Some(Hold::Unlock((30.0, 20.0))));
         assert!(!input.game.is_on());
+    }
+
+    /// A key that types makes the hide after it wait for longer, whichever way the window heard of
+    /// it: a letter does, a modifier, Caps Lock, Escape, a function key, a key's up and one with
+    /// Command or Control held do not
+    #[test]
+    fn a_key_that_types_makes_the_hide_after_it_wait() {
+        const A: u16 = 0x04;
+        for (keys, waits) in [
+            (vec![KeyEvent::down(A), KeyEvent::up(A)], true),
+            (vec![KeyEvent::up(A)], false),
+            (vec![KeyEvent::down(0xE1), KeyEvent::up(0xE1)], false),
+            (KeyEvent::caps_lock_pressed().to_vec(), false),
+            (vec![KeyEvent::down(0x50)], true),
+            (vec![KeyEvent::down(keys::USAGE_ESCAPE)], false),
+            (vec![KeyEvent::down(0x3A), KeyEvent::down(0x45)], false),
+            (vec![KeyEvent::down(0x68), KeyEvent::down(0x73)], false),
+            (vec![], false),
+        ] {
+            let mouse = Arc::new(Mouse::default());
+            let mut input = linked(Some(Arc::clone(&mouse)));
+            input.send_keys(keys.clone());
+            mouse.hide_for(0);
+            input.moved(&at((30.0, 10.0)), true);
+            mouse.hide_for(SETTLE_NS);
+            input.moved(&at((31.0, 10.0)), true);
+            assert_eq!(input.take_hold().is_none(), waits, "{keys:?}");
+        }
+        for held in [0xE0, 0xE3, 0xE4, 0xE7] {
+            let mouse = Arc::new(Mouse::default());
+            let mut input = linked(Some(Arc::clone(&mouse)));
+            let modifier = input.keys.key_down(held, false);
+            input.send_keys(modifier);
+            let key = input.keys.key_down(A, false);
+            input.send_keys(key);
+            mouse.hide_for(0);
+            input.moved(&at((30.0, 10.0)), true);
+            mouse.hide_for(SETTLE_NS);
+            input.moved(&at((31.0, 10.0)), true);
+            assert_eq!(input.take_hold(), Some(Hold::Raw), "{held:#x} held");
+        }
+    }
+
+    /// `input`'s pointer moves each ms from `from` to `to` ms into a hide of the guest's cursor, one
+    /// point a move there and back, or drives `mouse` where it does; whether it drove it at any.
+    fn moves_at_1000_hz(input: &mut Guest, mouse: &Mouse, from: u64, to: u64) -> bool {
+        let mut drove = false;
+        for ms in from..to {
+            mouse.hide_for(ms * 1_000_000);
+            let at = at((20.0 + (ms % 40) as f64, 10.0));
+            if input.game.is_on() {
+                drove = true;
+                input.drive((1.0, 0.0), &at);
+            } else {
+                input.moved(&at, true);
+            }
+        }
+        drove
+    }
+
+    /// The person shakes the pointer to find it, and the guest hides its cursor for the large one it
+    /// draws: every place goes to the tablet, and nothing to the guest's mouse, for as long as the
+    /// shake lasts, 11 s here, a click or a step of the wheel each 25 ms meanwhile
+    #[test]
+    fn a_shaken_pointer_stays_the_tablet_s() {
+        let mouse = Arc::new(Mouse::default());
+        let mut input = linked(Some(Arc::clone(&mouse)));
+        for ms in 0..11_000 {
+            if ms >= 1_000 {
+                mouse.hide_for((ms - 1_000) * 1_000_000);
+            }
+            let (at, now) = (
+                at(sweep(ms, 50.0, 100)),
+                MonoTime::from_nanos((1_000 + ms) * 1_000_000),
+            );
+            input.moved_at(&at, true, now);
+            match ms % 50 {
+                10 => input.button_down(BUTTON_LEFT, None, &at),
+                20 => input.button_up(BUTTON_LEFT, &at),
+                // A wheel's step says where the pointer is once more.
+                35 => input.moved_at(&at, true, now),
+                _ => {}
+            }
+            assert_eq!(input.take_hold(), None, "{ms} ms");
+        }
+        mouse.show();
+        input.cursor_changed(&at((30.0, 25.0)));
+        assert_eq!(input.take_hold(), None, "the pointer was never held");
+        assert_eq!(mouse.take(), vec![]);
+        let sent = sent(&mut input);
+        assert_eq!(sent.last(), Some(&pointer(41, 50, 0)));
+        let downs = |event: &ToHost| matches!(event, ToHost::Pointer(p) if p.buttons != 0);
+        let clicks = sent.windows(2).filter(|w| !downs(&w[0]) && downs(&w[1]));
+        assert_eq!(clicks.count(), 220, "each click the tablet's");
+    }
+
+    /// The person types, the guest hides its cursor for it and takes nothing for 5.6 s, the mouse
+    /// moving 1,000 times a second all the while; then it goes on and shows the cursor. Nothing
+    /// locks the pointer: each place goes to the tablet, the last the host's own, and the guest's
+    /// mouse is sent nothing
+    #[test]
+    fn a_guest_gone_for_seconds_after_typing_takes_no_pointer() {
+        let mouse = Arc::new(Mouse::default());
+        let mut input = linked(Some(Arc::clone(&mouse)));
+        input.send_keys([KeyEvent::down(0x04), KeyEvent::up(0x04)]);
+        mouse.stands.store(true, Ordering::Relaxed);
+        assert!(!moves_at_1000_hz(&mut input, &mouse, 0, 5_600));
+        // It goes on, and shows the cursor within the second an answering guest may take.
+        mouse.stands.store(false, Ordering::Relaxed);
+        assert!(!moves_at_1000_hz(&mut input, &mouse, 5_600, 5_700));
+        mouse.show();
+        input.cursor_changed(&at((39.0, 10.0)));
+        assert_eq!(input.take_hold(), None, "the pointer was never held");
+        assert_eq!(mouse.take(), vec![]);
+        let places = sent(&mut input);
+        assert_eq!(places.last(), Some(&pointer(2 * (20 + 5_699 % 40), 20, 0)));
+    }
+
+    /// A guest that takes nothing any more while the pointer drives its mouse has it let go 5 s
+    /// later, and what it was not sent of the motion forgotten; the tablet has the pointer from
+    /// there, for the rest of that hide, the guest standing or going on, to the host's own place.
+    /// The guest's next hide is a game's
+    #[test]
+    fn a_guest_gone_for_seconds_in_a_lock_gives_the_pointer_back() {
+        let mouse = Arc::new(Mouse::default());
+        let mut input = linked(Some(Arc::clone(&mouse)));
+        assert!(!moves_at_1000_hz(&mut input, &mouse, 0, 50));
+        assert!(moves_at_1000_hz(&mut input, &mouse, 50, 100));
+        assert_eq!(input.take_hold(), Some(Hold::Raw));
+        mouse.stands.store(true, Ordering::Relaxed);
+        for ms in 0..5_000 {
+            mouse.unanswered.store(ms * 1_000_000, Ordering::Relaxed);
+            moves_at_1000_hz(&mut input, &mouse, 100 + ms, 101 + ms);
+            assert_eq!(input.take_hold(), None, "{ms} ms");
+        }
+        mouse.unanswered.store(5_000_000_000, Ordering::Relaxed);
+        moves_at_1000_hz(&mut input, &mouse, 5_100, 5_101);
+        assert!(matches!(input.take_hold(), Some(Hold::Unlock(_))));
+        assert_eq!(mouse.motion_ended.load(Ordering::Relaxed), 1);
+        sent(&mut input);
+        mouse.take();
+        assert!(!moves_at_1000_hz(&mut input, &mouse, 5_101, 5_700));
+        // It goes on and keeps its cursor hidden for a while.
+        mouse.stands.store(false, Ordering::Relaxed);
+        mouse.unanswered.store(0, Ordering::Relaxed);
+        assert!(!moves_at_1000_hz(&mut input, &mouse, 5_700, 8_000));
+        let places = sent(&mut input);
+        assert_eq!(places.last(), Some(&pointer(2 * (20 + 7_999 % 40), 20, 0)));
+        mouse.show();
+        input.cursor_changed(&at((59.0, 10.0)));
+        assert_eq!(input.take_hold(), None);
+        assert_eq!(mouse.take(), vec![], "nothing for its mouse to jump by");
+        assert!(
+            moves_at_1000_hz(&mut input, &mouse, 0, 100),
+            "the next hide"
+        );
+    }
+
+    /// However a lock ends, the motion the guest was not sent is forgotten: at its show, the
+    /// release chord, a refused lock and the keyboard's loss
+    #[test]
+    fn every_end_of_a_lock_ends_the_motion() {
+        let ends: [fn(&mut Guest, &Mouse); 4] = [
+            |input, mouse| {
+                mouse.show();
+                input.cursor_changed(&at((30.0, 10.0)));
+            },
+            |input, _| input.release(),
+            |input, _| input.lock_refused(),
+            |input, _| input.let_go(),
+        ];
+        for (n, end) in ends.into_iter().enumerate() {
+            let mouse = Arc::new(Mouse::default());
+            let mut input = linked(Some(Arc::clone(&mouse)));
+            assert!(moves_at_1000_hz(&mut input, &mouse, 0, 100));
+            assert_eq!(mouse.motion_ended.load(Ordering::Relaxed), 0);
+            end(&mut input, &mouse);
+            assert!(!input.is_locked());
+            assert_eq!(mouse.motion_ended.load(Ordering::Relaxed), 1, "end {n}");
+        }
     }
 
     /// A game's lock ends as the VM or its picture stands, a key held then lifted, the pointer let go

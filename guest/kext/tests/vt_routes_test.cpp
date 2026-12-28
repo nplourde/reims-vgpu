@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace {
 // A `vtpv` header of `type` for `uuid`.
@@ -17,6 +18,74 @@ void header(uint8_t out[kRgfxVtHeaderBytes], const char (&type)[5], uint8_t uuid
 	std::memcpy(out + 8, type, 4);
 	std::memset(out + 16, uuid, kRgfxVtUuidBytes);
 }
+
+// A client's queue, as an IOSharedDataQueue is to it: `rings` counts the messages that came to it
+// empty, for which alone it wakes its reader. A message's place is its own for good.
+struct FakeQueue {
+	std::vector<std::vector<uint8_t>> all;
+	size_t head = 0;
+	uint32_t rings = 0;
+
+	FakeQueue() { all.reserve(1000); }
+	const void *peek() const { return head == all.size() ? nullptr : &all[head]; }
+	bool dequeue(void *data, uint32_t *size)
+	{
+		const uint32_t capacity = *size;
+		*size = static_cast<uint32_t>(all[head].size());
+		if (*size > capacity)
+			return false;
+		std::memcpy(data, all[head++].data(), *size);
+		return true;
+	}
+	void enqueue(const std::vector<uint8_t> &message)
+	{
+		rings += !peek();
+		all.push_back(message);
+	}
+};
+
+// A client as the service holds one: its queue, the messages kept for it and what is known of its
+// reader. `deliver` and `ready` are the service's, message by message.
+struct FakeClient {
+	FakeQueue queue;
+	std::vector<std::vector<uint8_t>> kept;
+	RgfxVtReader reader;
+	bool full = false; // the queue, where it has any message
+
+	void deliver(uint8_t n)
+	{
+		if (kept.empty() && !(full && queue.peek()))
+			queue.enqueue({n, n});
+		else
+			kept.push_back({n, n});
+	}
+	// The reader says that it is ready for more: whether that rang it.
+	bool ready(uint32_t capacity = 4)
+	{
+		const uint32_t rang = queue.rings;
+		uint8_t bytes[4];
+		const bool may = reader.ready(
+		    queue, bytes, capacity, [&](uint32_t at, const uint8_t *message, uint32_t length) {
+			    kept.insert(kept.begin() + at, std::vector<uint8_t>(message, message + length));
+			    return true;
+		    });
+		if (may) {
+			for (const std::vector<uint8_t> &message : kept)
+				queue.enqueue(message);
+			kept.clear();
+			reader.queued(queue);
+		}
+		return queue.rings != rang;
+	}
+	// The reader reads up to `most` messages, each into `read`.
+	void reads(std::vector<uint8_t> &read, uint32_t most)
+	{
+		uint8_t bytes[4];
+		for (uint32_t length = 4; most-- && queue.peek(); length = 4)
+			if (queue.dequeue(bytes, &length))
+				read.push_back(bytes[0]);
+	}
+};
 } // namespace
 
 int main()
@@ -213,6 +282,65 @@ int main()
 		check(rgfxVtPackMessage(0x200, one, 1, lent, 1, out, max) == 0, "a run more does not");
 	}
 
+	// A reader that stops at messages it can't place is rung for those behind them, and reads each
+	// message once and in order, whatever came meanwhile.
+	for (uint32_t stops = 1; stops <= 5; stops++) {
+		FakeClient client;
+		std::vector<uint8_t> read, sent;
+		uint32_t rung = 0;
+		for (uint8_t n = 0; n < 60; n++) {
+			client.full = n % 7 > 4; // now and then
+			client.deliver(n);
+			sent.push_back(n);
+			if (n % 4 != 3 || client.queue.rings == rung)
+				continue; // busy, or asleep
+			rung = client.queue.rings;
+			client.reads(read, stops);
+			client.ready();
+		}
+		client.full = false;
+		for (int i = 0; i < 100 && client.queue.rings != rung; i++) {
+			rung = client.queue.rings;
+			client.reads(read, stops);
+			client.ready();
+		}
+		check(read == sent, "a reader that stops early reads every message, once and in order");
+		check(!client.queue.peek() && client.kept.empty(), "nothing is left for it");
+	}
+
+	// A reader that reads nothing when it is rung is not rung for ever, and is again once it reads.
+	{
+		FakeClient client;
+		std::vector<uint8_t> read;
+		for (uint8_t n = 1; n <= 3; n++)
+			client.deliver(n);
+		uint32_t rung = 0;
+		while (rung < 100 && client.ready())
+			rung++;
+		check(rung == kRgfxVtRingsUnread, "a reader that reads nothing is rung a few times");
+		client.deliver(4);
+		check(!client.ready(), "and no more");
+		client.reads(read, 1);
+		check(client.ready(), "one that reads a message again is rung for the next");
+		client.reads(read, 9);
+		check(client.ready() == false && read == std::vector<uint8_t>({1, 2, 3, 4}),
+		      "and has had each once, in order");
+	}
+
+	// Where a message can't be taken, none behind it is read before those already taken.
+	{
+		FakeClient client;
+		std::vector<uint8_t> read;
+		client.deliver(1);
+		client.queue.enqueue({2, 2, 2});
+		client.deliver(3);
+		check(!client.ready(2), "a message past the room for it is not taken");
+		client.deliver(4);
+		check(!client.ready() && client.kept.size() == 2, "and nothing is queued behind it again");
+		client.reads(read, 9);
+		check(!client.ready() && read == std::vector<uint8_t>({2, 3}), "not even once those are read");
+	}
+
 	// The service serves a host whose caps list a decode entry of H.264 or HEVC with a profile.
 	{
 		RgfxVideoCaps caps = {};
@@ -235,11 +363,19 @@ int main()
 		check(rgfxVtServesDecoders(caps), "an HEVC decoder is served");
 	}
 
-	// The service serves macOS 14 and later.
-	check(!rgfxVtServesRelease(22), "none on macOS 13");
-	check(rgfxVtServesRelease(23) && rgfxVtServesRelease(24) && rgfxVtServesRelease(25) &&
-	          rgfxVtServesRelease(26),
-	      "macOS 14, 15, 26 and 27 are served");
+	// The service serves an arm64 guest of macOS 14 and later.
+	check(!rgfxVtServesRelease(22, false), "none on arm64 macOS 13");
+	check(rgfxVtServesRelease(23, false) && rgfxVtServesRelease(24, false) &&
+	          rgfxVtServesRelease(25, false) && rgfxVtServesRelease(26, false),
+	      "arm64 macOS 14, 15, 26 and 27 are served");
+	// And an x86-64 guest of macOS 14 alone: 15's and 26's VideoToolbox ends its waits for the
+	// host at once, and a program that opens the service on 26 loses AppleGVA's H.264.
+	check(!rgfxVtServesRelease(20, true) && !rgfxVtServesRelease(21, true) &&
+	          !rgfxVtServesRelease(22, true),
+	      "none on x86-64 macOS 11 to 13");
+	check(rgfxVtServesRelease(23, true), "x86-64 macOS 14 is served");
+	check(!rgfxVtServesRelease(24, true) && !rgfxVtServesRelease(25, true),
+	      "none on x86-64 macOS 15 and 26");
 
 	std::printf("vt_routes_test: %d checks passed\n", checks);
 	return 0;

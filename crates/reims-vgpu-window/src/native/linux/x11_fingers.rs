@@ -26,6 +26,8 @@ use std::sync::OnceLock;
 
 use sdl3_sys::everything::SDL_GetTicksNS;
 
+use super::xlib::{quietly, xlib};
+
 /// `GenericEvent` (`X11/X.h`).
 const GENERIC_EVENT: c_int = 35;
 /// `XI_Motion` (`X11/extensions/XI2.h`).
@@ -48,6 +50,13 @@ struct Cookie {
     evtype: c_int,
     cookie: c_uint,
     data: *mut c_void,
+}
+
+/// `XIButtonState`: a bit each for the buttons down.
+#[repr(C)]
+struct Buttons {
+    mask_len: c_int,
+    mask: *const c_uchar,
 }
 
 /// `XIValuatorState`: a bit each for the valuators the event has, and their values in order.
@@ -79,8 +88,7 @@ struct DeviceEvent {
     event_x: f64,
     event_y: f64,
     flags: c_int,
-    buttons_len: c_int,
-    buttons: *const c_uchar,
+    buttons: Buttons,
     valuators: Valuators,
 }
 
@@ -184,10 +192,6 @@ type QueryExtension =
     unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_int, *mut c_int, *mut c_int) -> c_int;
 /// `XInternAtom`.
 type InternAtom = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
-/// `XErrorHandler`.
-type ErrorHandler = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
-/// `XSetErrorHandler`.
-type SetErrorHandler = unsafe extern "C" fn(Option<ErrorHandler>) -> Option<ErrorHandler>;
 /// `XFree`.
 type Free = unsafe extern "C" fn(*mut c_void) -> c_int;
 /// `XIGetProperty`.
@@ -210,7 +214,6 @@ type GetProperty = unsafe extern "C" fn(
 struct Calls {
     query_extension: QueryExtension,
     intern_atom: InternAtom,
-    set_error_handler: SetErrorHandler,
     free: Free,
     get_property: GetProperty,
 }
@@ -244,10 +247,6 @@ fn calls() -> Option<&'static Calls> {
                         x11,
                         c"XInternAtom",
                     )?),
-                    set_error_handler: std::mem::transmute::<*mut c_void, SetErrorHandler>(sym(
-                        x11,
-                        c"XSetErrorHandler",
-                    )?),
                     free: std::mem::transmute::<*mut c_void, Free>(sym(x11, c"XFree")?),
                     get_property: std::mem::transmute::<*mut c_void, GetProperty>(sym(
                         xi,
@@ -276,11 +275,6 @@ unsafe fn input_extension(calls: &Calls, display: *mut c_void) -> Option<c_int> 
     })
 }
 
-/// Takes an X error for an answer, where Xlib's own handler ends the process.
-unsafe extern "C" fn no_error(_display: *mut c_void, _error: *mut c_void) -> c_int {
-    0
-}
-
 /// Whether `device` is a touchpad: it has the driver's property for tapping (the module doc). A
 /// device unplugged since is none.
 ///
@@ -288,6 +282,9 @@ unsafe extern "C" fn no_error(_display: *mut c_void, _error: *mut c_void) -> c_i
 ///
 /// `display` is SDL's, on its thread.
 unsafe fn is_touchpad(calls: &Calls, display: *mut c_void, device: c_int) -> bool {
+    let Some(xlib) = xlib() else {
+        return false;
+    };
     let (mut kind, mut format, mut items, mut left) = (0, 0, 0, 0);
     let mut data = std::ptr::null_mut();
     // SAFETY: the caller's display; the property's data is Xlib's allocation, freed here, unread.
@@ -298,22 +295,22 @@ unsafe fn is_touchpad(calls: &Calls, display: *mut c_void, device: c_int) -> boo
         if atom == 0 {
             return false;
         }
-        let before = (calls.set_error_handler)(Some(no_error));
-        (calls.get_property)(
-            display,
-            device,
-            atom,
-            0,
-            1,
-            0,
-            0,
-            &mut kind,
-            &mut format,
-            &mut items,
-            &mut left,
-            &mut data,
-        );
-        (calls.set_error_handler)(before);
+        quietly(xlib, display, || {
+            (calls.get_property)(
+                display,
+                device,
+                atom,
+                0,
+                1,
+                0,
+                0,
+                &mut kind,
+                &mut format,
+                &mut items,
+                &mut left,
+                &mut data,
+            )
+        });
         if !data.is_null() {
             (calls.free)(data.cast());
         }
@@ -405,7 +402,8 @@ mod tests {
         assert_eq!(offset_of!(DeviceEvent, root), 64);
         assert_eq!(offset_of!(DeviceEvent, root_x), 88);
         assert_eq!(offset_of!(DeviceEvent, flags), 120);
-        assert_eq!(offset_of!(DeviceEvent, valuators), 136);
+        assert_eq!(offset_of!(DeviceEvent, buttons), 128);
+        assert_eq!(offset_of!(DeviceEvent, valuators), 144);
         assert_eq!(offset_of!(Valuators, values), 16);
     }
 

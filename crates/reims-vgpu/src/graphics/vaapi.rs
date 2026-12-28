@@ -138,7 +138,8 @@ use std::sync::{Arc, OnceLock};
 
 use reims_vgpu_graphics::wire::{
     RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE,
-    RGFX_VIDEO_ENCODE, RgfxVideoCodecCaps, RgfxVideoEncodeCaps,
+    RGFX_VIDEO_DECODE_CAP_MAIN10_EVEN_SIDE, RGFX_VIDEO_ENCODE, RGFX_VIDEO_HEVC_MAIN_10,
+    RgfxVideoCodecCaps, RgfxVideoDecodeCaps, RgfxVideoEncodeCaps,
 };
 #[cfg(unix)]
 use reims_vgpu_video::codec::PictureRole;
@@ -183,6 +184,7 @@ use reims_vgpu_vulkan::core::sync::Mutex;
 use super::av1::{GuestAv1, HOST_VIDEO_CODEC_AV1};
 use super::decode::{
     GraphicsVideo, GraphicsVideoSession, GuestDecoder, GuestEncoder, GuestOutput, PlanePages,
+    codec_decode_caps,
 };
 use super::decode_sizes::DecodeSizes;
 use reims_vgpu_video::paravirt::{Decoded, Encoder, EncoderConfig, LandedBy, Stream};
@@ -217,6 +219,17 @@ pub(super) use fill::stand_in_fills;
 pub(super) use gpu_copy::{ScratchCopier, ScratchSource};
 #[cfg(windows)]
 mod rt_windows;
+#[cfg(windows)]
+mod tried_hevc;
+#[cfg(any(windows, test))]
+mod try_once;
+#[cfg(windows)]
+pub(crate) use tried_hevc::{losses, work_of as try_hevc_encode};
+#[cfg(windows)]
+pub(in crate::graphics) use {
+    tried_hevc::checks_directory,
+    try_once::{Kept, State},
+};
 #[cfg(unix)]
 mod xyuv;
 
@@ -311,10 +324,10 @@ pub(crate) fn open_on_rt(
 /// The VA-API video of the rt platform's `device` on Windows: on the DXGI adapter of its GPU, by
 /// the LUID Vulkan answers for it (`rt_platform::HostGpu`), over Mesa's VA-on-D3D12 driver, as
 /// [`open`] opens it; `None`, logged, where its GPU names none. Its pictures land by the CPU's
-/// copy, at the GPU's copy's refusal of each, counted (`rt_windows`). None of VA-API's encoders
-/// is answered, as rt imports no shared Direct3D 12 texture, which an encoder's input would be
-/// written through: H.264 is encoded through Media Foundation, where the driver's encoder there
-/// does what a guest asks (`super::media_foundation`).
+/// copy, at the GPU's copy's refusal of each, counted (`rt_windows`). Of VA-API's encoders HEVC's
+/// alone is answered, where it passed a trial in an earlier run (`tried_hevc`): H.264 is encoded
+/// through Media Foundation, where the driver's encoder there does what a guest asks
+/// (`super::media_foundation`).
 #[cfg(windows)]
 pub(crate) fn open_on_rt(
     device: &RtDevice,
@@ -325,7 +338,10 @@ pub(crate) fn open_on_rt(
         return None;
     };
     let copies: Arc<dyn GpuCopies<reims_vgpu_vulkan::RtPlatform>> =
-        Arc::new(rt_windows::RtCopies::new(luid, Arc::clone(&runtime)));
+        Arc::new(rt_windows::RtCopies::new(luid, Arc::clone(&runtime), {
+            let device = device.clone_ref();
+            Arc::new(move || device.committed())
+        }));
     open::<reims_vgpu_vulkan::RtPlatform>(
         device,
         device.facts().registry_id,
@@ -381,6 +397,9 @@ struct VaapiVideo<P: Platform> {
     imports: Arc<GuestWrites>,
     /// What makes each session's GPU copies of its pictures (the module doc's second way).
     copies: Arc<dyn GpuCopies<P>>,
+    /// The driver's HEVC encoder, where its trial has passed, and the trial where none was run.
+    #[cfg(windows)]
+    hevc: tried_hevc::TriedHevc,
     /// What writes pictures into device caches through their memory, where the platform makes
     /// caches of dma-bufs and the driver's checks passed anything (`cache_writes`, on Unix): made
     /// at its first ask ([`Self::targets`]), as it takes GPU memory, which a graphics device made
@@ -414,14 +433,21 @@ impl<P: Platform> VaapiVideo<P> {
         let started = runtime.now();
         let display = at.open(Arc::clone(&runtime)).map_err(|e| e.to_string())?;
         let capabilities = display.capabilities().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let hevc = {
+            let DisplayAt::Adapter(luid, _) = at;
+            let committed = copies.committed();
+            let work = Box::new(move || committed());
+            tried_hevc::TriedHevc::open(&display, *luid, &capabilities, &runtime, work)
+        };
+        #[cfg(windows)]
+        let tried = hevc.found().map(|(support, _)| support.clone());
+        #[cfg(not(windows))]
+        let tried: Option<EncoderSupport> = None;
         let encoders: Arc<[EncoderSupport]> = if encodes {
             encoder_support(&display).into()
         } else {
-            log::info!(
-                "hardware video: {NAME} at {at}: no encoder answered: the platform reads no \
-                 encoder's sources for it"
-            );
-            Arc::new([])
+            tried.into_iter().collect()
         };
         let encoders = repacked_profiles(encoders, &*copies, at);
         let mut caps = caps_of(&capabilities);
@@ -470,6 +496,14 @@ impl<P: Platform> VaapiVideo<P> {
             min_height: av1_surfaces.and_then(|s| s.min_height).unwrap_or(0),
         });
         super::av1::said(NAME, at, av1);
+        // A check the device's making waits for.
+        #[cfg(windows)]
+        if capabilities
+            .find(Profile::HEVC_MAIN10, Entrypoint::VLD)
+            .is_some()
+        {
+            display.decodes_main10_at_every_size();
+        }
         let imports = Arc::new(GuestWrites::new(&display));
         Ok(Self {
             #[cfg(windows)]
@@ -481,6 +515,8 @@ impl<P: Platform> VaapiVideo<P> {
             writes_imports,
             imports,
             copies,
+            #[cfg(windows)]
+            hevc,
             targets: OnceLock::new(),
             checks: checks.map(Path::to_path_buf),
             decoders,
@@ -506,6 +542,11 @@ impl<P: Platform> VaapiVideo<P> {
         targets.clone()
     }
 
+    /// Whether the driver lists an HEVC Main 10 decoder.
+    fn lists_main10(&self) -> bool {
+        (self.decoders.iter()).any(|config| config.profile == Profile::HEVC_MAIN10)
+    }
+
     /// A session's GPU copier; `Err` with why where the device refuses it, which the session's CPU
     /// copies log.
     fn copier(&self) -> SessionCopier<P> {
@@ -514,35 +555,35 @@ impl<P: Platform> VaapiVideo<P> {
 }
 
 impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
-    #[cfg(not(windows))]
     fn caps(&self) -> Vec<RgfxVideoCodecCaps> {
         self.caps.clone()
     }
 
-    #[cfg(not(windows))]
     fn encode_caps(&self, codec: &RgfxVideoCodecCaps) -> RgfxVideoEncodeCaps {
         encode::encode_caps(codec, &self.encoders)
     }
 
-    /// The driver's decoders, and Media Foundation's encoder once its trial has passed.
-    #[cfg(windows)]
-    fn caps(&self) -> Vec<RgfxVideoCodecCaps> {
-        let encoder = self.copies.encoders().and_then(|e| e.entry());
-        let encoder = encoder.map(|(codec, _)| codec);
-        self.caps.iter().copied().chain(encoder).collect()
-    }
-
-    #[cfg(windows)]
-    fn encode_caps(&self, codec: &RgfxVideoCodecCaps) -> RgfxVideoEncodeCaps {
-        match self.copies.encoders().and_then(|e| e.entry()) {
-            Some((entry, encode)) if entry == *codec => encode,
-            _ => encode::encode_caps(codec, &self.encoders),
-        }
-    }
-
+    /// Media Foundation's encoder is told of here alone, never in [`Self::caps`], as it can be
+    /// found gone again (`super::media_foundation`).
     #[cfg(windows)]
     fn on_later_codec(&self, found: super::decode::LaterCodec) -> bool {
         (self.copies.encoders()).is_some_and(|encoders| encoders.on_found(found))
+    }
+
+    /// The driver's HEVC encoder is tried while they sleep, where it was not yet (`tried_hevc`).
+    #[cfg(windows)]
+    fn displays_asleep(&self, asleep: bool) {
+        self.hevc.asleep(asleep);
+    }
+
+    /// The codec's bounds, and the sizes of HEVC Main 10 the driver decodes wrong
+    /// ([`main10_flags`]).
+    fn decode_caps(&self, codec: &RgfxVideoCodecCaps) -> RgfxVideoDecodeCaps {
+        let every_size = || !self.lists_main10() || self.display.decodes_main10_at_every_size();
+        RgfxVideoDecodeCaps {
+            flags: main10_flags(codec, every_size),
+            ..codec_decode_caps(codec)
+        }
     }
 
     /// Where the platform makes caches of dma-bufs and the driver's checks passed anything
@@ -610,7 +651,8 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
     /// decoder of their chroma format and depth decodes them, by the driver's own answers
     /// ([`declines`]); AV1's at the depths and sizes the driver lists (`super::av1::declines`);
     /// and VP9's where the driver decodes the stream's profile, chroma format, depth and size
-    /// ([`declines_vp9`]).
+    /// ([`declines_vp9`]). A Main 10 stream of a size the driver was found to decode wrong is
+    /// declined too (`Display::declines_main10`).
     fn guest_declines(&self, codec: u32, stream: &Stream) -> Option<String> {
         if codec == HOST_VIDEO_CODEC_AV1 {
             return super::av1::declines(NAME, self.av1, stream);
@@ -619,10 +661,15 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
             return declines_vp9(&self.display, &self.decoders, stream);
         }
         declines(&self.decoders, codec, stream)
+            .or_else(|| declines_main10(codec, stream, |size| self.display.declines_main10(size)))
     }
 
-    /// One for each codec the driver encodes a profile of (`encode::guest_encoders`).
+    /// One for each codec the driver encodes a profile of (`encode::guest_encoders`). None on
+    /// Windows, whose one encoder was tried for an x86-64 guest's sessions alone (`tried_hevc`).
     fn guest_encoders(&self) -> Vec<Encoder> {
+        if cfg!(windows) {
+            return Vec::new();
+        }
         encode::guest_encoders(&self.encoders)
     }
 
@@ -676,6 +723,32 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
             _platform: std::marker::PhantomData,
         }))
     }
+}
+
+/// The flags of `codec`'s decode caps: for an HEVC decode of Main 10, that the host decodes a
+/// stream with an even side alone, where the driver does not decode `every_size` right.
+fn main10_flags(codec: &RgfxVideoCodecCaps, every_size: impl FnOnce() -> bool) -> u32 {
+    let main10 = codec.codec == RGFX_VIDEO_CODEC_HEVC
+        && codec.direction == RGFX_VIDEO_DECODE
+        && codec.profiles & RGFX_VIDEO_HEVC_MAIN_10 != 0;
+    if main10 && !every_size() {
+        RGFX_VIDEO_DECODE_CAP_MAIN10_EVEN_SIDE
+    } else {
+        0
+    }
+}
+
+/// Why the driver decodes `stream`, of `codec`, wrong, as `wrong` says of its coded size where it
+/// is one of HEVC Main 10; `None` where it does not.
+fn declines_main10(
+    codec: u32,
+    stream: &Stream,
+    wrong: impl FnOnce((u32, u32)) -> Option<String>,
+) -> Option<String> {
+    let main10 =
+        codec == RGFX_VIDEO_CODEC_HEVC && !stream.range_extensions && stream.luma_bits == 10;
+    let why = main10.then(|| wrong((stream.width, stream.height)))??;
+    Some(format!("{NAME}: {why}"))
 }
 
 /// Why the driver's decoders among `configs` take none of `stream`'s pictures, a stream of
@@ -1501,6 +1574,16 @@ impl VaStream {
         }
     }
 
+    /// Lets go of the frames an AV1 or VP9 stream's next ones may predict from.
+    fn forget_pictures(&mut self) {
+        match &mut self.codec {
+            // Each of theirs names what it predicts from.
+            Codec::H264(_) | Codec::Hevc(_) => {}
+            Codec::Av1(decoder) => decoder.reset(),
+            Codec::Vp9(decoder) => decoder.reset(),
+        }
+    }
+
     /// The codec its pictures are decoded into device caches as, where they are.
     fn target_codec(&self) -> Option<TargetCodec> {
         match self.codec {
@@ -1675,6 +1758,10 @@ impl<P: Platform> VaGuestDecoder<P> {
 }
 
 impl<P: Platform> GuestDecoder<P> for VaGuestDecoder<P> {
+    fn forget_pictures(&mut self) {
+        self.stream.forget_pictures();
+    }
+
     /// The decoded picture's crop narrows to a region, which then lands as a whole picture does.
     fn decode(
         &mut self,
@@ -2188,6 +2275,12 @@ pub(crate) trait GpuCopies<P: Platform>: Send + Sync {
     #[cfg(windows)]
     fn encoders(&self) -> Option<&super::media_foundation::Encoders> {
         None
+    }
+
+    /// Counts the command buffers the device was given; always 0 by default.
+    #[cfg(windows)]
+    fn committed(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        Arc::new(|| 0)
     }
 }
 

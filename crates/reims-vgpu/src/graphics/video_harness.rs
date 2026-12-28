@@ -5,7 +5,7 @@
 //!
 //! - **Its streams** are our own ([`Stream`]): libvpx's VP9 profile 0 stream of ffmpeg's
 //!   `testsrc2`, with each frame's MD5 over its NV12 planes as `vpxdec` decodes it, which the
-//!   video crate's VP9 tests read too; and, for a Mac host's arm beside it, x264's H.264 High
+//!   video crate's VP9 tests read too; and, for a card's arm beside it, x264's H.264 High
 //!   stream of the same source, with each frame's MD5 as ffmpeg decodes it
 //!   ([`Stream::h264_high`]), and the video crate's AV1 stream of SVT-AV1's
 //!   ([`Stream::av1_main`]). Never a guest's.
@@ -19,7 +19,11 @@
 //!   hardware's write into it is done ([`Point::WriteWait`]'s delays end); nothing writes a
 //!   surface the guest has back (the guest fills it, and finds the fill as it left it); every
 //!   picture emitted noErr is the stream's; every frame is answered within [`MESSAGE_BOUND`]
-//!   of real time, so a run that would hang fails instead.
+//!   of real time, so a run that would hang fails instead, but for one done once its guest is about
+//!   to give the reply up ([`REPLIED_WITHIN`]).
+//! - **A suspend** ([`run_suspended`]): as a frame's buffer is asked for, the VM is saved and the
+//!   session goes on from the save as a new one, whose decoder starts anew; the rules above hold
+//!   across it.
 //! - **Seeds**: a seeded test draws its schedule from each seed of its own list
 //!   ([`Schedule::seeded`]), or from `RVG_VIDEO_SEED` alone where it is set, read only here; a
 //!   failure prints `RVG_VIDEO_SEED=<seed>` and the schedule, which replays the same delays at
@@ -33,9 +37,10 @@
 use std::fmt::Write as _;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Weak};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use reims_vgpu_graphics::VtSurface;
@@ -66,6 +71,12 @@ mod fake;
 /// past the longest a test's schedule holds a frame (a write's 6 s past the device's 5 s wait,
 /// held up to `STALL_HOLD`'s 10 s), well inside nextest's bounds.
 pub(super) const MESSAGE_BOUND: Duration = Duration::from_secs(20);
+
+/// How long after a frame, on the run's clock, the host may still reply to it: it leaves a second of
+/// the 10 s for which the guest waits, and sends none past it.
+const REPLIED_WITHIN: Duration = Duration::from_secs(9);
+/// How long the host takes a frame that a save held to have waited for its reply as the VM goes on.
+const WAITED_BEFORE: Duration = Duration::from_millis(350);
 
 /// How long, in real time, a run's frames and its settling take before the run fails: twice
 /// [`MESSAGE_BOUND`], well inside nextest's bounds.
@@ -107,19 +118,19 @@ const VP9_LAYERS_MD5: &str =
 /// x264's H.264 High stream: 640x360, 30 frames of ffmpeg's `testsrc2`, one IDR picture and no B
 /// slices, so its decode order is its output order, in Annex B (ffmpeg 9.0.2's libx264, x264
 /// core 165 r3222: `-profile:v high -pix_fmt yuv420p -crf 23`, `bframes=0:keyint=30`).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const H264_HIGH: &[u8] = include_bytes!("video_harness/streams/high-640x360.264");
 /// Each picture's MD5 of [`H264_HIGH`], over its NV12 planes as ffmpeg's decoder writes them
 /// (`-pix_fmt nv12 -f framemd5`), in decode order.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const H264_HIGH_MD5: &str = include_str!("video_harness/streams/high-640x360.md5");
 
 /// SVT-AV1's Main stream at 8 bits: 352x288, 17 frames, in IVF.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const AV1_MAIN_IVF: &[u8] =
     include_bytes!("../../../reims-vgpu-video/src/codec/av1/tests/streams/svt-main8.ivf");
 /// Its frames' MD5s over their NV12 planes as dav1d decodes them, one a line.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const AV1_MAIN_MD5: &str =
     include_str!("../../../reims-vgpu-video/src/codec/av1/tests/streams/svt-main8.md5");
 
@@ -170,7 +181,7 @@ impl Stream {
     /// [`H264_HIGH`], its MD5s [`H264_HIGH_MD5`]'s: its `avcC` of its parameter sets, and each
     /// access unit's NAL units but those, each behind a four-byte length, as a sample carries
     /// them.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn h264_high() -> Stream {
         use reims_vgpu_video::codec::encode::{Codec as Encoded, record::Record};
         use reims_vgpu_video::codec::h264::nal::access_units;
@@ -193,12 +204,12 @@ impl Stream {
 
     /// [`AV1_MAIN_IVF`], its MD5s [`AV1_MAIN_MD5`]'s: its `av1C` of its first sample's sequence
     /// header, Main at 8 bits, 4:2:0.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn av1_main() -> Stream {
         let samples = ivf_frames(AV1_MAIN_IVF);
         let md5s: Vec<String> = AV1_MAIN_MD5.lines().map(str::to_owned).collect();
         assert_eq!(samples.len(), md5s.len(), "a picture of each sample");
-        let sequence = reims_vgpu_video::videotoolbox::av1_sequence(&samples[0]);
+        let sequence = reims_vgpu_video::codec::av1::obu::sequence_header_of(&samples[0]);
         Stream {
             name: "svt-main8 (SVT-AV1, 352x288)",
             codec: Codec::Av1,
@@ -238,7 +249,7 @@ impl Stream {
     }
 
     /// Its format description, as a guest's VideoToolbox writes one.
-    fn description(&self) -> Vec<u8> {
+    pub(super) fn description(&self) -> Vec<u8> {
         let (name, record_box): (&[u8], &[u8; 4]) = match self.codec {
             Codec::H264 => (b"\x05H.264", b"avcC"),
             Codec::Av1 => (b"\x03AV1", b"av1C"),
@@ -380,8 +391,12 @@ pub(super) struct Rig {
     pub(super) host: Host,
     pub(super) runtime: Arc<dyn Runtime>,
     /// Run while the guest waits, each [`SLICE`] of real time, with the time it waits for where
-    /// it waits for one: a virtual clock's step ([`QuietClock`]); nothing on a real one.
+    /// it waits for one, and none where it waits for a message: a virtual clock's step
+    /// ([`QuietClock`]); nothing on a real one.
     pub(super) idle: Box<dyn Fn(Option<MonoTime>)>,
+    /// The virtual clock, which is told of what the guest tells the host
+    /// ([`QuietClock::telling`]); none on a real one.
+    pub(super) quiet: Option<Arc<QuietClock>>,
     pub(super) bytes: Box<dyn GuestBytes>,
     pub(super) ram: u64,
     /// The host's page, whole pages of which the surfaces' runs are.
@@ -411,15 +426,19 @@ pub(super) fn host_of(
         profiles,
         max_level,
     }];
-    Host::with_backend(decoders, backend, runtime)
+    let host = Host::with_backend(decoders, backend, runtime);
+    host.keep_for_save();
+    host
 }
 
 /// A runtime over another's virtual clock that knows when its threads' timed waits and sleeps
 /// last began or ended, and the deadlines they wait for, for a rig to move the clock only while
 /// nothing moves on it ([`QuietClock::step`]). Every timed wait of the video crates and of the
 /// device's backend is a [`Runtime::wait_until`] of their runtime's, and every poll's pause a
-/// [`Runtime::sleep_until`].
+/// [`Runtime::sleep_until`]. It knows the sessions' threads too, which it starts: one that waits
+/// for nothing has work, however long a busy host gives it no processor.
 pub(super) struct QuietClock {
+    this: Weak<QuietClock>,
     inner: Arc<dyn Runtime>,
     waits: Mutex<Waits>,
 }
@@ -428,8 +447,78 @@ pub(super) struct QuietClock {
 #[derive(Default)]
 struct Waits {
     moves: u64,
-    deadlines: Vec<MonoTime>,
+    under_way: Vec<Wait>,
+    /// The sessions' threads that have not ended.
+    sessions: Vec<ThreadId>,
+    /// Those started, which are not among them yet.
+    starting: usize,
+    /// Those that wait for another thread, which waits for a time of the clock itself
+    /// ([`QuietClock::behind`]).
+    behind: Vec<ThreadId>,
 }
+
+/// A thread's wait or sleep until a deadline.
+struct Wait {
+    thread: ThreadId,
+    deadline: MonoTime,
+    /// What the guest told the host since it began, which may be what it waits for.
+    told: Option<Told>,
+}
+
+/// When the guest told the host something, for a wait under way.
+#[derive(Clone, Copy)]
+enum Told {
+    /// The wait began before it, and ends by it: the guest answers what a session asks alone, and
+    /// tells it of a frame as it waits for nothing.
+    Since,
+    /// The wait began as it was told, at this real time: it may end by it, or be the next one.
+    As(MonoTime),
+}
+
+/// How long, in real time, a wait that began as the guest told the host something may end by it.
+const TOLD_AS: Duration = Duration::from_millis(300);
+
+impl Waits {
+    /// Whether a session has work at `now`: its thread waits for nothing, or for a time that has
+    /// come, or was told something it has not looked at.
+    fn sessions_work(&self, now: MonoTime) -> bool {
+        let looks = |wait: &Wait| match wait.told {
+            None => false,
+            Some(Told::Since) => true,
+            Some(Told::As(at)) => StdRuntime.elapsed_since(at) < TOLD_AS,
+        };
+        let waits = |session: &ThreadId| {
+            self.behind.contains(session)
+                || (self.under_way.iter())
+                    .any(|wait| wait.thread == *session && wait.deadline > now && !looks(wait))
+        };
+        self.starting > 0 || !self.sessions.iter().all(waits)
+    }
+}
+
+/// A session's thread, among [`Waits::sessions`] until it ends.
+struct SessionThread(Arc<QuietClock>);
+
+impl SessionThread {
+    fn started(clock: Arc<QuietClock>) -> Self {
+        {
+            let mut waits = clock.waits.lock();
+            waits.starting -= 1;
+            waits.sessions.push(std::thread::current().id());
+        }
+        Self(clock)
+    }
+}
+
+impl Drop for SessionThread {
+    fn drop(&mut self) {
+        let this = std::thread::current().id();
+        self.0.waits.lock().sessions.retain(|&of| of != this);
+    }
+}
+
+/// The name of a decoder session's thread.
+const SESSIONS_THREAD: &str = "reims-vgpu-video.vt-decoder";
 
 /// The least virtual time a step moves the clock: a poll's pause (`DEVICE_WAIT`'s 1 ms) is then
 /// asked again each 50 ms, so that a wait of seconds takes a hundred steps or so.
@@ -438,7 +527,8 @@ const STEP: Duration = Duration::from_millis(50);
 impl QuietClock {
     /// `inner`, whose clock is virtual.
     pub(super) fn over(inner: Arc<dyn Runtime>) -> Arc<QuietClock> {
-        Arc::new(QuietClock {
+        Arc::new_cyclic(|this| QuietClock {
+            this: Weak::clone(this),
             inner,
             waits: Mutex::new(Waits::default()),
         })
@@ -446,20 +536,22 @@ impl QuietClock {
 
     /// How far to move the clock now, given its waits' count `seen` at the last step (updated):
     /// nothing where a wait began or ended since, or none waits for a deadline and the guest for
-    /// no time (`horizon`); else to the earliest of their deadlines and the horizon, at least
+    /// no time (`horizon`), or the guest waits for a message and a session has work, of which that
+    /// message comes; else to the earliest of their deadlines and the horizon, at least
     /// [`STEP`] on.
     pub(super) fn step(&self, seen: &mut u64, horizon: Option<MonoTime>) -> Option<Duration> {
-        let (moves, earliest) = {
+        let now = self.inner.now();
+        let (moves, earliest, works) = {
             let waits = self.waits.lock();
-            let earliest = (waits.deadlines.iter().copied())
+            let earliest = (waits.under_way.iter().map(|wait| wait.deadline))
                 .filter(|&d| d != MonoTime::END)
                 .min();
-            (waits.moves, earliest)
+            let works = horizon.is_none() && waits.sessions_work(now);
+            (waits.moves, earliest, works)
         };
-        if std::mem::replace(seen, moves) != moves {
+        if std::mem::replace(seen, moves) != moves || works {
             return None;
         }
-        let now = self.inner.now();
         let target = [earliest, horizon]
             .into_iter()
             .flatten()
@@ -468,26 +560,66 @@ impl QuietClock {
         Some(target.saturating_duration_since(now).max(STEP))
     }
 
+    /// Has the guest tell the host something, which `tell` does.
+    pub(super) fn telling<T>(&self, tell: impl FnOnce() -> T) -> T {
+        for wait in &mut self.waits.lock().under_way {
+            wait.told = Some(Told::Since);
+        }
+        let told = tell();
+        let now = StdRuntime.now();
+        for wait in &mut self.waits.lock().under_way {
+            wait.told.get_or_insert(Told::As(now));
+        }
+        told
+    }
+
+    /// Whether the thread `of` waits, by no wait of this runtime's, for this one, which waits for a
+    /// time of the clock itself: a session's thread for its device's GPU.
+    #[cfg(target_os = "linux")]
+    pub(super) fn behind(&self, of: ThreadId, waits: bool) {
+        let behind = &mut self.waits.lock().behind;
+        behind.retain(|&thread| thread != of);
+        if waits {
+            behind.push(of);
+        }
+    }
+
     /// A wait or a sleep until `deadline` begins: a move, and its deadline waited for.
     fn begins(&self, deadline: MonoTime) {
         let mut waits = self.waits.lock();
         waits.moves += 1;
-        waits.deadlines.push(deadline);
+        waits.under_way.push(Wait {
+            thread: std::thread::current().id(),
+            deadline,
+            told: None,
+        });
     }
 
-    /// A wait or a sleep until `deadline` ends: a move, and its deadline no longer waited for.
-    fn ends(&self, deadline: MonoTime) {
+    /// This thread's wait or sleep ends: a move, and its deadline no longer waited for.
+    fn ends(&self) {
         let mut waits = self.waits.lock();
         waits.moves += 1;
-        if let Some(at) = waits.deadlines.iter().position(|&d| d == deadline) {
-            waits.deadlines.swap_remove(at);
+        let this = std::thread::current().id();
+        if let Some(at) = waits.under_way.iter().position(|wait| wait.thread == this) {
+            waits.under_way.swap_remove(at);
         }
     }
 }
 
 impl Runtime for QuietClock {
     fn spawn(&self, name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
-        self.inner.spawn(name, body)
+        let clock = (name == SESSIONS_THREAD)
+            .then(|| self.this.upgrade())
+            .flatten();
+        let Some(clock) = clock else {
+            return self.inner.spawn(name, body);
+        };
+        self.waits.lock().starting += 1;
+        let body = move || {
+            let _among = SessionThread::started(clock);
+            body();
+        };
+        self.inner.spawn(name, Box::new(body))
     }
 
     fn now(&self) -> MonoTime {
@@ -502,14 +634,14 @@ impl Runtime for QuietClock {
     ) -> TimedOut {
         self.begins(deadline);
         let timed_out = self.inner.wait_until(cv, rings, deadline);
-        self.ends(deadline);
+        self.ends();
         timed_out
     }
 
     fn sleep_until(&self, deadline: MonoTime) {
         self.begins(deadline);
         self.inner.sleep_until(deadline);
-        self.ends(deadline);
+        self.ends();
     }
 
     fn exit_step_at(&self, site: &'static std::panic::Location<'static>) -> Option<ExitStep> {
@@ -573,8 +705,11 @@ pub(super) struct FrameOutcome {
     pub(super) verdict: Verdict,
     /// When its surface went back.
     rels: Option<MonoTime>,
-    /// Its `dfrm` reply's status; `None` where none came within [`MESSAGE_BOUND`].
+    /// Its `dfrm` reply's status; `None` where none came within [`MESSAGE_BOUND`], or
+    /// [`Self::late`].
     pub(super) reply: Option<OsStatus>,
+    /// Whether it was done past [`REPLIED_WITHIN`], so that no reply is to come.
+    late: bool,
     /// The points reached while it was played, from its `dfrm` to its reply: their place in the
     /// run's [`Run::hits`].
     hits: std::ops::Range<usize>,
@@ -629,10 +764,13 @@ struct Guest<'a> {
     height: u32,
     /// When the run began, in real time ([`RUN_BOUND`]).
     began: MonoTime,
+    /// The frames as whose buffer is asked for the VM is suspended and goes on
+    /// ([`Self::suspend`]).
+    suspends: Vec<i64>,
 }
 
 impl<'a> Guest<'a> {
-    fn new(rig: &'a Rig, stream: &Stream) -> Self {
+    fn new(rig: &'a Rig, stream: &Stream, suspends: &[i64]) -> Self {
         let (sender, sent) = mpsc::channel();
         let link: Arc<dyn Link> = Arc::new(RecordingLink {
             runtime: Arc::clone(&rig.runtime),
@@ -661,6 +799,7 @@ impl<'a> Guest<'a> {
             width: stream.width,
             height: stream.height,
             began: StdRuntime.now(),
+            suspends: suspends.to_vec(),
         }
     }
 
@@ -689,7 +828,12 @@ impl<'a> Guest<'a> {
         let surfaces = (lent.into_iter())
             .map(|s| Arc::new(GuestSurface::new(s)) as Arc<dyn LentSurface>)
             .collect();
-        (self.rig.host).deliver_lending(&bytes, surfaces, Some(Arc::clone(&self.link)))
+        let link = Some(Arc::clone(&self.link));
+        let deliver = || self.rig.host.deliver_lending(&bytes, surfaces, link);
+        match &self.rig.quiet {
+            Some(quiet) => quiet.telling(deliver),
+            None => deliver(),
+        }
     }
 
     /// The host's next message, waited for one [`SLICE`] where none is there. The wait is a sleep,
@@ -706,21 +850,25 @@ impl<'a> Guest<'a> {
     }
 
     /// The host's next message within [`MESSAGE_BOUND`] of real time, recorded, the rig's clock
-    /// stepped while none comes.
-    fn next(&mut self) -> Option<(MonoTime, Vec<u8>)> {
+    /// stepped while none comes. Where there is an `until`, by then on the run's clock, which is
+    /// not stepped: the message is one the session sends without a wait, or no more.
+    fn next(&mut self, until: Option<MonoTime>) -> Option<(MonoTime, Vec<u8>)> {
         let real = StdRuntime;
         let started = real.now();
         loop {
+            let over = until.is_some_and(|until| self.rig.runtime.now() > until);
             match self.take() {
                 Ok((at, bytes)) => {
                     self.record.entries.push(entry_of(at, Way::ToGuest, &bytes));
                     return Some((at, bytes));
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    if self.past_bounds(started) {
+                    if over || self.past_bounds(started) {
                         return None;
                     }
-                    (self.rig.idle)(None);
+                    if until.is_none() {
+                        (self.rig.idle)(None);
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => return None,
             }
@@ -759,7 +907,7 @@ impl<'a> Guest<'a> {
             },
         );
         loop {
-            let (_, bytes) = self.next().ok_or("no reply to the start")?;
+            let (_, bytes) = self.next(None).ok_or("no reply to the start")?;
             let header = read_header(&bytes, 0).map_err(|e| format!("{e}"))?;
             if header.message_type == FourCc::new(*b"dsta") {
                 let status = status_of(&bytes);
@@ -782,6 +930,7 @@ impl<'a> Guest<'a> {
             ..SampleBuffer::default()
         }
         .serialize();
+        let (mut since, mut waited) = (self.rig.runtime.now(), Duration::ZERO);
         self.send(
             b"dfrm",
             MessageFlags::GUEST_EXPECTS_REPLY,
@@ -801,9 +950,17 @@ impl<'a> Guest<'a> {
             verdict: Verdict::None,
             rels: None,
             reply: None,
+            late: false,
             hits: 0..0,
         };
-        while let Some((at, bytes)) = self.next() {
+        loop {
+            // All but its reply has come: that comes in time, or not at all.
+            let done = out.emitted.is_some() && (out.lent.is_none() || out.rels.is_some());
+            let until = done.then(|| since.saturating_add(REPLIED_WITHIN.saturating_sub(waited)));
+            let Some((at, bytes)) = self.next(until) else {
+                out.late = until.is_some_and(|until| self.rig.runtime.now() > until);
+                break;
+            };
             if let Some(ids) = rels_of(&bytes) {
                 for lend in ids {
                     self.took_back(lend, at, &mut out);
@@ -814,7 +971,15 @@ impl<'a> Guest<'a> {
                 continue;
             };
             match &header.message_type.to_be_bytes() {
-                b"Dbuf" => self.lend(&header, at, &mut out),
+                b"Dbuf" => match self.suspends.iter().position(|&at| at == frame) {
+                    // It is asked for again once the VM goes on.
+                    Some(at) => {
+                        self.suspends.remove(at);
+                        self.suspend();
+                        (since, waited) = (self.rig.runtime.now(), WAITED_BEFORE);
+                    }
+                    None => self.lend(&header, at, &mut out),
+                },
                 b"Demt" => {
                     out.emitted = status_of(&bytes);
                     out.info = info_of(&bytes);
@@ -833,6 +998,28 @@ impl<'a> Guest<'a> {
             }
         }
         out
+    }
+
+    /// Suspends the VM and has it go on: the session stands still and is saved, ends with its
+    /// decoder as the process that ran it does, and is made again of the save.
+    fn suspend(&mut self) {
+        let host = &self.rig.host;
+        assert_eq!(
+            host.unsavable_sessions(),
+            [],
+            "a session a save can't write"
+        );
+        host.stand();
+        let started = StdRuntime.now();
+        while host.sessions_at_work() > 0 {
+            assert!(!self.past_bounds(started), "a session that does not stand");
+            (self.rig.idle)(None);
+        }
+        let saved = host.saved().expect("the session saved");
+        host.end_sessions();
+        assert_eq!(host.sessions_left(MESSAGE_BOUND), 0);
+        assert!(host.restore(&saved, &self.link, &GuestSurface::lent_again));
+        host.go_on();
     }
 
     /// Answers `Dbuf` `header` with the next surface the host does not hold, lent.
@@ -962,6 +1149,7 @@ impl<'a> Guest<'a> {
                     verdict: Verdict::None,
                     rels: None,
                     reply: None,
+                    late: false,
                     hits: 0..0,
                 };
                 for lend in rels_of(&bytes).unwrap_or_default() {
@@ -1035,8 +1223,31 @@ fn entry_of(at: MonoTime, way: Way, bytes: &[u8]) -> Entry {
 /// until every delay it gave has passed, and a second more for what the host lets go of then,
 /// and ends the session.
 pub(super) fn run(rig: &Rig, stream: &Stream, frames: Option<usize>, schedule: Schedule) -> Run {
+    played(rig, stream, frames, schedule, &[])
+}
+
+/// [`run`] of `stream` whole with no delay, the VM suspended and going on in the middle of each of
+/// the frames `suspends` ([`Guest::suspend`]): asserts that every picture is the stream's and every
+/// rule is kept.
+pub(super) fn run_suspended(rig: &Rig, stream: &Stream, suspends: &[i64]) {
+    let played = played(rig, stream, None, Schedule::new(), suspends);
+    played.assert_kept();
+    assert_eq!(played.frames.len(), stream.samples.len());
+    for frame in &played.frames {
+        assert_eq!(frame.verdict, Verdict::Matches, "{}", played.report());
+    }
+}
+
+/// [`run`], suspended at each of `suspends` ([`run_suspended`]).
+fn played(
+    rig: &Rig,
+    stream: &Stream,
+    frames: Option<usize>,
+    schedule: Schedule,
+    suspends: &[i64],
+) -> Run {
     let installed = video_delay::install(schedule.clone(), Arc::clone(&rig.runtime));
-    let mut guest = Guest::new(rig, stream);
+    let mut guest = Guest::new(rig, stream, suspends);
     let mut outcomes = Vec::new();
     match guest.open(stream) {
         Ok(()) => {
@@ -1048,7 +1259,7 @@ pub(super) fn run(rig: &Rig, stream: &Stream, frames: Option<usize>, schedule: S
                 let from = installed.hits().len();
                 let mut outcome = guest.frame(n as i64, sample, md5);
                 outcome.hits = from..installed.hits().len();
-                let hung = outcome.reply.is_none();
+                let hung = outcome.reply.is_none() && !outcome.late;
                 outcomes.push(outcome);
                 if hung {
                     break;
@@ -1096,7 +1307,7 @@ impl Run {
         let mut faults = Vec::new();
         for frame in &self.frames {
             let n = frame.frame;
-            if frame.reply.is_none() {
+            if frame.reply.is_none() && !frame.late {
                 faults.push(format!(
                     "frame {n}: no reply within {MESSAGE_BOUND:?} of real time, or the run's \
                      {RUN_BOUND:?}"
@@ -1186,8 +1397,11 @@ impl Run {
         for frame in &self.frames {
             let _ = writeln!(
                 text,
-                "  frame {}: {:?}, reply {:?}",
-                frame.frame, frame.verdict, frame.reply
+                "  frame {}: {:?}, reply {:?}{}",
+                frame.frame,
+                frame.verdict,
+                frame.reply,
+                if frame.late { ", too late for one" } else { "" }
             );
         }
         text

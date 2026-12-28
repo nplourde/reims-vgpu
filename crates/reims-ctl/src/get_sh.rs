@@ -9,6 +9,9 @@ use std::process::Command;
 
 const VERSION: &str = "2026-12-29.0123abc";
 
+/// The home's folder, whose name a shell takes for more than one word unless it is quoted.
+const HOME: &str = "home of O'Hara";
+
 /// A home, and a release of `platform` to be had with the stand-in `curl`, which serves the files
 /// of `served`.
 struct Release {
@@ -29,7 +32,7 @@ impl Release {
         for dir in [
             &bin,
             &root.join("served"),
-            &root.join("home"),
+            &root.join(HOME),
             &root.join("stand-ins"),
         ] {
             std::fs::create_dir_all(dir).unwrap();
@@ -40,8 +43,8 @@ impl Release {
         // Each says that it ran.
         for p in ["reims-ctl", "reims-ctl-gui"] {
             let script = format!(
-                "#!/bin/sh\necho \"{p} $*\" >>'{}'\n",
-                release.ran_file().display()
+                "#!/bin/sh\necho \"{p} $*\" >>{}\n",
+                crate::testenv::sh(&release.ran_file())
             );
             program(&bin.join(p), &script);
         }
@@ -57,8 +60,8 @@ impl Release {
             &format!(
                 "to=/dev/stdout\nwhile [ $# -gt 1 ]; do\n  [ \"$1\" != -o ] || to=$2\n  shift\ndone\n\
                  case $1 in\n  */latest) printf '%s' 'https://host.test/releases/tag/{VERSION}' ;;\n  \
-                 *) cat '{}/served/'\"${{1##*/}}\" >\"$to\" ;;\nesac",
-                root.display()
+                 *) cat {}/served/\"${{1##*/}}\" >\"$to\" ;;\nesac",
+                crate::testenv::sh(root)
             ),
         );
         release.answers(
@@ -93,7 +96,7 @@ impl Release {
     }
 
     fn home(&self) -> PathBuf {
-        self.env.root.join("home")
+        self.env.root.join(HOME)
     }
 
     /// The folder it goes in.
@@ -175,6 +178,11 @@ fn a_release_that_macos_will_ask_about_runs_nothing_and_says_so() {
     }
 }
 
+/// `path` between apostrophes, as the app names the program it starts (app_entry.rs).
+fn word(path: &Path) -> String {
+    format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"))
+}
+
 /// On a Mac the window opens as the app that reims-ctl put among the person's, whose name and icon
 /// the Dock then has; and as the program where the app is another install's.
 #[test]
@@ -185,11 +193,16 @@ fn a_mac_opens_the_app_and_not_the_program() {
         let starts = app.join("Contents/MacOS/reims-ctl");
         std::fs::create_dir_all(starts.parent().unwrap()).unwrap();
         let gui = theirs(&release).join("bin/reims-ctl-gui");
-        std::fs::write(&starts, format!("exec '{}'\n", gui.display())).unwrap();
+        std::fs::write(&starts, format!("exec {} \"$@\"\n", word(&gui))).unwrap();
         let ran = release.ran_file();
-        release.answers("open", &format!("echo \"open $*\" >>'{}'", ran.display()));
+        release.answers(
+            "open",
+            &format!("echo \"open $*\" >>{}", crate::testenv::sh(&ran)),
+        );
         let (done, said) = release.get();
         assert!(done, "{said}");
+        let run = format!("run {};", word(&release.folder().join("bin/reims-ctl")));
+        assert!(said.contains(&run), "{said}");
         let app = format!("open {}\n", app.display());
         // The program is started beside the script, which may end first.
         let program = "reims-ctl-gui \n";

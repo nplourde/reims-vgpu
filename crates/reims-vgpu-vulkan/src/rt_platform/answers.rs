@@ -46,9 +46,10 @@
 //!   (macOS 26.7.1, `oracle_caps`) and the M3 Max answer yes;
 //! - `programmableSamplePositionsSupported` is rt's (its
 //!   `Device::programmable_sample_positions_supported`): yes where the device lists
-//!   `VK_EXT_sample_locations` with Metal's grid of positions at every sample count it renders,
-//!   and no elsewhere, where rt refuses a pass's positions other than the defaults, as Metal
-//!   refuses them on a device that does not support them;
+//!   `VK_EXT_sample_locations` with Metal's grid of positions at every sample count it renders
+//!   and has unified image layouts (`unifiedImageLayouts`), without which no pass with a depth
+//!   attachment could take them, and no elsewhere, where rt refuses a pass's positions other than
+//!   the defaults, as Metal refuses them on a device that does not support them;
 //! - whether the guest's OpenGL renderer is given the settings that leave its provoking vertex, its
 //!   polygons drawn as points, its strips' restart index and its clip space's z to the driver
 //!   (`Flags`' `supports_gl_raster_modes`) is rt's: yes where it draws all four
@@ -183,6 +184,10 @@ pub struct Facts {
     /// On a GPU that shares the host's memory, the most of it the device may hold for the guest,
     /// rt's `DeviceOptions::host_memory_limit`, where it was opened with one.
     pub shared_limit: Option<u64>,
+    /// Whether the device's driver may keep a buffer's memory compressed under a texture over it,
+    /// so rt takes the Private blocks for buffers alone of another memory than those a heap lies in
+    /// (its floor's `DriverBug::AliasCompression`, `Device::take_buffer_block`).
+    pub buffers_apart: bool,
     /// The host's page size.
     pub page_size: u64,
     /// rt's `heapBufferSizeAndAlignWithLength:options:` of a page of Private storage.
@@ -468,6 +473,7 @@ pub(crate) mod tests {
             float32_msaa: true,
             device_local: 8 << 30,
             shared_limit: None,
+            buffers_apart: false,
             page_size: 4096,
             heap_buffer_page_private: SizeAndAlign {
                 size: 4096,

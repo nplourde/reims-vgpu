@@ -1,10 +1,13 @@
 //! What a Wi-Fi card can do, as its driver says (include/uapi/linux/nl80211.h), and where on it
 //! the link has a place beside the host's own connection.
 
+use std::fmt;
+
+use reims_vgpu_awdl::follow::MET;
 use reims_vgpu_awdl::service::{Channels, Plan};
 
 use crate::attributes::{number, read};
-use crate::shown::Use;
+use crate::shown::{Band, Use, Width};
 
 /// Attributes of a card's description and of an interface's.
 pub mod attribute {
@@ -19,6 +22,8 @@ pub mod attribute {
     pub const WIPHY_FREQ: u16 = 38;
     pub const WIPHY_ANTENNA_AVAIL_TX: u16 = 113;
     pub const INTERFACE_COMBINATIONS: u16 = 120;
+    pub const SSID: u16 = 52;
+    pub const WDEV: u16 = 153;
     pub const CHANNEL_WIDTH: u16 = 159;
     pub const CENTER_FREQ1: u16 = 160;
     pub const CENTER_FREQ2: u16 = 161;
@@ -50,8 +55,12 @@ pub struct Card {
     pub channels: u32,
     /// The antennas it sends by, a bit each. None where its driver names none.
     pub antennas: u32,
+    /// The bands it has channels in, of those a network may be on.
+    pub bands: Vec<Band>,
     /// The frequencies it may start a group owner on, in MHz.
     free: Vec<u32>,
+    /// Those it cannot use in any part of an 80 MHz channel.
+    no_eighty: Vec<u32>,
     /// What it hears of 802.11n and 802.11ac, in the 2.4 GHz band and in the 5 GHz one.
     hears: [Hears; 2],
 }
@@ -146,42 +155,58 @@ fn beside(combination: &[u8]) -> u32 {
     if both && most >= 2 { channels } else { 0 }
 }
 
-/// The frequencies in the driver's bands on which it may begin to send.
-fn free(bands: &[u8]) -> impl Iterator<Item = u32> {
+/// The frequencies in the driver's bands on which it may begin to send, and whether
+/// the driver rules out an 80 MHz channel that includes the frequency.
+fn free(bands: &[u8]) -> impl Iterator<Item = (u32, bool)> {
     read(bands)
         .flat_map(|(_, band)| read(band))
         .filter(|(kind, _)| *kind == 1)
         .flat_map(|(_, frequencies)| read(frequencies))
         .filter_map(|(_, frequency)| {
             let mut mhz = None;
+            let mut no_eighty = false;
             for (kind, value) in read(frequency) {
                 match kind {
                     1 => mhz = number(value),
-                    // Off, only for listening, and shared with radars.
-                    2 | 3 | 5 => return None,
+                    // Off, only for listening, shared with radars, or no 20 MHz operation.
+                    2 | 3 | 5 | 16 => return None,
+                    11 => no_eighty = true,
                     _ => {}
                 }
             }
-            mhz
+            Some((mhz?, no_eighty))
         })
 }
 
 /// The channel that attributes of an interface or of one of its links describe: the frequency it is
 /// known by, and those of the 20 MHz channels it is made of, that one among them.
-fn channel(of: &[u8]) -> Option<(u32, Vec<u32>)> {
-    let (mut mhz, mut width, mut centers) = (None, 0, Vec::new());
+fn channel(of: &[u8]) -> Option<(u32, Vec<u32>, Width)> {
+    let (mut mhz, mut width, mut centers) = (None, None, Vec::new());
+    let mut single = true;
     for (kind, value) in read(of) {
         match kind {
-            attribute::WIPHY_FREQ => mhz = number(value),
-            attribute::CHANNEL_WIDTH => width = number(value).unwrap_or(0),
+            attribute::WIPHY_FREQ => {
+                single &= mhz.is_none();
+                mhz = number(value);
+                single &= mhz.is_some();
+            }
+            attribute::CHANNEL_WIDTH => {
+                single &= width.is_none();
+                width = number(value);
+                single &= width.is_some();
+            }
             // The second is that of a channel in two halves of 80 MHz.
-            attribute::CENTER_FREQ1 | attribute::CENTER_FREQ2 => centers.extend(number(value)),
+            attribute::CENTER_FREQ1 | attribute::CENTER_FREQ2 => {
+                let center = number(value);
+                single &= kind == attribute::CENTER_FREQ1 && centers.is_empty() && center.is_some();
+                centers.extend(center);
+            }
             _ => {}
         }
     }
     let mhz = mhz?;
     // Half of the width, or of one of the two halves (NL80211_CHAN_WIDTH_*).
-    let half = match width {
+    let half = match width.unwrap_or(0) {
         2 => 20,
         3 | 4 => 40,
         5 => 80,
@@ -192,14 +217,30 @@ fn channel(of: &[u8]) -> Option<(u32, Vec<u32>)> {
         let (from, to) = (center.saturating_sub(half), center.saturating_add(half));
         (from.saturating_add(10)..to).step_by(20)
     };
+    let reported = match (single, width, &centers[..]) {
+        (true, Some(0 | 1), []) => Width::Twenty,
+        (true, Some(0 | 1), [center]) if *center == mhz => Width::Twenty,
+        (true, Some(3), [center]) => Width::Eighty(*center),
+        _ => Width::Other,
+    };
     let mut parts: Vec<u32> = centers.into_iter().flat_map(part).collect();
     if !parts.contains(&mhz) {
         parts.push(mhz);
     }
-    Some((mhz, parts))
+    Some((mhz, parts, reported))
 }
 
 impl Card {
+    /// For tests: one that is on as many `channels` at once, and may begin to send on those of `free`.
+    #[cfg(test)]
+    pub fn made_up(channels: u32, free: &[u32]) -> Card {
+        Card {
+            channels,
+            free: free.to_vec(),
+            ..Card::default()
+        }
+    }
+
     /// Takes one message of the kernel's list of cards into `cards`. A card comes in several.
     pub fn take(cards: &mut Vec<Card>, message: &[u8]) {
         let find = |wanted: u16| read(message).find(|(kind, _)| *kind == wanted);
@@ -228,8 +269,22 @@ impl Card {
                     card.antennas = number(value).unwrap_or(0);
                 }
                 attribute::WIPHY_BANDS => {
-                    card.free.extend(free(value));
+                    for (mhz, no_eighty) in free(value) {
+                        card.free.push(mhz);
+                        if no_eighty {
+                            card.no_eighty.push(mhz);
+                        }
+                    }
                     for (band, value) in read(value) {
+                        // Those of `enum nl80211_band`. A card comes in several messages.
+                        let its = match band {
+                            0 => Some(Band::Two),
+                            1 => Some(Band::Five),
+                            3 => Some(Band::Six),
+                            _ => None,
+                        };
+                        card.bands
+                            .extend(its.filter(|its| !card.bands.contains(its)));
                         if let Some(hears) = card.hears.get_mut(usize::from(band)) {
                             read(value).for_each(|(kind, value)| hears.take(kind, value));
                         }
@@ -261,6 +316,16 @@ impl Card {
     }
 }
 
+/// The name of a network. No log and no file gets it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Name(pub Vec<u8>);
+
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_empty() { "none" } else { "one" })
+    }
+}
+
 /// An interface of a card's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
@@ -272,10 +337,17 @@ pub struct Interface {
     pub kind: u32,
     /// Its card's number.
     pub card: u32,
+    /// The kernel's own number of it, which a program sees of each: the higher, the younger it is among
+    /// its card's.
+    pub device: u64,
     /// The frequencies it is on, in MHz: none for a station with no connection.
     pub on: Vec<u32>,
     /// The 20 MHz channels those are made of, each with the one it is a part of before it.
     pub parts: Vec<(u32, u32)>,
+    /// The width the kernel reports for a single channel.
+    pub width: Width,
+    /// The network it is on, or that it makes.
+    pub network: Name,
 }
 
 impl Interface {
@@ -286,18 +358,23 @@ impl Interface {
             name: String::new(),
             kind: 0,
             card: u32::MAX,
+            device: 0,
             on: Vec::new(),
             parts: Vec::new(),
+            width: Width::Other,
+            network: Name::default(),
         };
         // A connection over several links has a channel for each.
         let links = read(message).filter(|(kind, _)| *kind == attribute::MLO_LINKS);
         let links = links.flat_map(|(_, links)| read(links).map(|(_, link)| link));
-        for (mhz, parts) in links.chain([message]).filter_map(channel) {
+        for (mhz, parts, width) in links.chain([message]).filter_map(channel) {
+            i.width = width;
             i.on.push(mhz);
             i.parts.extend(parts.into_iter().map(|part| (mhz, part)));
         }
         for (kind, value) in read(message) {
             match kind {
+                attribute::MLO_LINKS => i.width = Width::Other,
                 attribute::WIPHY => i.card = number(value)?,
                 attribute::IFINDEX => i.index = number(value),
                 attribute::IFNAME => {
@@ -305,6 +382,8 @@ impl Interface {
                     i.name = String::from_utf8_lossy(name).into_owned();
                 }
                 attribute::IFTYPE => i.kind = number(value)?,
+                attribute::WDEV => i.device = u64::from_ne_bytes(value.try_into().ok()?),
+                attribute::SSID => i.network = Name(value.into()),
                 _ => {}
             }
         }
@@ -350,7 +429,12 @@ pub fn uses(card: &Card, interfaces: &[Interface]) -> Vec<Use> {
     let its = (interfaces.iter()).filter(|i| i.card == card.number && i.kind != LISTENER);
     let of = |i: &Interface| {
         let connection = i.kind == STATION;
-        let on = i.on.iter().map(move |&mhz| Use { connection, mhz });
+        let width = i.width;
+        let on = i.on.iter().map(move |&mhz| Use {
+            connection,
+            mhz,
+            width,
+        });
         on.collect::<Vec<_>>()
     };
     its.flat_map(of).collect()
@@ -362,9 +446,15 @@ pub fn uses(card: &Card, interfaces: &[Interface]) -> Vec<Use> {
 /// the channel the card is on, and that is as wide as the widest of the interfaces there has it: a
 /// connection of 80 MHz takes three neighbours in.
 pub fn carries(card: &Card, interfaces: &[Interface], mhz: u32) -> bool {
-    let there = (interfaces.iter()).filter(|i| i.card == card.number && i.kind != LISTENER);
-    let mut parts = there.flat_map(|i| &i.parts).filter(|(of, _)| *of == mhz);
-    card.free.contains(&mhz) && parts.all(|(_, part)| card.free.contains(part))
+    let mut there = (interfaces.iter()).filter(|i| i.card == card.number && i.kind != LISTENER);
+    card.free.contains(&mhz)
+        && there.all(|i| {
+            let wide = matches!(i.width, Width::Eighty(_));
+            let mut parts = i.parts.iter().filter(|(of, _)| *of == mhz);
+            parts.all(|(_, part)| {
+                card.free.contains(part) && !(wide && card.no_eighty.contains(part))
+            })
+        })
 }
 
 /// The channel on which `card` may begin to send, and still sends nothing of the link's, as one of
@@ -424,8 +514,9 @@ fn free_of(
 
 /// The channel, by its number and frequency, the link starts on on `card` beside its other
 /// `interfaces`, for a guest that was told of `channels`. It is the connection's own where that is a
-/// meeting channel on which the link's frames go out ([`carries`]), as the card then need not
-/// divide its time, and else channel 6, where every node comes by.
+/// channel that Macs visit ([`MET`]) and the link's frames go out on it ([`carries`]), as the
+/// card then need not divide its time, and else channel 6, where every node comes by too. A card of
+/// one channel shares any meeting channel, as it can have no other.
 ///
 /// # Errors
 /// Why there is none.
@@ -434,7 +525,9 @@ pub fn place(card: &Card, interfaces: &[Interface], channels: Channels) -> Resul
         return Err(no);
     }
     let mut free = free_of(card, interfaces, channels);
-    let shared = (free.clone()).find(|(_, mhz)| connected(card, interfaces, *mhz));
+    let shares = |channel: u8| card.channels == 1 || MET.contains(&channel);
+    let shared =
+        (free.clone()).find(|(channel, mhz)| shares(*channel) && connected(card, interfaces, *mhz));
     match (shared, card.channels) {
         (Some(place), _) => Ok(place),
         (None, 1) => Err(No::Now),
@@ -469,14 +562,15 @@ pub fn own(card: &Card, interfaces: &[Interface]) -> Option<(u8, u32)> {
 /// and frequency: the host's own connection's ([`own`]), and every meeting channel the guest was
 /// told of on which the card may begin to send, by its driver's word. None that is off, for
 /// listening alone or shared with radars is among them. There is no other where the link starts on
-/// the connection's channel, or the card has one.
+/// the connection's channel, or the card has one. Where that is 149 it may still have to look
+/// elsewhere, as nodes don't meet there in every country (`follow.rs` in reims-vgpu-awdl).
 pub fn others(
     card: &Card,
     interfaces: &[Interface],
     channels: Channels,
     mhz: u32,
 ) -> Vec<(u8, u32)> {
-    if card.channels < 2 || connected(card, interfaces, mhz) {
+    if card.channels < 2 || connected(card, interfaces, mhz) && mhz != MEETING[2].1 {
         return Vec::new();
     }
     let mut all: Vec<_> = own(card, interfaces).into_iter().collect();
@@ -560,20 +654,19 @@ pub fn sessions(card: &Card, interfaces: &[Interface]) -> Result<(), NoSessions>
     }
 }
 
-/// What a guest that starts now is to plan for on `card`: the connection's channel, where the link
-/// would share it, and else every meeting channel it may be on in turn ([`others`]). On any other
-/// the guest goes by what it is told then, which its macOS takes as well.
+/// What a guest that starts now is to plan for on `card`: every meeting channel on which the card may
+/// begin to send. A guest is told once, and the computer goes from network to network meanwhile, so it
+/// is not told less beside a connection. Where the link stands is the service's alone ([`place`]),
+/// and the frames for the other nodes say that ([`reims_vgpu_awdl::template`]).
 ///
 /// It is told [`Channels::SOLO`] where the link has a place and can carry a session ([`sessions`]).
 pub fn plan(card: &Card, interfaces: &[Interface]) -> Plan {
-    let all = match place(card, interfaces, Channels::ALL) {
-        Ok((channel, mhz)) if connected(card, interfaces, mhz) => vec![channel],
-        Ok((_, mhz)) => {
-            let all = others(card, interfaces, Channels::ALL, mhz);
-            all.into_iter().map(|(channel, _)| channel).collect()
-        }
-        Err(_) => Vec::new(),
+    let told = match place(card, interfaces, Channels::ALL) {
+        Ok(_) | Err(No::Now) => &MEETING[..],
+        Err(_) => &[],
     };
+    let told = told.iter().filter(|(_, mhz)| card.free.contains(mhz));
+    let all: Vec<u8> = told.map(|(channel, _)| *channel).collect();
     let channels = (all.iter()).fold(Channels::default(), |c, n| {
         Channels(c.0 | Channels::of(*n).0)
     });
@@ -668,8 +761,11 @@ mod tests {
             name: "x".into(),
             kind,
             card: of,
+            device: 0,
             on: on.to_vec(),
             parts: Vec::new(),
+            width: Width::Other,
+            network: Name::default(),
         };
         let own = card.number;
         for on in [&[2437][..], &[5220], &[6295], &[5180, 6295]] {
@@ -680,7 +776,14 @@ mod tests {
         let hotspot = uses(&card, &[of(own, STATION, &[]), of(own, 3, &[2412])]);
         let connection = false;
         let mhz = 2412;
-        assert_eq!(hotspot, [Use { connection, mhz }]);
+        assert_eq!(
+            hotspot,
+            [Use {
+                connection,
+                mhz,
+                width: Width::Other
+            }]
+        );
         // No connection, another card's, and a program that listens.
         for none in [
             &[][..],
@@ -718,8 +821,11 @@ mod tests {
             name: "w".into(),
             kind,
             card: 3,
+            device: 0,
             on: on.into(),
             parts: on.iter().map(|mhz| (*mhz, *mhz)).collect(),
+            width: Width::Other,
+            network: Name::default(),
         }
     }
 
@@ -733,6 +839,87 @@ mod tests {
             .number(159, kind);
         let message = (centers.iter().zip(160..)).fold(message, |a, (c, n)| a.number(n, *c));
         Interface::read(message.bytes()).unwrap()
+    }
+
+    #[test]
+    fn the_ax200_can_share_a_single_eighty_mhz_channel_with_149_as_its_primary() {
+        use crate::shown::{AX200, beside};
+
+        let card = card(&[STATION], &[], &[]);
+        let shares = |on: Interface, mhz| beside(AX200, &uses(&card, &[on]), mhz);
+        let on = wide(3, 5745, &[5775]);
+        assert!(shares(on.clone(), 5745), "149 at 80 MHz");
+        assert!(!shares(on.clone(), 2437));
+        assert!(!beside(AX200, &uses(&card, &[on.clone(), on]), 5745));
+        for (primary, middle) in [(2437, 2467), (5765, 5775), (5745, 5715), (6695, 6725)] {
+            assert!(!shares(wide(3, primary, &[middle]), primary));
+        }
+        for width in [2, 4, 5, 13, 99] {
+            assert!(!shares(wide(width, 5745, &[5775]), 5745));
+        }
+        assert!(!shares(wide(3, 5745, &[]), 5745));
+        assert!(!shares(wide(3, 5745, &[5775, 5210]), 5745));
+        let absent = Attributes::default()
+            .number(1, 3)
+            .number(5, STATION)
+            .number(38, 5745)
+            .number(160, 5775);
+        assert!(!shares(Interface::read(absent.bytes()).unwrap(), 5745));
+        let single = || {
+            Attributes::default()
+                .number(1, 3)
+                .number(5, STATION)
+                .number(38, 5745)
+                .number(159, 3)
+                .number(160, 5775)
+        };
+        assert!(shares(Interface::read(single().bytes()).unwrap(), 5745));
+        for extra in [
+            single().number(attribute::WIPHY_FREQ, 5745),
+            single().number(attribute::CHANNEL_WIDTH, 3),
+            single().number(attribute::CENTER_FREQ1, 5775),
+            single().number(attribute::CENTER_FREQ2, 5775),
+            single().nest(
+                attribute::MLO_LINKS,
+                &Attributes::default().nest(1, &single()),
+            ),
+        ] {
+            assert!(!shares(Interface::read(extra.bytes()).unwrap(), 5745));
+        }
+    }
+
+    #[test]
+    fn sharing_an_eighty_mhz_connection_needs_permission_on_all_four_channels() {
+        let home = [wide(3, 5745, &[5775])];
+        let parts = [5745, 5765, 5785, 5805];
+        let permits = |except, flag| {
+            let flags = [flag];
+            let all = parts.map(|mhz| frequency(mhz, if mhz == except { &flags } else { &[] }));
+            carries(&card(&[STATION], &[], &all), &home, 5745)
+        };
+        assert!(permits(0, 3));
+        for mhz in parts {
+            for flag in [2, 3, 5, 11, 16] {
+                assert!(!permits(mhz, flag), "{mhz} MHz, flag {flag}");
+            }
+        }
+        let narrow = card(&[STATION], &[], &[frequency(5745, &[11])]);
+        assert!(carries(&narrow, &[wide(1, 5745, &[5745])], 5745));
+    }
+
+    #[test]
+    fn only_an_explicit_twenty_mhz_channel_counts_as_twenty() {
+        for width in [0, 1] {
+            assert_eq!(wide(width, 2437, &[2437]).width, Width::Twenty);
+        }
+        for width in [2, 3, 5, 13, 99] {
+            assert_eq!(wide(width, 2437, &[]).width, Width::Other);
+        }
+        let message = Attributes::default().number(1, 3).number(38, 2437);
+        assert_eq!(
+            Interface::read(message.bytes()).unwrap().width,
+            Width::Other
+        );
     }
 
     #[test]
@@ -755,9 +942,9 @@ mod tests {
         let on = |mhz| [interface(STATION, &[mhz])];
         let told = |channels, mhz| place(&card, &on(mhz), channels).map(|(c, _)| c);
         // The driver may only listen on 149, so no guest is told of that.
-        for (mhz, plans, starts) in [(2437, 0, 6), (5180, 1, 6), (5220, 1, 44), (5745, 1, 6)] {
-            assert_eq!(meets_on(&card, &on(mhz)), Channels(plans), "{mhz}");
-            assert_eq!(told(Channels(plans), mhz), Ok(starts), "{mhz}");
+        for (mhz, starts) in [(2437, 6), (5180, 6), (5220, 6), (5745, 6)] {
+            assert_eq!(meets_on(&card, &on(mhz)), Channels::C44, "{mhz}");
+            assert_eq!(told(Channels::C44, mhz), Ok(starts), "{mhz}");
             assert_eq!(told(Channels::ALL, mhz), Ok(starts), "{mhz}");
             // A guest that plans for channel 6 alone.
             assert_eq!(told(Channels::default(), mhz), Ok(6), "{mhz}");
@@ -894,14 +1081,61 @@ mod tests {
             let combination = combination(&[limit(2, &kinds)], 2, channels);
             let card = card(&kinds, &[combination], &all);
             for (channel, mhz) in MEETING {
+                // Two channels at once, and one where Macs are in no slot: the link is elsewhere.
+                if channels == 2 && channel == 44 {
+                    continue;
+                }
                 let there = [interface(STATION, &[mhz])];
                 assert_eq!(place(&card, &there, Channels::ALL), Ok((channel, mhz)));
-                assert!(others(&card, &there, Channels::ALL, mhz).is_empty());
-                // So its guest is told of no other either.
-                let Channels(told) = plan(&card, &there).channels;
-                assert_eq!(told & !Channels::SOLO.0, Channels::of(channel).0);
+                // But that it may look elsewhere from 149, once, where it hears nobody (`follow.rs`).
+                let looks = channels == 2 && channel == 149;
+                let may = others(&card, &there, Channels::ALL, mhz);
+                assert_eq!(may.is_empty(), !looks, "{may:?}");
+                // Its guest is told of the others too, for the network the computer joins next.
+                assert_eq!(meets_on(&card, &there), Channels::ALL);
             }
         }
+    }
+
+    /// A guest is told once, as its VM starts, and the computer changes networks meanwhile.
+    #[test]
+    fn the_link_follows_the_connection_to_whatever_channel_the_guest_was_told_beside() {
+        let kinds = [STATION, GROUP_OWNER];
+        let all = MEETING.map(|(_, mhz)| frequency(mhz, &[]));
+        for channels in [1, 2] {
+            let combination = combination(&[limit(2, &kinds)], 2, channels);
+            let card = card(&kinds, &[combination], &all);
+            for (_, first) in MEETING {
+                let told = plan(&card, &[interface(STATION, &[first])]).channels;
+                for (channel, mhz) in MEETING {
+                    let later = [interface(STATION, &[mhz])];
+                    let at = place(&card, &later, told);
+                    // Beside a connection on 44 a card of two channels starts on 6.
+                    let on = if channels == 2 && channel == 44 {
+                        MEETING[0]
+                    } else {
+                        (channel, mhz)
+                    };
+                    assert_eq!(at, Ok(on), "{channels}: {first}, then {mhz}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_beside_a_connection_on_44_starts_where_macs_come_by() {
+        let kinds = [STATION, GROUP_OWNER];
+        let all: Vec<_> = MEETING
+            .iter()
+            .map(|(_, mhz)| frequency(*mhz, &[]))
+            .collect();
+        let card = card(&kinds, &[combination(&[limit(2, &kinds)], 2, 2)], &all);
+        let there = [interface(STATION, &[5220])];
+        assert_eq!(place(&card, &there, Channels::ALL), Ok((6, 2437)));
+        let may = others(&card, &there, Channels::ALL, 2437);
+        assert_eq!(may, [(44, 5220), (6, 2437), (149, 5745)]);
+        // So a guest is told of all of them.
+        assert_eq!(meets_on(&card, &there), Channels::ALL);
     }
 
     #[test]
@@ -965,23 +1199,25 @@ mod tests {
         for flag in [2, 3, 5] {
             let card = of(2, &[flag]);
             for good in &on_44[..2] {
-                assert_eq!(told(&card, good), (Ok(44), Channels::C44, None));
+                assert_eq!(told(&card, good), (Ok(6), Channels::ALL, None));
+                let alone = (Ok(44), Channels::ALL, None);
+                assert_eq!(told(&of(1, &[flag]), good), alone);
             }
-            let kept = (Ok(6), Channels::C149, Some(44));
+            let kept = (Ok(6), Channels::ALL, Some(44));
             assert_eq!(told(&card, &on_44[2]), kept);
             assert!(!carries(&card, &on_44[2..], 5220));
-            // With a card of one channel there is no other.
-            let one = (Err(No::Now), Channels::default(), Some(44));
+            // With a card of one channel there is no other for now.
+            let one = (Err(No::Now), Channels::ALL, Some(44));
             assert_eq!(told(&of(1, &[flag]), &on_44[2]), one);
             // Beside a connection on another channel the link's own is 20 MHz wide.
             let beside = wide(3, 5240, &[5210]);
             assert_eq!(told(&card, &beside), (Ok(6), Channels::ALL, Some(48)));
             assert_eq!(own(&card, &[beside]), None);
         }
-        assert_eq!(told(&of(2, &[]), &on_44[2]), (Ok(44), Channels::C44, None));
+        assert_eq!(told(&of(1, &[]), &on_44[2]), (Ok(44), Channels::ALL, None));
         // A connection of 160 MHz takes the radars' channels in.
         let radars = wide(5, 5220, &[5250]);
-        assert_eq!(told(&of(2, &[]), &radars).0, Ok(6));
+        assert_eq!(told(&of(2, &[]), &radars), (Ok(6), Channels::ALL, Some(44)));
         let on_48 = |kind, center| wide(kind, 5240, &[center]);
         let its = |there: Interface| own(&of(2, &[]), &[there]);
         assert_eq!(its(on_48(3, 5210)), Some((48, 5240)));
@@ -997,13 +1233,16 @@ mod tests {
     fn a_channel_the_card_was_silent_on_is_left_out() {
         let mut card = two_channels();
         let there = [interface(STATION, &[5220])];
-        assert_eq!(place(&card, &there, Channels::ALL), Ok((44, 5220)));
+        let may = |card: &Card| others(card, &there, Channels::ALL, 2437);
+        assert_eq!(may(&card), [(44, 5220), (6, 2437)]);
         card.leave_out(5220);
+        assert_eq!(may(&card), [(6, 2437)]);
         assert_eq!(place(&card, &there, Channels::ALL), Ok((6, 2437)));
         assert_eq!(plan(&card, &there).channels, Channels::default());
         assert_eq!(too_wide(&card, &there), None);
         let off = Interface {
             card: 4,
+            device: 0,
             ..there[0].clone()
         };
         let all = [there[0].clone(), interface(STATION, &[]), off];
@@ -1023,11 +1262,28 @@ mod tests {
         let message = Attributes::default().number(1, 3).nest(22, &bands);
         let mut cards = vec![two_channels()];
         Card::take(&mut cards, message.bytes());
+        let six = Attributes::default().nest(2, &band(0)).nest(3, &band(0));
+        let bands = |cards: &[Card]| cards[0].bands.clone();
+        assert_eq!(bands(&cards), [Band::Two, Band::Five]);
+        let mut wider = cards.clone();
+        let message = Attributes::default().number(1, 3).nest(22, &six);
+        Card::take(&mut wider, message.bytes());
+        assert_eq!(bands(&wider), [Band::Two, Band::Five, Band::Six]);
         let card = cards.remove(0);
-        let on = |mhz| plan(&card, &[interface(STATION, &[mhz])]);
-        // On both in turn, what it hears on either.
-        for (mhz, n) in [(2437, 5), (5180, 5 & 6), (5220, 6)] {
-            let Plan { ht, vht, .. } = on(mhz);
+        let without = |mhz: u32| {
+            let mut card = card.clone();
+            card.leave_out(mhz);
+            card
+        };
+        // Told of both bands, what it hears on either, whichever the computer is on now.
+        for (card, on, n) in [
+            (&card, 2437, 5 & 6),
+            (&card, 5180, 5 & 6),
+            (&card, 5220, 5 & 6),
+            (&without(5220), 2437, 5),
+            (&without(2437), 5220, 6),
+        ] {
+            let Plan { ht, vht, .. } = plan(card, &[interface(STATION, &[on])]);
             assert_eq!(ht[..8], [0xbd, 0x83, 0, 0xff, 0xff, 0, 0, 0]);
             assert_eq!(ht[8..], [&[n; 11][..], &[0; 7]].concat());
             assert_eq!(vht, [0x90, 7, 0, 0, n, n, n, n, n, n, n, n]);
@@ -1105,10 +1361,31 @@ mod tests {
             .with(4, b"wlan0\0")
             .number(1, 3)
             .number(5, STATION)
+            .with(153, &(3_u64 << 32 | 12).to_ne_bytes())
             .nest(312, &links);
         let i = Interface::read(message.bytes()).unwrap();
         assert_eq!((i.index, &*i.name, i.card), (Some(9), "wlan0", 3));
+        assert_eq!(i.device, 3 << 32 | 12);
         assert_eq!(i.on, [2437, 5220]);
         assert_eq!(Interface::read(link(1).bytes()), None);
+    }
+
+    /// The kernel lists devices that no program sees as an interface too, by their card, their kind and a
+    /// number of their own (net/wireless/nl80211.c, `nl80211_send_iface`). NetworkManager has one made on
+    /// most cards, and a list with one of them is no broken one.
+    #[test]
+    fn a_device_that_is_no_interface_reads_with_none_of_its_numbers() {
+        // For Wi-Fi Direct, and for the neighbours' own networks.
+        for kind in [10, 12] {
+            let device = 3_u64 << 32 | 2;
+            let message = Attributes::default()
+                .number(1, 3)
+                .number(5, kind)
+                .with(153, &device.to_ne_bytes())
+                .with(6, &[2; 6]);
+            let i = Interface::read(message.bytes()).unwrap();
+            assert_eq!((i.index, i.card, i.kind), (None, 3, kind));
+            assert!(i.name.is_empty() && i.on.is_empty());
+        }
     }
 }

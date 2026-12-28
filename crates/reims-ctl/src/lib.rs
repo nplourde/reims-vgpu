@@ -6,6 +6,9 @@
 //! The library holds all of it, so that a program beside `reims-ctl` runs the same code: the
 //! binary (src/bin/reims-ctl.rs) calls [`main`] alone.
 
+// Tests rename and wait as they like: nextest ends one that stands still.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod airdrop;
 mod ambrosia;
 mod app_entry;
@@ -28,6 +31,7 @@ mod create;
 mod disc;
 mod disks;
 mod downloads;
+mod engine;
 mod film;
 mod firmware_vars;
 mod first_boot;
@@ -38,8 +42,10 @@ mod gpu;
 mod hands;
 mod hold;
 mod host;
+mod import;
 mod install;
 mod ipsw;
+mod keyboard;
 mod logs;
 mod macos;
 mod mcp;
@@ -57,6 +63,8 @@ mod qmp;
 mod record;
 mod reims_util;
 mod release;
+mod rename;
+mod resize;
 mod restore;
 mod runtime;
 mod screen;
@@ -77,6 +85,7 @@ mod wifi;
 mod wireless;
 #[cfg(test)]
 mod wlan_builds;
+mod words;
 mod work;
 
 /// What a desktop interface runs on.

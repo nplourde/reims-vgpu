@@ -1119,6 +1119,98 @@ pub(crate) fn session_started_past_its_key_frame() -> Vec<Vec<u8>> {
     ]
 }
 
+/// A decoder handed what a stream kept, written and read as a save and a load do, decodes what
+/// comes after as the first does, at every sample: across key frames, shown or hidden in a
+/// superframe, whose samples alone are kept from then on, and past loop filter deltas and
+/// segmentation features that last from frame to frame.
+#[test]
+fn a_kept_stream_makes_the_decoders_state_again_at_every_sample() {
+    use crate::codec::kept::{KeptCodec, KeptStream, KeptUnit};
+
+    /// What each sample came to: its frames' headers, slots and segment 0's values, the pictures
+    /// by their sizes alone, as each decoder numbers its own.
+    fn each(d: &mut Decoder<Recording>, samples: &[Vec<u8>]) -> Vec<String> {
+        let came = |sample: &Vec<u8>| {
+            let before = d.accelerator().frames.len();
+            assert_eq!(d.decode(sample, 0).unwrap().len(), 1);
+            let frames = &d.accelerator().frames[before..];
+            let of = |(_, header, slots, segment): &Recorded| {
+                let sizes = slots.map(|slot| slot.map(|(_, width, height)| (width, height)));
+                format!("{header:?} {sizes:?} {segment:?}")
+            };
+            frames.iter().map(of).collect()
+        };
+        samples.iter().map(came).collect()
+    }
+
+    let deltas = FrameSpec {
+        deltas: Some(([Some(5), None, None, Some(-7)], [None, Some(3)])),
+        ..FrameSpec::inter(64, 64)
+    };
+    let hidden = FrameSpec {
+        show: false,
+        ..FrameSpec::key(32, 32)
+    };
+    let samples = [
+        FrameSpec::key(64, 64).write(),
+        deltas.write(),
+        FrameSpec::inter(64, 64).write(),
+        FrameSpec::key(96, 64).write(),
+        FrameSpec::inter(96, 64).write(),
+        superframe(&[hidden.write(), FrameSpec::inter(32, 32).write()], 1),
+        FrameSpec::inter(32, 32).write(),
+    ];
+    let whole = each(&mut Decoder::new(Recording::default()), &samples);
+    let mut kept = KeptStream::new(KeptCodec::Vp9, 1 << 20);
+    let mut pictures = Vec::new();
+    for (at, sample) in samples.iter().enumerate() {
+        kept.took(sample);
+        let bytes = kept.write().expect("nothing was let go of for its size");
+        let read = KeptStream::read(KeptCodec::Vp9, 1 << 20, &bytes).expect("what was written");
+        assert_eq!(read.write(), Some(bytes));
+        assert!(read.sets().is_empty(), "VP9 has no parameter sets");
+        let mut again = Decoder::new(Recording::default());
+        pictures.push(read.units().count());
+        for unit in read.units() {
+            let (KeptUnit::Sets(unit) | KeptUnit::Picture(unit)) = unit;
+            again.decode(unit, 0).unwrap();
+        }
+        assert_eq!(
+            each(&mut again, &samples[at + 1..]),
+            whole[at + 1..],
+            "{at}"
+        );
+    }
+    assert_eq!(pictures, [1, 2, 3, 1, 2, 1, 2]);
+}
+
+/// A sample starts the stream over where its first frame is a key frame, in every profile, and
+/// not where it shows a frame again or predicts from others.
+#[test]
+fn a_kept_stream_starts_over_at_a_key_frame_of_every_profile() {
+    use crate::codec::kept::{KeptCodec, KeptStream};
+
+    let kept = KeptStream::new(KeptCodec::Vp9, 1 << 20);
+    for profile in 0..4 {
+        let key = key_of(profile, (profile & 1 == 0, false), false);
+        assert!(kept.starts_alone(&key.write()), "profile {profile}");
+        for other in [
+            FrameSpec {
+                key: false,
+                size_from_ref: Some(0),
+                ..key.clone()
+            },
+            FrameSpec {
+                show_existing: Some(1),
+                ..key.clone()
+            },
+        ] {
+            assert!(!kept.starts_alone(&other.write()), "profile {profile}");
+        }
+    }
+    assert!(!kept.starts_alone(&[]));
+}
+
 /// A decoder of these tests', as an arm drives one: each decode a sample, its answer how many
 /// frames it put out.
 pub(crate) fn session_decoder() -> impl FnMut(&[u8]) -> Result<usize, Error> + Send {
@@ -1143,7 +1235,10 @@ fn references_out_of_scale_or_format_are_refused() {
         decoder.decode(&small.write(), 1),
         Err(Error::BadReference)
     ));
-    // Half the size scales.
+    // Half the size scales, from a key frame on, as the refused frame ended the stream.
+    decoder
+        .decode(&FrameSpec::key(640, 360).write(), 1)
+        .unwrap();
     let mut half = FrameSpec::inter(320, 180);
     half.size_from_ref = None;
     half.refresh = 0;
@@ -1275,7 +1370,7 @@ fn an_inter_frame_whose_reference_has_another_chroma_format_is_refused() {
 
 /// An inter frame codes no depth and takes the stream's: one of profile 2 in a stream of 8 bits, or
 /// of profile 0 in one of 10, is refused before the accelerator hears of a profile at a depth it
-/// does not code, and the stream's own next frame decodes.
+/// does not code, and the stream goes on at its next key frame.
 #[test]
 fn an_inter_frame_of_a_profile_of_another_depth_is_refused() {
     for (profile, other) in [(0, 2), (2, 0)] {
@@ -1293,7 +1388,8 @@ fn an_inter_frame_of_a_profile_of_another_depth_is_refused() {
         );
         assert_eq!(decoder.accelerator().frames.len(), 1);
         inter.profile = profile;
-        assert_eq!(decoder.decode(&inter.write(), 2).unwrap().len(), 1);
+        decoder.decode(&key.write(), 2).unwrap();
+        assert_eq!(decoder.decode(&inter.write(), 3).unwrap().len(), 1);
     }
 }
 
@@ -1322,23 +1418,33 @@ fn a_decoder_whose_late_work_is_done_is_made_again_at_the_next_key_frame() {
     assert_eq!(decoder.decode(&inter.write(), 5).unwrap().len(), 1);
 }
 
+/// A frame that fails, whoever fails it, ends the stream there: no frame after it says that the
+/// probabilities it carries on from, or the slot it predicts from, are not the ones it was coded
+/// with, so each misses its reference until a key frame.
 #[test]
-fn a_frame_that_does_not_decode_leaves_the_slots_and_state_as_they_were() {
-    let mut decoder = Decoder::new(Recording::default());
-    decoder.decode(&FrameSpec::key(64, 64).write(), 0).unwrap();
-    let mut key = FrameSpec::key(64, 64);
-    key.deltas = Some(([Some(9); 4], [None; 2]));
-    decoder.accelerator_mut().fail_next = true;
-    assert!(decoder.decode(&key.write(), 1).is_err());
-    // The next inter frame still sees the first key frame in every slot,
-    // and the deltas it left.
-    let out = decoder
-        .decode(&FrameSpec::inter(64, 64).write(), 2)
-        .unwrap();
-    assert_eq!(out.len(), 1);
-    let (_, header, slots, _) = &decoder.accelerator().frames[1];
-    assert_eq!(slots[0], Some((1, 64, 64)));
-    assert_eq!(header.loop_filter.ref_deltas, [1, 0, -1, -1]);
+fn a_frame_that_does_not_decode_ends_the_stream_until_a_key_frame() {
+    let key = FrameSpec::key(64, 64).write();
+    let inter = FrameSpec::inter(64, 64).write();
+    let mut hidden = FrameSpec::key(64, 64);
+    hidden.show_existing = Some(0);
+    for refused in [false, true] {
+        let mut decoder = Decoder::new(Recording::default());
+        decoder.decode(&key, 0).unwrap();
+        decoder.decode(&inter, 1).unwrap();
+        // The hardware fails it, or its header doesn't read.
+        decoder.accelerator_mut().fail_next = !refused;
+        let sample = if refused { &inter[..1] } else { &inter[..] };
+        assert!(decoder.decode(sample, 2).is_err());
+        for sample in [&inter, &hidden.write()] {
+            assert_eq!(
+                decoder.decode(sample, 3).err(),
+                Some(Error::MissingReference)
+            );
+        }
+        assert_eq!(decoder.accelerator().frames.len(), 2, "none more decoded");
+        assert_eq!(decoder.decode(&key, 4).unwrap().len(), 1);
+        assert_eq!(decoder.decode(&inter, 5).unwrap().len(), 1);
+    }
 }
 
 #[test]

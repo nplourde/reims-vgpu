@@ -8,7 +8,7 @@ use iced::widget::image;
 use iced_test::simulator::Simulator;
 use reims_ctl::desktop::{
     Answer, Board, Check, Device, Dialog, Download, Look, Os, Problem, Services, Shot, TextOf,
-    Tone, samples,
+    Tone, Words, samples,
 };
 
 const X86_64: &str = "q35-x86_64";
@@ -53,11 +53,11 @@ fn installing(running: bool) -> Board {
         vm.look = Look::Running;
         vm.word = "running".into();
         use reims_ctl::desktop::VmCommand as C;
-        vm.menu
-            .retain(|(c, _)| !matches!(c, C::Start | C::Delete | C::UpdateOpencore));
+        vm.menu.retain(|(c, _)| *c != C::Start);
         vm.menu.insert(0, (C::Stop, "Stop VM".into()));
-        vm.menu.insert(1, (C::Suspend, "Suspend to disk".into()));
-        vm.menu.push((C::PowerOff, "Power off…".into()));
+        vm.blocked = [C::UpdateOpencore, C::Delete]
+            .map(|c| (c, "tahoe is running. Stop it first.".into()))
+            .to_vec();
     }
     b
 }
@@ -179,6 +179,38 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
     }
     add("16-create-making", making, &same);
     add("17-create-arm64", samples::create("vmapple-arm64"), &same);
+    // What a source of one's own needs, and what an emptied field says.
+    let small = |a: &mut App| a.size = Size::new(780.0, 540.0);
+    let from = |source: &'static str| {
+        move |a: &mut App| {
+            let _ = a.update(Message::Choose("source", source.into()));
+        }
+    };
+    let new = samples::create;
+    add("18-create-own-installer", new(X86_64), &from("installer"));
+    add("18-create-own-disk", new(X86_64), &from("disk"));
+    add("18-create-own-disk-narrow", new(X86_64), &|a| {
+        small(a);
+        from("disk")(a);
+    });
+    add("18-create-own-ipsw", new("vmapple-arm64"), &from("path"));
+    add("18-create-own-vm", new("vmapple-arm64"), &from("vm"));
+    let emptied = |a: &mut App| {
+        step(Step::Size)(a);
+        for key in ["cores", "disk_size"] {
+            let _ = a.update(Message::Text(key, String::new()));
+        }
+    };
+    add("19-create-size-emptied", new(X86_64), &emptied);
+    add("19-create-size-emptied-narrow", new(X86_64), &|a| {
+        small(a);
+        emptied(a);
+    });
+    add("19-create-size-narrow-more", new(X86_64), &|a| {
+        every(a);
+        a.size.width = 780.0;
+        step(Step::Size)(a);
+    });
 
     let (w, h, rgba) = desktop.unwrap_or_else(|| (640, 400, screen(640, 400)));
     let pictured = move |a: &mut App| {
@@ -195,12 +227,18 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
     said.status = Some(("tahoe is running".into(), Tone::Ok));
     add("23-vm-running", said.clone(), &pictured);
     add("24-vm-advanced", installed(false), &|a| a.advanced = true);
+    // In a window that shows it to its end.
+    add("24-vm-advanced-whole", installed(false), &|a| {
+        a.advanced = true;
+        a.size.height = 1560.0;
+    });
     let mut trouble = installed(false);
     if let Some(more) = &mut trouble.vms[0].more {
+        more.looked = true;
         more.problems = vec![
             Problem {
-                said: "Audio is off. Without it, Safari in this VM can't play YouTube or other \
-                       streaming video."
+                said: "Audio is off, so Safari in this VM can't play streaming video, such as \
+                       YouTube."
                     .into(),
                 no_sound: true,
             },
@@ -220,7 +258,7 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
     });
     let mut old = installed(true);
     let services = Services {
-        said: "this computer's Bluetooth sharing and AirDrop services are out of date".into(),
+        said: "Bluetooth sharing and AirDrop services are out of date".into(),
         touches: Some(
             "During the update: Bluetooth devices of tahoe, and this computer's own, disconnect \
              for some seconds. They stay paired, and Bluetooth comes back by itself."
@@ -245,9 +283,10 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
     add("38-vm-starting", starts.clone(), &same);
     let asks = Dialog::Question {
         title: "Power off tahoe?".into(),
-        body: "macOS isn't up yet, so nothing in the VM can shut it down. Powering off is pulling \
-               the plug: whatever the guest has not written to its disk is lost."
+        body: "macOS isn't up yet, so it can't shut down. What the guest has not written to its \
+               disk is lost."
             .into(),
+        more: String::new(),
         answers: vec![
             Answer {
                 label: "Cancel".into(),
@@ -276,17 +315,21 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
     let card = &mut suspended.vms[0];
     (card.look, card.word) = (Look::Suspended, "suspended".into());
     if let Some(more) = &mut card.more {
-        more.state = "suspended since 2026-12-25 09:14:03: Start VM brings it back where it was. \
-                      Do that before you update this computer's graphics driver or its system: \
-                      after an update it can't be brought back, only booted fresh, and what was \
-                      unsaved in its open apps is lost"
-            .into();
+        more.state = "suspended since 09:14".into();
+        more.about = "Resume VM brings it back where it was.".into();
+        let warn = "Resume it before you update this computer's graphics driver or its system, or \
+                    its unsaved work is lost.";
+        more.warn = Some(warn.into());
     }
-    let why = "tahoe is suspended, and its settings can't change until it is back. Start it first.";
+    let why =
+        "tahoe is suspended, and its settings can't change until it is back. Resume it first.";
     use reims_ctl::desktop::VmCommand as C;
     card.blocked = [C::Edit, C::Usb, C::Disks, C::ToggleLogs, C::UpdateOpencore]
         .map(|c| (c, why.to_string()))
         .to_vec();
+    for c in [C::Suspend, C::PowerOff] {
+        card.blocked.push((c, "tahoe is suspended.".into()));
+    }
     add("36-vm-suspended", suspended.clone(), &|a| a.advanced = true);
     add("37-vm-menu-suspended", suspended, &|a| {
         right_click(a, "tahoe");
@@ -298,7 +341,7 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
     // rows show the chosen devices.
     add("33-settings-audio", samples::settings_audio(), &every);
     add("32-settings-leaving", samples::settings(), &|a| {
-        let _ = a.update(Message::Text("cpus", "3".into()));
+        let _ = a.update(Message::Text("cores", "3".into()));
         let _ = a.update(Message::Page(Page::Host));
     });
 
@@ -308,8 +351,11 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
             installed(false),
             Dialog::Question {
                 title: "Delete tahoe?".into(),
-                body: "Deleting the VM and its files removes ~/.local/share/reims-ctl/vms/tahoe, \
-                       with its disks, for good. Keeping its files only takes it off this list."
+                body: "Deleting its files removes ~/.local/share/reims-ctl/vms/tahoe, with its \
+                       disks, for good."
+                    .into(),
+                more: "Keeping its files only takes it off this list. A disk used in place, \
+                       outside that directory, stays either way."
                     .into(),
                 answers: vec![
                     Answer {
@@ -352,19 +398,21 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
         )
     };
     add("41-snapshots", snapshots(false, None), &same);
-    let runs = "tahoe is running. Stop it to take a snapshot, go back to one or delete one.";
+    let runs = "tahoe is running. Stop it to take a snapshot, or to go back to one.";
     add("45-snapshots-running", snapshots(true, Some(runs)), &same);
-    let device = |name: &str, what: &str, note: &str, given, why: Option<&str>| Device {
+    let device = |name: &str, what: &str, note: &str, given, why: Option<Words>| Device {
         key: what.into(),
         name: name.into(),
         what: what.into(),
         notes: vec![note.into()],
         given,
         here: true,
-        why_not: why.map(String::from),
+        why_not: why,
     };
-    let used = "This computer uses the disk on it: mounted at /run/media/ada/PHOTOS. Eject it here \
-                first.";
+    let used = Words::new(
+        "In use by this computer. Eject it first.",
+        "The disk on it is mounted at /run/media/ada/PHOTOS.",
+    );
     add(
         "42-usb",
         with(
@@ -395,12 +443,14 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
                     Download {
                         name: "macOS-Tahoe-26-online-installer.dmg".into(),
                         what: "macOS Tahoe 26 online installer".into(),
+                        known: true,
                         size: "1.1 GB".into(),
                         in_use: None,
                     },
                     Download {
                         name: "macOS-Sequoia-15-online-installer.dmg".into(),
                         what: "macOS Sequoia 15 online installer".into(),
+                        known: true,
                         size: "1 GB".into(),
                         in_use: Some("sequoia boots from it: take it out first".into()),
                     },
@@ -434,8 +484,7 @@ pub fn all(mode: Mode, desktop: Option<(u32, u32, Vec<u8>)>) -> Vec<(&'static st
     wrong.services = None;
     wrong.checks = Some(checks());
     wrong.no_update = Some(
-        "reims-ctl and its QEMU are packages of this system, whose updates replace them: run sudo \
-         pacman -Syu to update them"
+        "reims-ctl and its QEMU are packages of this system: run sudo pacman -Syu to update them"
             .into(),
     );
     add("51-host-packaged", wrong, &|a| a.page = Page::Host);
@@ -472,8 +521,12 @@ pub fn right_click(app: &mut App, label: &str) -> Vec<Message> {
 mod tests {
     use super::*;
     use crate::popup::Did;
+    use crate::tip;
     use crate::view;
-    use reims_ctl::desktop::{Ask, VmCommand};
+    use iced::advanced::widget::{Id, Operation};
+    use iced::{Point, Rectangle};
+    use reims_ctl::desktop::{Ask, MOST, VmCommand, commands};
+    use std::any::Any;
 
     fn window(app: &App) -> Simulator<'_, Message> {
         Simulator::with_size(iced::Settings::default(), app.size, app.view())
@@ -527,7 +580,7 @@ mod tests {
         let mut app = app(samples::create(X86_64), Mode::Dark);
         click(&mut app, "Next");
         let _ = app.update(Message::Text("name", "tahoe".into()));
-        let said = "There is a VM named tahoe already. Choose another name.";
+        let said = "There is a VM named tahoe already. Try tahoe-2.";
         assert!(window(&app).find(said).is_ok());
         assert!(click(&mut app, "Next").is_empty());
         assert_eq!(app.filling.as_ref().unwrap().step, Step::Size);
@@ -548,7 +601,7 @@ mod tests {
             folder: false,
         }]);
         app.told(board);
-        assert!(window(&app).find("It is there now.").is_ok());
+        assert!(window(&app).find("It is there now. Try tahoe-2-2.").is_ok());
         assert!(click(&mut app, "Next").is_empty());
     }
 
@@ -567,14 +620,14 @@ mod tests {
         assert!(click(&mut new, "Next").is_empty());
 
         let mut set = app(samples::settings(), Mode::Dark);
-        let _ = set.update(Message::Text("cpus", "many".into()));
+        let _ = set.update(Message::Text("cores", "many".into()));
         assert!(
             window(&set)
                 .find("Give a number of cores, from 1 to 256.")
                 .is_ok()
         );
         assert!(click(&mut set, "Save").is_empty());
-        let _ = set.update(Message::Text("cpus", "4".into()));
+        let _ = set.update(Message::Text("cores", "4".into()));
         let _ = set.update(Message::Text("stop_timeout", "soon".into()));
         assert!(window(&set).find("Shutdown timeout").is_ok());
         assert!(click(&mut set, "Save").is_empty());
@@ -601,14 +654,25 @@ mod tests {
         };
         assert!(
             window(usb)
-                .find(rows[1].why_not.clone().unwrap().as_str())
+                .find(rows[1].why_not.clone().unwrap().said.as_str())
                 .is_ok()
         );
         let shots = page("45-snapshots-running");
         assert_eq!(said(shots, "Take a snapshot"), 0);
         assert_eq!(said(shots, "Go back to it"), 0);
         assert_eq!(said(shots, "Rename"), 1);
+        // Each says why itself.
+        let behind =
+            |page: &App| -> Vec<String> { texts(page).behind.into_iter().map(|t| t.1).collect() };
+        assert!(
+            behind(shots)
+                .iter()
+                .any(|t| t.starts_with("tahoe is running."))
+        );
         let suspended = page("36-vm-suspended");
+        let why = "tahoe is suspended, and its settings can't change until it is back.";
+        assert!(behind(suspended).iter().any(|t| t.starts_with(why)));
+        assert!(window(suspended).find(why).is_err());
         assert_eq!(said(suspended, "Settings"), 0);
         assert_eq!(said(suspended, "Snapshots"), 1);
         let update = page("51-host-packaged");
@@ -616,14 +680,644 @@ mod tests {
         assert_eq!(said(update, "Copy"), 1);
     }
 
-    /// The advanced options are out of sight until they are asked for.
+    /// What a page holds: each text and the words of each tip, with its place.
+    #[derive(Default)]
+    struct Texts {
+        shown: Vec<(Rectangle, String)>,
+        behind: Vec<(Rectangle, String)>,
+    }
+
+    impl Operation for Texts {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            self.shown.push((bounds, text.into()));
+        }
+
+        fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Any) {
+            if let Some(tip) = state.downcast_ref::<tip::State>() {
+                self.behind.push((bounds, tip.said().into()));
+            }
+        }
+    }
+
+    fn texts(app: &App) -> Texts {
+        let mut renderer = iced::Renderer::new(crate::theme::SANS, 16.0.into());
+        let cache = iced_test::runtime::user_interface::Cache::default();
+        let mut ui = iced_test::runtime::UserInterface::<_, iced::Theme, _>::build(
+            app.view(),
+            app.size,
+            cache,
+            &mut renderer,
+        );
+        let mut found = Texts::default();
+        ui.operate(&renderer, &mut found);
+        found
+    }
+
+    /// The texts of a page that may take more than a line at the window's usual size, by how each
+    /// begins: what is wrong and what to do about it, what would be lost, and how to install macOS.
+    /// Everything else that explains goes behind a "?" ([`tip`]).
+    const LONG: &[&str] = &[
+        // The welcome's title, which is large.
+        "Run macOS on this computer",
+        "This computer has Linux ",
+        "This account may not use KVM",
+        "macOS can crash at high resolutions",
+        "Windows Hypervisor Platform is off",
+        "VMs need Mesa and the Vulkan loader",
+        "sudo apt install",
+        "What the guest has not written",
+        "macOS isn't up yet",
+        "Deleting its files removes ",
+        "Resume it before you update this computer's",
+        "Choose Reinstall macOS",
+        // Values: a command, and a path.
+        "sudo ",
+        "/",
+    ];
+
+    /// Help on a page has one line at the most, so no paragraph grows on one again.
+    #[test]
+    fn no_page_explains_itself_in_a_paragraph() {
+        // Of the size that explains, one line is 19 pixels high, and of the text's own 21.
+        let two = 34.0;
+        for (name, app) in all(Mode::Dark, None) {
+            for (at, said) in texts(&app).shown {
+                let high = at.height;
+                let heading = !said.contains(". ") && !said.ends_with('.');
+                let may = LONG.iter().any(|l| said.starts_with(l));
+                let narrow = app.size.width < crate::app::WINDOW.width;
+                assert!(high < two || heading || may || narrow, "{name}: {said}");
+            }
+        }
+    }
+
+    /// The sizes a page is looked at: the smallest a window has, its usual one, and a large one.
+    const SIZES: [Size; 3] = [
+        Size::new(780.0, 540.0),
+        crate::app::WINDOW,
+        Size::new(1920.0, 1080.0),
+    ];
+
+    /// Has each text that both `one` and `other` show at the same place in both, at each of
+    /// [`SIZES`]; they are two states of a page, and `all` of them are in both.
+    fn stays(what: &str, one: &mut App, other: &mut App, all: &[&str]) {
+        for size in SIZES {
+            (one.size, other.size) = (size, size);
+            let (was, is) = (texts(one).shown, texts(other).shown);
+            // One that is there twice is told apart by nothing.
+            let the = |all: &[(Rectangle, String)], said: &str| {
+                let mut found = all.iter().filter(|t| t.1 == said);
+                found.next().filter(|_| found.next().is_none()).map(|t| t.0)
+            };
+            for said in all {
+                assert!(the(&was, said).is_some(), "{what}: no {said}: {was:?}");
+                assert!(the(&is, said).is_some(), "{what}: no {said}: {is:?}");
+            }
+            // A "?" stands after its label, which can say more or less.
+            for (_, said) in was.iter().filter(|t| t.1 != "?") {
+                if let (Some(a), Some(b)) = (the(&was, said), the(&is, said)) {
+                    let moved = (a.x - b.x).abs().max((a.y - b.y).abs());
+                    assert!(
+                        moved < 0.5,
+                        "{what}: {said:?} moves at {size:?}: {a:?} {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What a VM's page has is in one place, whatever the VM does and whatever is wrong with it,
+    /// and what opens below it moves nothing above.
+    #[test]
+    fn nothing_moves_on_a_vms_page() {
+        const HAS: &[&str] = &["Suspend", "Settings", "USB devices", "Advanced"];
+        const OPEN: &[&str] = &["Host disks", "QEMU command", "Logs", "Power off", "Delete…"];
+        let pages = all(Mode::Dark, None);
+        let board = |n: &str| {
+            let page = &pages.iter().find(|p| p.0 == n).unwrap().1;
+            (page.board.clone().unwrap(), page.picture.clone())
+        };
+        let of = |n: &str, advanced: bool| {
+            let (board, picture) = board(n);
+            let mut app = app(board, Mode::Dark);
+            (app.picture, app.advanced) = (picture, advanced);
+            app
+        };
+        let states = [
+            "23-vm-running",
+            "25-vm-problem",
+            "28-vm-old-services",
+            "29-vm-updating-services",
+            "36-vm-suspended",
+            "38-vm-starting",
+        ];
+        for n in states {
+            stays(n, &mut of("22-vm-off", false), &mut of(n, false), HAS);
+            stays(n, &mut of("22-vm-off", true), &mut of(n, true), OPEN);
+            stays(n, &mut of(n, false), &mut of(n, true), HAS);
+        }
+        let steps = [
+            "Install macOS",
+            "macOS is installed",
+            "Settings",
+            "Advanced",
+        ];
+        let (mut off, mut on) = (of("20-vm-to-install", false), of("21-vm-installing", false));
+        stays("the install", &mut off, &mut on, &steps);
+    }
+
+    /// Nor on a form, as its other options open, as something typed there is wrong, and as it is
+    /// refused.
+    #[test]
+    fn nothing_moves_on_a_form() {
+        let of = |board: Board, step: Step, every: bool, typed: &[(&'static str, &str)]| {
+            let mut app = app(board, Mode::Dark);
+            app.every = every;
+            let _ = app.update(Message::Step(step));
+            for (key, text) in typed {
+                let _ = app.update(Message::Text(key, (*text).into()));
+            }
+            app
+        };
+        let new = || samples::create(X86_64);
+        let macos = [
+            "macOS from",
+            "macOS Tahoe 26",
+            "macOS Big Sur 11",
+            "More options (all optional)",
+            "Next",
+        ];
+        let (a, b) = (&[][..], &[][..]);
+        stays(
+            "step 1",
+            &mut of(new(), Step::Macos, false, a),
+            &mut of(new(), Step::Macos, true, b),
+            &macos,
+        );
+        let size = [
+            "Name",
+            "CPU cores",
+            "Memory",
+            "Disk size",
+            "More options (all optional)",
+            "Next",
+        ];
+        let more = ["Graphics", "Resolution", "Wireless", "SSH port"];
+        let bad = [
+            ("name", "my vm"),
+            ("cores", "many"),
+            ("memory", "?"),
+            ("disk_size", ""),
+        ];
+        let worse = [("ssh_port", "ssh"), ("resolution", "wide"), ("dir", "here")];
+        for every in [false, true] {
+            let was = &mut of(new(), Step::Size, every, a);
+            stays("step 2", was, &mut of(new(), Step::Size, true, a), &size);
+            stays("wrong", was, &mut of(new(), Step::Size, every, &bad), &size);
+        }
+        stays(
+            "wrong options",
+            &mut of(new(), Step::Size, true, a),
+            &mut of(new(), Step::Size, true, &worse),
+            &more,
+        );
+        let mut refused = new();
+        if let Some(Dialog::Form { error, .. }) = &mut refused.dialog {
+            *error = Some("a VM named tahoe already exists".into());
+        }
+        stays(
+            "refused",
+            &mut of(new(), Step::Check, false, a),
+            &mut of(refused, Step::Check, false, a),
+            &["Memory", "Disk size", "Create"],
+        );
+
+        let set = samples::settings;
+        let main = ["CPU cores", "Memory", "Displays", "Webcam", "All settings"];
+        let was = &mut of(set(), Step::Macos, false, a);
+        stays("settings", was, &mut of(set(), Step::Macos, true, a), &main);
+        let bad = [("cores", "many"), ("memory", "?"), ("resolution", "wide")];
+        stays(
+            "wrong settings",
+            was,
+            &mut of(set(), Step::Macos, false, &bad),
+            &main,
+        );
+        let audio = samples::settings_audio();
+        stays("devices", was, &mut of(audio, Step::Macos, false, a), &main);
+        let mut runs = set();
+        runs.vms[0].running = true;
+        stays(
+            "while it runs",
+            was,
+            &mut of(runs.clone(), Step::Macos, false, a),
+            &main,
+        );
+        if let Some(Dialog::Form { busy, error, .. }) = &mut runs.dialog {
+            (*busy, *error) = (Some("saving".into()), Some("there is no room".into()));
+        }
+        stays("saving", was, &mut of(runs, Step::Macos, false, a), &main);
+    }
+
+    /// Nor in a list, as what is in it can't be used now, nor as this computer is checked.
+    #[test]
+    fn nothing_moves_in_a_list() {
+        let pages = all(Mode::Dark, None);
+        let of = |n: &str, change: &dyn Fn(&mut Board)| {
+            let page = &pages.iter().find(|p| p.0 == n).unwrap().1;
+            let mut board = page.board.clone().unwrap();
+            change(&mut board);
+            let mut app = app(board, Mode::Dark);
+            app.page = page.page;
+            app
+        };
+        let same = &|_: &mut Board| {};
+        stays(
+            "snapshots",
+            &mut of("41-snapshots", same),
+            &mut of("45-snapshots-running", same),
+            &[
+                "Take a snapshot",
+                "before the update",
+                "clean install",
+                "Done",
+            ],
+        );
+        stays(
+            "devices",
+            &mut of("42-usb", same),
+            &mut of("42-usb", &|b| {
+                if let Some(Dialog::Given { rows, .. }) = &mut b.dialog {
+                    let why = rows[1].why_not.clone();
+                    rows[0].why_not = why;
+                }
+            }),
+            &[
+                "Apple iPhone",
+                "SanDisk Ultra",
+                "Take back",
+                "Give to the VM",
+            ],
+        );
+        let used = |b: &mut Board| {
+            if let Some(Dialog::Downloads { rows, .. }) = &mut b.dialog {
+                rows[0].in_use = rows[1].in_use.take();
+            }
+        };
+        stays(
+            "downloads",
+            &mut of("43-downloads", same),
+            &mut of("43-downloads", &used),
+            &["macOS Tahoe 26 online installer", "2.1 GB in all"],
+        );
+        stays(
+            "checked again",
+            &mut of("50-host", same),
+            &mut of("50-host", &|b| b.checking = true),
+            &["Update reims-ctl", "Processor", "QEMU"],
+        );
+        stays(
+            "updated by the system",
+            &mut of("51-host-packaged", same),
+            &mut of("51-host-packaged", &|b| b.no_update = None),
+            &["Update reims-ctl", "Processor", "USB devices"],
+        );
+        for n in ["02-welcome", "03-welcome-problem"] {
+            stays(
+                n,
+                &mut of("01-welcome-checking", same),
+                &mut of(n, same),
+                &["Run macOS on this computer", "Create your first VM"],
+            );
+        }
+    }
+
+    /// What is behind a "?" is short, and is not on the page too.
+    #[test]
+    fn what_a_page_does_not_say_is_short() {
+        let mut most = 0;
+        for (name, app) in all(Mode::Dark, None) {
+            let found = texts(&app);
+            most = most.max(found.behind.len());
+            for (_, tip) in &found.behind {
+                let words = tip.split_whitespace().count();
+                assert!((1..=MOST).contains(&words), "{name}: {words}: {tip}");
+                // All of a name or a value that is cut off is no sentence.
+                let cut = found.shown.iter().any(|(_, shown)| {
+                    (shown.split_once('…')).is_some_and(|(start, _)| tip.starts_with(start))
+                });
+                assert!(tip.ends_with('.') || cut, "{name}: {tip}");
+            }
+        }
+        assert!(most > 10, "{most}");
+    }
+
+    /// A command is in its box, which copies it, and in no sentence beside that.
+    #[test]
+    fn a_command_is_said_once() {
+        for (name, app) in all(Mode::Dark, None) {
+            let found = texts(&app);
+            for (_, said) in &found.shown {
+                let within = commands(said).into_iter().find(|c| c != said);
+                assert_eq!(within, None, "{name}: {said}");
+            }
+        }
+    }
+
+    /// Where the tip that begins with `said` is on the page of `app`.
+    fn at(app: &App, said: &str) -> Point {
+        let behind = texts(app).behind;
+        let found = behind.iter().find(|(_, tip)| tip.starts_with(said));
+        found
+            .unwrap_or_else(|| panic!("{said}: {behind:?}"))
+            .0
+            .center()
+    }
+
+    fn frame(after: std::time::Duration) -> iced::Event {
+        let now = iced::time::Instant::now() + after;
+        iced::Event::Window(iced::window::Event::RedrawRequested(now))
+    }
+
+    /// A "?" opens once the pointer rests on it, and closes as that goes; a click keeps it open
+    /// until the next one, or Escape, which leaves the page as it is.
+    #[test]
+    fn a_question_mark_says_more() {
+        use iced::keyboard::key::Named;
+        use iced_test::simulator::{click, press_key};
+        let mut app = app(samples::create(X86_64), Mode::Dark);
+        click_next(&mut app);
+        let disk = "The most the new disk can grow to";
+        let mark = at(&app, disk);
+        let whole = {
+            let behind = texts(&app).behind;
+            behind
+                .into_iter()
+                .find(|t| t.1.starts_with(disk))
+                .unwrap()
+                .1
+        };
+        let mut w = window(&app);
+        let open = |w: &mut Simulator<'_, Message>| w.find(whole.as_str()).is_ok();
+        let moved = |p| iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: p });
+        let away = Point::new(5.0, 5.0);
+        w.point_at(mark);
+        w.simulate([moved(mark), frame(std::time::Duration::ZERO)]);
+        assert!(!open(&mut w));
+        w.simulate([frame(tip::REST)]);
+        assert!(open(&mut w));
+        w.point_at(away);
+        w.simulate([moved(away)]);
+        assert!(!open(&mut w));
+
+        for closes in [
+            click().collect::<Vec<_>>(),
+            vec![press_key(Named::Escape, None)],
+        ] {
+            w.point_at(mark);
+            w.simulate(click());
+            assert!(open(&mut w));
+            w.point_at(away);
+            w.simulate([moved(away), frame(tip::REST)]);
+            assert!(open(&mut w));
+            let status = w.simulate(closes);
+            assert!(!open(&mut w));
+            // Escape is taken, so the page does not close with it.
+            if status.len() == 1 {
+                assert_eq!(status, [iced::event::Status::Captured]);
+            }
+        }
+        assert_eq!(w.into_messages().count(), 0);
+    }
+
+    /// What the window has no room for comes up whole where the pointer rests on it, and is in
+    /// nobody's way: a click there is for what it is on.
+    #[test]
+    fn what_is_cut_off_is_whole_under_the_pointer() {
+        let mut board = samples::vm();
+        let name = "the-computer-with-the-longest-name-of-all";
+        board.selected = Some(name.into());
+        board.vms[0].name = name.into();
+        let mut app = app(board, Mode::Dark);
+        app.size = iced::Size::new(780.0, 540.0);
+        let behind = texts(&app).behind;
+        let cut: Vec<_> = behind.iter().filter(|b| b.1.starts_with(name)).collect();
+        let [card, title, _] = &cut[..] else {
+            panic!("{cut:?}")
+        };
+        for (place, said) in [card, title] {
+            let mut w = window(&app);
+            w.point_at(place.center());
+            let moved = iced::mouse::Event::CursorMoved {
+                position: place.center(),
+            };
+            w.simulate([iced::Event::Mouse(moved), frame(std::time::Duration::ZERO)]);
+            w.simulate([frame(tip::REST)]);
+            assert!(w.find(said.as_str()).is_ok(), "{said}");
+        }
+        let mut w = window(&app);
+        w.point_at(card.0.center());
+        w.simulate(iced_test::simulator::click());
+        let said: Vec<_> = w.into_messages().collect();
+        assert!(
+            matches!(&said[..], [Message::Select(n)] if n == name),
+            "{said:?}"
+        );
+    }
+
+    /// The list of snapshots stays in its place under the question of a new one's name, which has
+    /// the keyboard as it opens: a name is typed, Enter takes the snapshot, and one Escape cancels.
+    #[test]
+    fn a_snapshots_name_is_asked_over_the_list() {
+        use iced::advanced::widget::operation::focusable;
+        use iced::keyboard::{Event as Press, Key, Location, Modifiers, key};
+        let [list, form] = samples::snapshots();
+        let mut app = app(list.clone(), Mode::Dark);
+        let open = |app: &App| app.open_page(app.board.as_ref().unwrap()).cloned();
+        assert_eq!(open(&app), list.dialog);
+        let told = |b: &Board| {
+            let b = Box::new(b.clone());
+            Message::Told(reims_ctl::desktop::Update::Board(b))
+        };
+        assert!(app.update(told(&form)).units() > 0, "it has the keyboard");
+        assert_eq!(open(&app), list.dialog);
+        assert_eq!(app.update(told(&form)).units(), 0, "as it opens alone");
+
+        let mut renderer = iced::Renderer::new(crate::theme::SANS, 16.0.into());
+        let cache = iced_test::runtime::user_interface::Cache::default();
+        let mut ui = iced_test::runtime::UserInterface::<_, iced::Theme, _>::build(
+            app.view(),
+            app.size,
+            cache,
+            &mut renderer,
+        );
+        let mut focus = focusable::focus::<()>(crate::app::SNAPSHOT_NAME.into());
+        ui.operate(&renderer, &mut focus);
+        let press = |key: Key, text: Option<&str>| {
+            iced::Event::Keyboard(Press::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: Location::Standard,
+                modifiers: Modifiers::default(),
+                text: text.map(Into::into),
+                repeat: false,
+            })
+        };
+        let mut said = Vec::new();
+        let _ = ui.update(
+            &[
+                press(Key::Character("a".into()), Some("a")),
+                press(Key::Named(key::Named::Enter), None),
+                press(Key::Named(key::Named::Escape), None),
+            ],
+            iced::mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut said,
+        );
+        assert!(
+            matches!(
+                &said[..],
+                [Message::Text("name", a), Message::Submit, Message::Ask(Ask::Close)] if a == "a"
+            ),
+            "{said:?}"
+        );
+        drop(ui);
+
+        // Another page has nothing of it.
+        app.told(samples::vm());
+        assert_eq!(open(&app), None);
+    }
+
+    fn click_next(app: &mut App) {
+        assert!(!click(app, "Next").is_empty());
+    }
+
+    /// Tab goes to a "?" and to a grey button, and opens what each says; the next Tab closes it.
+    #[test]
+    fn the_keyboard_opens_what_a_page_does_not_say() {
+        use iced::advanced::widget::operation::focusable;
+        let pages = all(Mode::Dark, None);
+        let page = |n: &str| &pages.iter().find(|p| p.0 == n).unwrap().1;
+        let suspended = page("36-vm-suspended");
+        let mut renderer = iced::Renderer::new(crate::theme::SANS, 16.0.into());
+        let cache = iced_test::runtime::user_interface::Cache::default();
+        let mut ui = iced_test::runtime::UserInterface::<_, iced::Theme, _>::build(
+            suspended.view(),
+            suspended.size,
+            cache,
+            &mut renderer,
+        );
+        let mut seen = Vec::new();
+        for _ in 0..30 {
+            let mut next: Box<dyn Operation<()>> = Box::new(focusable::focus_next::<()>());
+            while let Some(mut o) = Some(next) {
+                ui.operate(&renderer, o.as_mut());
+                match o.finish() {
+                    iced::advanced::widget::operation::Outcome::Chain(more) => next = more,
+                    _ => break,
+                }
+            }
+            let mut out = Vec::new();
+            let _ = ui.update(
+                &[frame(std::time::Duration::ZERO)],
+                iced::mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut out,
+            );
+            let mut found = Texts::default();
+            ui.operate(&renderer, &mut found);
+            let open: Vec<_> = (found.shown.iter())
+                .filter(|s| found.behind.iter().any(|b| b.1 == s.1))
+                .map(|s| s.1.clone())
+                .collect();
+            assert!(open.len() <= 1, "{open:?}");
+            seen.extend(open);
+        }
+        assert!(seen.contains(&"Resume VM brings it back where it was.".to_string()));
+        let grey =
+            "tahoe is suspended, and its settings can't change until it is back. Resume it first.";
+        assert!(seen.contains(&grey.to_string()), "{seen:?}");
+    }
+
+    /// The options that hardly anyone sets are out of sight until they are asked for, under a
+    /// heading that says they are optional.
     #[test]
     fn every_option_is_one_switch_away() {
         let mut app = app(samples::create(X86_64), Mode::Dark);
-        assert!(window(&app).find("OpenCore image").is_err());
-        app.every = true;
-        assert!(window(&app).find("OpenCore image").is_ok());
-        assert!(window(&app).find("Kind of Mac").is_ok());
+        let has = |app: &App, said: &str| window(app).find(said).is_ok();
+        assert!(!has(&app, "Kind of Mac"));
+        assert_eq!(click(&mut app, "More options (all optional)").len(), 1);
+        assert!(has(&app, "Kind of Mac"));
+        // The OpenCore image is with the second step's, and no step's own question.
+        assert!(!has(&app, "OpenCore image"));
+        let _ = app.update(Message::Step(Step::Size));
+        app.size.height = 1900.0;
+        assert!(has(&app, "OpenCore image"));
+        assert_eq!(click(&mut app, "More options (all optional)").len(), 1);
+        assert!(!has(&app, "OpenCore image"));
+    }
+
+    /// What a create can't go on without is on the page as soon as it is, the other options open
+    /// or not, and is named beside the button that waits for it; giving it moves nothing.
+    #[test]
+    fn a_new_vm_says_what_it_needs() {
+        let has = |app: &App, said: &str| window(app).find(said).is_ok();
+        let of = |kind: &'static str, source: &str, every: bool| {
+            let mut app = app(samples::create(kind), Mode::Dark);
+            app.every = every;
+            let _ = app.update(Message::Choose("source", source.into()));
+            app
+        };
+        for kind in [X86_64, "vmapple-arm64"] {
+            let mut app = app(samples::create(kind), Mode::Dark);
+            for next in ["Next", "Next", "Create"] {
+                assert!(app.filling.as_ref().unwrap().form.lacks().is_none());
+                assert!(!click(&mut app, next).is_empty(), "{next}");
+            }
+        }
+        for (kind, source, key, label) in [
+            (X86_64, "installer", "installer", "Installer image"),
+            (X86_64, "disk", "disk_path", "Disk image"),
+            ("vmapple-arm64", "path", "ipsw", "IPSW"),
+            ("vmapple-arm64", "vm", "vm_folder", "VM to copy"),
+        ] {
+            for every in [false, true] {
+                let mut lacks = of(kind, source, every);
+                let missing = format!("Required: {label}");
+                assert!(has(&lacks, label) && has(&lacks, &missing), "{label}");
+                assert!(click(&mut lacks, "Next").is_empty(), "{label}");
+                let mut given = of(kind, source, every);
+                let _ = given.update(Message::Text(key, "/files/macos".into()));
+                assert!(!has(&given, &missing), "{label}");
+                stays(label, &mut lacks, &mut given, &[label, "Cancel", "Next"]);
+                assert!(!click(&mut given, "Next").is_empty(), "{label}");
+            }
+        }
+        // Of several, the first on the page is named.
+        let mut emptied = of(X86_64, "download", false);
+        let _ = emptied.update(Message::Step(Step::Size));
+        for key in ["disk_size", "cores"] {
+            let _ = emptied.update(Message::Text(key, String::new()));
+        }
+        assert!(has(&emptied, "Required: CPU cores"));
+        // Where macOS comes from is picked in one place, whatever stands below it then.
+        let (was, is) = (of(X86_64, "download", false), of(X86_64, "disk", false));
+        let place = |app: &App, said: &str| {
+            let found = texts(app).shown.into_iter().find(|t| t.1 == said);
+            found.unwrap_or_else(|| panic!("no {said}")).0
+        };
+        for said in ["macOS from", "2. Name and size", "Cancel", "Next"] {
+            let (a, b) = (place(&was, said), place(&is, said));
+            let moved = (a.x - b.x).abs().max((a.y - b.y).abs());
+            assert!(moved < 0.5, "{said}: {a:?} {b:?}");
+        }
     }
 
     /// An offline installer installs with the network off, and back on where it is not offline.
@@ -676,10 +1370,11 @@ mod tests {
     fn a_vms_menu_has_what_can_be_done_with_it() {
         let off = ["Start VM", "Create shortcut", "-", "Settings", "Delete…"];
         assert_eq!(menu_of(state(Look::Stopped)), off);
-        assert_eq!(menu_of(state(Look::Suspended)), off);
+        let suspended = ["Resume VM", "Create shortcut", "-", "Settings", "Delete…"];
+        assert_eq!(menu_of(state(Look::Suspended)), suspended);
         let runs = ["Stop VM", "Create shortcut", "-", "Settings", "(Delete…)"];
         assert_eq!(menu_of(state(Look::Running)), runs);
-        assert_eq!(menu_of(state(Look::Paused))[0], "Resume");
+        assert_eq!(menu_of(state(Look::Paused))[0], "Resume VM");
         // One that can't go on is stopped.
         let mut failed = state(Look::Paused);
         failed.vms[0].menu.retain(|(c, _)| *c != VmCommand::Resume);
@@ -856,6 +1551,7 @@ mod tests {
             Dialog::Question {
                 title: "Close?".into(),
                 body: String::new(),
+                more: String::new(),
                 answers: Vec::new(),
             },
         ));
@@ -885,10 +1581,10 @@ mod tests {
     #[test]
     fn a_menu_loses_no_changes() {
         let mut app = app(samples::settings(), Mode::Dark);
-        let _ = app.update(Message::Text("cpus", "3".into()));
+        let _ = app.update(Message::Text("cores", "3".into()));
         right_click(&mut app, "tahoe");
         assert!(app.menu.is_none() && app.leaving.is_some());
-        assert_eq!(app.filling.as_ref().unwrap().form.text("cpus"), "3");
+        assert_eq!(app.filling.as_ref().unwrap().form.text("cores"), "3");
     }
 
     /// What is filled in stays as the board comes again, and another form replaces it.
@@ -914,7 +1610,7 @@ mod tests {
         click(&mut app, "This computer");
         assert_eq!(app.page, Page::Host);
         app.page = Page::Vm;
-        let _ = app.update(Message::Text("cpus", "3".into()));
+        let _ = app.update(Message::Text("cores", "3".into()));
         click(&mut app, "This computer");
         assert_eq!(app.page, Page::Vm);
         // Nor does the window close while that is asked, however often it is told to.
@@ -922,7 +1618,7 @@ mod tests {
         assert!(app.leaving.is_some() && app.filling.is_some());
         click(&mut app, "Keep editing");
         assert!(app.leaving.is_none());
-        assert_eq!(app.filling.as_ref().unwrap().form.text("cpus"), "3");
+        assert_eq!(app.filling.as_ref().unwrap().form.text("cores"), "3");
         click(&mut app, "This computer");
         click(&mut app, "Discard");
         assert_eq!(app.page, Page::Host);
@@ -976,6 +1672,31 @@ mod tests {
                 "{said:?}"
             );
         }
+    }
+
+    /// That goes away at its button, for this VM, and comes again once its audio was on; what is a
+    /// danger has none.
+    #[test]
+    fn what_is_only_advice_goes_away() {
+        let pages = all(Mode::Dark, None);
+        let page = &pages.iter().find(|p| p.0 == "25-vm-problem").unwrap().1;
+        let board = page.board.clone().unwrap();
+        let mut app = app(board.clone(), Mode::Dark);
+        let says = |app: &App, said: &str| texts(app).shown.iter().any(|t| t.1.starts_with(said));
+        let _ = app.update(Message::Silent("tahoe".into()));
+        assert!(!says(&app, "Audio is off") && says(&app, "This VM's disk is on"));
+        app.told(board.clone());
+        assert!(!says(&app, "Audio is off"));
+        // One whose problems were not looked for yet says nothing of it.
+        let mut on = board.clone();
+        let more = on.vms[0].more.as_mut().unwrap();
+        (more.looked, more.problems) = (false, Vec::new());
+        app.told(on.clone());
+        assert_eq!(app.silent, ["tahoe"]);
+        on.vms[0].more.as_mut().unwrap().looked = true;
+        app.told(on);
+        app.told(board);
+        assert!(says(&app, "Audio is off"));
     }
 
     /// The screen of a VM that runs is watched while its page shows, at the size it has there.

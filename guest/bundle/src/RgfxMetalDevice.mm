@@ -78,6 +78,8 @@ constexpr uint32_t kLifecycleMessageMax = RGFX_CONTROL_RING_DATA_SIZE / 2;
 // time (`takeLock`), so a thread that waits for an answer another is handing on waits for that.
 struct RgfxKextLink {
 	io_connect_t conn = IO_OBJECT_NULL;
+	// The kext's own features (kRgfxKextFeature*).
+	uint64_t kextFeatures = 0;
 	RgfxReplyReader *reader = nullptr;
 	std::mutex takeLock;
 	std::atomic<uint32_t> deferredPosts{0};
@@ -358,20 +360,25 @@ uint32_t rgfxKextSubmitBatch(void *context, const void *messages, uint32_t bytes
 
 // The control ring's batch with a queue's publish after it (RgfxRingWriter::setBatchPublish):
 // SubmitBatch with the queue, its producer and the publish's flags in, the kext publishing once it
-// posted every message (RgfxQueuePublish.hpp): how many it posted, `*out_published` whether it
-// published.
+// posted every message (RgfxQueuePublish.hpp), the surfaces its buffer writes named after it: how
+// many it posted, `*out_published` whether it published.
 uint32_t rgfxKextSubmitBatchPublish(void *context, const void *messages, uint32_t bytes,
                                     const RgfxQueuePublish &publish, bool *out_published)
 {
 	RgfxKextLink *link = static_cast<RgfxKextLink *>(context);
-	const uint64_t in[3] = {publish.queue, publish.producer,
-	                        (publish.answered ? uint64_t(kRgfxPublishAnswered) : 0) |
-	                            (publish.asks ? uint64_t(kRgfxPublishAsks) : 0)};
+	uint64_t in[4 + 2 * kRgfxPublishWrites] = {
+	    publish.queue, publish.producer,
+	    (publish.answered ? uint64_t(kRgfxPublishAnswered) : 0) |
+	        (publish.asks ? uint64_t(kRgfxPublishAsks) : 0),
+	    publish.seqno};
+	const uint32_t writes = std::min<uint32_t>(publish.writeCount, kRgfxPublishWrites);
+	std::copy_n(publish.writes, 2 * writes, in + 4);
 	uint64_t out[2] = {};
 	uint32_t outCount = 2;
 	*out_published = false;
-	if (IOConnectCallMethod(link->conn, kRgfxAccelMethodSubmitBatch, in, 3, messages, bytes, out,
-	                        &outCount, nullptr, nullptr) != KERN_SUCCESS ||
+	if (IOConnectCallMethod(link->conn, kRgfxAccelMethodSubmitBatch, in,
+	                        writes != 0 ? 4 + 2 * writes : 3, messages, bytes, out, &outCount,
+	                        nullptr, nullptr) != KERN_SUCCESS ||
 	    outCount != 2)
 		return 0;
 	*out_published = out[1] == 1;
@@ -467,19 +474,27 @@ bool rgfxKextResourceIds(void *context, uint64_t *first_id)
 
 // The kext's Private blocks, as RgfxIdSpace's Private block source
 // (RGFX_FEATURE_PRIVATE_BLOCKS); `context` is the kext link (rgfxKextConn). The take answers a
-// block of at least `size` bytes, its GPU address and length; false where the host refused it.
-static bool rgfxKextPrivateTake(void *context, uint64_t size, uint64_t *gpu_address,
-                                uint64_t *length)
+// block of at least `size` bytes, its GPU address and length; false where the host refused it. What
+// the block `holds` goes with it to a kext that passes it on (kRgfxKextFeaturePrivateHolds), and
+// `*mixes`, whether the host's blocks hold anything all the same, comes from one that hands it on
+// (kRgfxKextFeaturePrivateMixes), else no.
+static bool rgfxKextPrivateTake(void *context, uint64_t size, RgfxPrivateHolds holds,
+                                uint64_t *gpu_address, uint64_t *length, bool *mixes)
 {
+	const uint64_t kext = static_cast<RgfxKextLink *>(context)->kextFeatures;
 	io_connect_t conn = rgfxKextConn(context);
-	uint64_t out[2] = {};
-	uint32_t outCount = 2;
-	if (IOConnectCallScalarMethod(conn, kRgfxAccelMethodPrivateTake, &size, 1, out, &outCount) !=
-	        KERN_SUCCESS ||
-	    outCount != 2 || out[0] == 0 || out[1] < size)
+	const uint64_t in[2] = {size, static_cast<uint32_t>(holds)};
+	uint64_t out[3] = {};
+	const uint32_t outs = (kext & kRgfxKextFeaturePrivateMixes) != 0 ? 3 : 2;
+	uint32_t outCount = outs;
+	if (IOConnectCallScalarMethod(conn, kRgfxAccelMethodPrivateTake, in,
+	                              (kext & kRgfxKextFeaturePrivateHolds) != 0 ? 2 : 1, out,
+	                              &outCount) != KERN_SUCCESS ||
+	    outCount != outs || out[0] == 0 || out[1] < size)
 		return false;
 	*gpu_address = out[0];
 	*length = out[1];
+	*mixes = out[2] == RGFX_PRIVATE_MIXES;
 	return true;
 }
 
@@ -737,7 +752,9 @@ bool rgfxRoomToWire(uint64_t length)
 // makes none, for any reason, and the memory then takes a shadow; but where the guest has too
 // little memory left to wire, the kext is asked for a block of memory that is wired already alone
 // (kRgfxPagesWiredAlready), as another process's over memory both share is, and where it makes
-// none, the app's buffer is nil.
+// none, the app's buffer is nil. It is nil too where the kext answers that the host has no memory
+// for its copy of read-only memory (kIOReturnCannotWire), after half a second of asking or, soon
+// after another refusal, at once (RgfxCopyAsks).
 bool rgfxKextPagesBlock(void *context, const void *address, uint64_t length, uint32_t how,
                         uint64_t *offset, uint64_t *size, uint64_t *gpuAddress)
 {
@@ -746,11 +763,23 @@ bool rgfxKextPagesBlock(void *context, const void *address, uint64_t length, uin
 	uint64_t in[3] = {reinterpret_cast<uintptr_t>(address), length,
 	                  how | (room ? 0u : static_cast<uint32_t>(kRgfxPagesWiredAlready))};
 	uint64_t out[3] = {};
-	uint32_t outCount = 3;
-	kern_return_t kr =
-	    IOConnectCallScalarMethod(conn, kRgfxAccelMethodPagesBlock, in, 3, out, &outCount);
+	uint32_t outCount = 0;
+	kern_return_t kr = KERN_FAILURE;
+	static RgfxCopyAsks copies;
+	// What the host may refuse for want of memory: a refusal of any other is the guest's own.
+	const bool copied =
+	    room && length >= RgfxWireRoom::kLarge && (how & RgfxRegion::kPagesWritable) == 0;
+	for (int asks = 1;; asks++) {
+		outCount = 3;
+		kr = IOConnectCallScalarMethod(conn, kRgfxAccelMethodPagesBlock, in, 3, out, &outCount);
+		if (!copied || (kr != KERN_SUCCESS && kr != kIOReturnCannotWire) ||
+		    !copies.again(asks, kr == kIOReturnCannotWire,
+		                  clock_gettime_nsec_np(CLOCK_UPTIME_RAW)))
+			break;
+		usleep(RgfxCopyAsks::kBetween);
+	}
 	if (kr != KERN_SUCCESS || outCount != 3) {
-		*size = room ? 0 : RgfxRegion::kPagesCannotWire;
+		*size = room && kr != kIOReturnCannotWire ? 0 : RgfxRegion::kPagesCannotWire;
 		return false;
 	}
 	*offset = out[0];
@@ -1338,6 +1367,7 @@ RGFX_LOG_UNRECOGNIZED
 	// The kext's calls go through the link (rgfxKextConn), after the destroys the control ring
 	// holds once it is made.
 	_link.conn = _conn;
+	_link.kextFeatures = _caps.kextFeatures();
 	void *connContext = &_link;
 	_ids.setResourceIdSource(&rgfxKextResourceIds, connContext);
 	// Private objects' addresses lie in blocks the host gives (RgfxObjectModel.hpp).
@@ -2309,14 +2339,13 @@ RGFX_ANSWERS(BOOL, metalAssertionsEnabled, _metalAssertions.load(std::memory_ord
 	id<RgfxBufferDescriptorFields> d = descriptor;
 	if (d == nil)
 		return nil;
-	if (d.pinnedGPUAddress != 0 || d.parentGPUAddress != 0 || d.parentGPUSize != 0 ||
-	    d.pointerTag != 0 || d.addressRanges != nil || d.placementSparsePageSize != 0) {
+	if (rgfxPlacesBuffer(d)) {
 		RGFX_UNSUPPORTED("buffer descriptors placing a buffer at a GPU address");
 		return nil;
 	}
-	if (d.alignment > 0x8000 || d.iosurface != nullptr || (d.contents != nullptr && d.noCopy)) {
-		RGFX_UNSUPPORTED("buffer descriptors with an alignment past 32 KiB, an IOSurface or "
-		                 "no-copy contents");
+	if (d.alignment > 0x8000 ||
+	    (d.contents != nullptr && [d respondsToSelector:@selector(noCopy)] && d.noCopy)) {
+		RGFX_UNSUPPORTED("buffer descriptors with an alignment past 32 KiB or no-copy contents");
 		return nil;
 	}
 	if (d.contents != nullptr)

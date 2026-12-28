@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 
+use crate::airtime;
 use crate::bytes::Address;
 use crate::clock::{Clock, Followed, ROUND, SLOT, Stay, TU, Timers, WINDOWS};
 use crate::election::Standing;
@@ -47,6 +48,23 @@ pub const ACTION_WAITS: u64 = 2_000_000;
 /// The most events that wait for the guest: what 16 nodes send in a second, and as many data
 /// frames again.
 pub const MOST_EVENTS: usize = 512;
+/// How long the second packet of a connection waits for the guest's answer to the first, in
+/// microseconds. macOS has a race in how it takes a connection's first two packets: one that comes
+/// while it still makes the connection for the one before is lost ("File exists", by its log), and
+/// its sender repeats it a second later or more. QUIC's first message is two packets. Of 496
+/// connections between two macOS 26.7.2 guests 53 lost the second, up to 3.2 ms after the first and
+/// always before the guest's answer to that, and to give it both at once changed nothing, as it
+/// takes each by itself. The answer came within 4.2 ms for half of them, within 28 for 99 of 100, and
+/// after 77 once: the latest are to a program's first connection. A sender without an answer
+/// repeated its packets after 0.35 s or more, but for 1 of 36 (all measured).
+const ANSWERS: u64 = 200_000;
+/// How many packets of a connection wait at most: more is no first message, and its guest may have
+/// nothing to answer.
+const MOST_BEHIND: usize = 16;
+/// How many connections are known to be no new ones, and for how long after a packet of one, in
+/// microseconds.
+const MOST_KNOWN: usize = 64;
+const KNOWN_FOR: u64 = 60_000_000;
 /// How long a frame may be with the radio and have no outcome: the radio lost it.
 const RADIO_LOST: u64 = ROUND;
 /// How often the guest gets the clock when nothing about it changed, in microseconds.
@@ -307,6 +325,15 @@ struct Repeated {
     last: Option<u16>,
 }
 
+/// A connection whose first packet the guest has not answered yet: until when the others wait for
+/// that ([`ANSWERS`]), and they.
+#[derive(Clone, Debug)]
+struct New {
+    connection: Connection,
+    until: u64,
+    behind: Vec<Event>,
+}
+
 /// The radio's end of the link for one guest.
 #[derive(Clone, Debug)]
 pub struct End {
@@ -322,6 +349,10 @@ pub struct End {
     turns: Turns,
     with_radio: Vec<WithRadio>,
     events: VecDeque<Event>,
+    /// The connections of the packets that came or went of late, and when each one's last did.
+    known: Vec<(Connection, u64)>,
+    /// The connections whose first packet the guest has not answered yet.
+    new: Vec<New>,
     /// The outcomes, apart from the other events so that none is lost: there are never more than
     /// single frames taken, which are bounded with these counted in.
     outcomes: VecDeque<(u32, Outcome)>,
@@ -352,6 +383,8 @@ impl End {
             turns: Turns::default(),
             with_radio: Vec::new(),
             events: VecDeque::new(),
+            known: Vec::new(),
+            new: Vec::new(),
             outcomes: VecDeque::new(),
             told: None,
             next_number: 0,
@@ -370,6 +403,7 @@ impl End {
             return;
         }
         self.served = served;
+        self.waits_no_more();
         self.peers.serve(served.channel);
         let mut all: Vec<&mut Template> = Vec::new();
         all.extend(self.periodic.iter_mut().map(|p| &mut p.template));
@@ -550,6 +584,11 @@ impl End {
         } else if self.held() >= MOST_WAITING {
             return Err(Full);
         } else {
+            let connection = Connection::back(packet);
+            if connection.is_one() {
+                self.is_new(connection, now);
+                self.over(|n| n.connection == connection);
+            }
             let until = now.saturating_add(DATA_WAITS);
             self.wait(to, What::Data(packet.to_vec()), Due::WithPeer, until);
         }
@@ -615,7 +654,7 @@ impl End {
                     let part = self.peers.part(from, frame.number, frame.again, &packet);
                     self.came.count(part);
                     if self.is_ours(to) && part != Part::Copy {
-                        self.event(Event::Packet { to, from, packet });
+                        self.gives(to, from, packet, at);
                     }
                 }
             }
@@ -626,6 +665,68 @@ impl End {
     /// Whether a frame for `to` is for the guest.
     fn is_ours(&self, to: Address) -> bool {
         to == self.address || to.is_group()
+    }
+
+    /// Gives the guest the packet that came at `at`, unless it waits for the guest's answer to the
+    /// one before ([`ANSWERS`]).
+    fn gives(&mut self, to: Address, from: Address, packet: Vec<u8>, at: u64) {
+        let connection = Connection::of(&packet);
+        let event = Event::Packet { to, from, packet };
+        if to != self.address || !connection.is_one() {
+            return self.event(event);
+        }
+        let first = self.is_new(connection, at);
+        if let Some(new) = self.new.iter_mut().find(|n| n.connection == connection) {
+            new.behind.push(event);
+            if new.behind.len() >= MOST_BEHIND {
+                self.over(|n| n.connection == connection);
+            }
+            return;
+        }
+        self.event(event);
+        if first {
+            if self.new.len() >= MOST_KNOWN {
+                for event in self.new.remove(0).behind {
+                    self.event(event);
+                }
+            }
+            self.new.push(New {
+                connection,
+                until: at.saturating_add(ANSWERS),
+                behind: Vec::new(),
+            });
+        }
+    }
+
+    /// Whether the packet of `connection` that came or went at `at` is its first here. It is known
+    /// from then on.
+    fn is_new(&mut self, connection: Connection, at: u64) -> bool {
+        if let Some((_, last)) = self.known.iter_mut().find(|(c, _)| *c == connection) {
+            return at.saturating_sub(std::mem::replace(last, at)) > KNOWN_FOR;
+        }
+        if self.known.len() >= MOST_KNOWN {
+            let last = |(_, (_, last)): &(usize, &(Connection, u64))| *last;
+            let quietest = self.known.iter().enumerate().min_by_key(last);
+            if let Some((at, _)) = quietest {
+                self.known.remove(at);
+            }
+        }
+        self.known.push((connection, at));
+        true
+    }
+
+    /// The guest gets the packets behind the first of each connection for which `over` says so.
+    fn over(&mut self, over: impl Fn(&New) -> bool) {
+        let over: Vec<New> = self.new.extract_if(.., |n| over(n)).collect();
+        for event in over.into_iter().flat_map(|n| n.behind) {
+            self.event(event);
+        }
+    }
+
+    /// The guest gets at once what waits for its answer: the link is about to go, or its radio to
+    /// move.
+    pub fn waits_no_more(&mut self) {
+        self.over(|_| true);
     }
 
     fn event(&mut self, event: Event) {
@@ -879,6 +980,7 @@ impl End {
             self.told = Some(now);
             return Some(Event::Clock(self.time(now)));
         }
+        self.over(|n| n.until <= now);
         self.events.pop_front()
     }
 
@@ -902,10 +1004,14 @@ impl End {
     pub fn wakes_at(&self, now: u64) -> u64 {
         let m = self.clock.at(now);
         let next_slot = now.saturating_add(m.to_next()).saturating_add(GUARD);
+        let open = now.saturating_add(m.until(GUARD));
         let start = now.saturating_sub(m.into_slot());
         let or_next = |due: u64| if due > now { due } else { next_slot };
         let told = self.told.map_or(now, |t| t.saturating_add(CLOCK_EVERY));
         let mut at = or_next(told);
+        for new in &self.new {
+            at = at.min(or_next(new.until));
+        }
         if let Some(p) = &self.periodic {
             at = at.min(or_next(p.next));
         }
@@ -916,10 +1022,13 @@ impl End {
         for w in &self.waiting {
             let can_go = match w.due {
                 Due::From(time) if time > now => time,
-                Due::From(_) | Due::WithPeer if m.into_slot() < GUARD => {
-                    start.saturating_add(GUARD)
+                Due::From(_) => open,
+                // A node comes by its own time: what waits for it can go once both are past the
+                // guard, and that is after a slot of the one's began or of the other's.
+                Due::WithPeer => {
+                    let its = self.peers.until(w.to, GUARD, now);
+                    its.map_or(open, |its| open.min(now.saturating_add(its)))
                 }
-                Due::From(_) | Due::WithPeer => next_slot,
             };
             at = at.min(can_go).min(w.until);
         }
@@ -927,11 +1036,9 @@ impl End {
     }
 }
 
-/// About how long a frame of `len` bytes keeps the air, at 12 Mbit/s with its acknowledgement: the
-/// rate a card takes for a node it knows nothing of. In microseconds.
+/// About how long a frame of `len` bytes for one node keeps the air, in microseconds.
 fn airtime(len: usize) -> u64 {
-    let bits = u64::try_from(len).unwrap_or(u64::MAX).saturating_mul(8);
-    (bits / 12).saturating_add(150)
+    airtime::once(len, airtime::UNKNOWN)
 }
 
 #[cfg(test)]

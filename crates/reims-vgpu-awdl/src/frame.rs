@@ -150,7 +150,7 @@ pub fn read(bytes: &[u8]) -> Result<Frame<'_>, Refused> {
             let packets = if aggregate {
                 aggregated(r)?
             } else {
-                vec![(h.to, packet(r.rest())?)]
+                vec![(h.to, qos_packet(r.rest(), flags)?)]
             };
             Is::Data(Data {
                 from: h.from,
@@ -164,6 +164,38 @@ pub fn read(bytes: &[u8]) -> Result<Frame<'_>, Refused> {
         again: flags & 0x08 != 0,
         is,
     })
+}
+
+/// Advertise one receive stream in a discovery frame with a two-stream HT
+/// element. Its ten receive mask bytes start at byte five of the value.
+/// The first two cover MCS 0 through 7 and 8 through 15 respectively.
+/// Leave other formats and frames with a separate 802.11ac offer alone.
+pub fn offer_one_stream(bytes: &mut [u8]) {
+    const TWO_STREAMS: [u8; 10] = [255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+    if !bytes.starts_with(&[0xd0, 0]) {
+        return;
+    }
+    let Ok(Frame {
+        is: Is::Action(action),
+        ..
+    }) = read(bytes)
+    else {
+        return;
+    };
+    let mut offers = action.elements.iter().filter(|e| e.kind == element::HT);
+    let Some(ht) = offers.next() else { return };
+    if !matches!(action.kind, PERIODIC | FULL)
+        || offers.next().is_some()
+        || element::first(&action.elements, element::VHT).is_some()
+        || ht.value.len() != 20
+        || ht.value.get(5..15) != Some(TWO_STREAMS.as_slice())
+    {
+        return;
+    }
+    // Element::at already points past the element's header.
+    if let Some(mask) = bytes.get_mut(ht.at.saturating_add(24 + ELEMENTS_AT + 6)) {
+        *mask = 0;
+    }
 }
 
 /// Reads an action frame's body, from its category on.
@@ -187,6 +219,31 @@ pub fn action(to: Address, from: Address, body: &[u8]) -> Result<Action<'_>, Ref
         body,
         elements: element::walk(r.rest())?,
     })
+}
+
+/// A single QoS packet can have a second SNAP header outside the link's own.
+/// Its last two bytes give the length of the entire inner body, including the
+/// link's 16 bytes. Even a 1500-byte IPv6 packet can arrive this way.
+fn qos_packet(body: &[u8], flags: u8) -> Result<Vec<u8>, Refused> {
+    let Some(outer) = body.strip_prefix(&[0xaa, 0xaa, 3, 0, 0, 0]) else {
+        return packet(body);
+    };
+    // With the Order bit set there can be HT Control after QoS Control.
+    if flags & 0x80 != 0 {
+        return Err(Refused::NotTheLinks);
+    }
+    let mut r = Reader::new(outer);
+    let len = r.be16().ok_or(Refused::Short)?;
+    if usize::from(len) != r.rest().len() {
+        return Err(Refused::Protocol);
+    }
+    let bytes = packet(r.rest())?;
+    let mut ip = Reader::new(&bytes);
+    let [first, _, _, _, hi, lo, ..] = ip.array::<40>().ok_or(Refused::Short)?;
+    if first >> 4 != 6 || usize::from(u16::from_be_bytes([hi, lo])) != ip.rest().len() {
+        return Err(Refused::Protocol);
+    }
+    Ok(bytes)
 }
 
 /// The IPv6 packet in one data frame's body.
@@ -356,6 +413,56 @@ mod tests {
     }
 
     #[test]
+    fn a_single_stream_offer_clears_only_the_second_ht_receive_mask() {
+        let mut ht = [0_u8; 20];
+        ht[..7].copy_from_slice(&[0, 0, 12, 0, 0, 255, 255]);
+        let make = |kind, value: &[u8], extra| {
+            let mut body = begin_body(kind);
+            element::add(&mut body, 99, &ht);
+            element::add(&mut body, element::HT, value);
+            if let Some(tag) = extra {
+                element::add(&mut body, tag, &ht);
+            }
+            element::add(&mut body, element::VERSION, &[0x34, 1]);
+            write_action(Address::ALL, A, &body)
+        };
+        let change = |mut bytes: Vec<u8>| {
+            offer_one_stream(&mut bytes);
+            bytes
+        };
+        let mut single = ht;
+        single[6] = 0;
+        for kind in [PERIODIC, FULL] {
+            let original = make(kind, &ht, None);
+            let expected = make(kind, &single, None);
+            assert_eq!(change(original.clone()), expected);
+            assert_eq!(change(expected.clone()), expected);
+            for cut in 0..original.len() {
+                let part = original[..cut].to_vec();
+                if read(&part).is_err() {
+                    assert_eq!(change(part.clone()), part);
+                }
+            }
+        }
+        for bytes in [
+            make(8, &ht, None),
+            make(FULL, &ht, Some(element::HT)),
+            make(FULL, &ht, Some(element::VHT)),
+            make(FULL, &ht[..19], None),
+            make(FULL, &[ht.as_slice(), &[0]].concat(), None),
+            write_data(B, A, 1, &make(FULL, &ht, None)),
+        ] {
+            assert_eq!(change(bytes.clone()), bytes);
+        }
+        for i in [5, 6, 7, 8, 14] {
+            let mut other = ht;
+            other[i] ^= 1;
+            let bytes = make(FULL, &other, None);
+            assert_eq!(change(bytes.clone()), bytes);
+        }
+    }
+
+    #[test]
     fn frames_that_are_not_the_link_s_are_left() {
         let frame = write_data(B, A, 0, &[0x60; 40]);
         assert!(read(&frame).is_ok());
@@ -438,6 +545,66 @@ mod tests {
         let one: &[u8] = &[0x60; 40];
         assert_eq!(data(&aggregate(&vec![one; 128])).packets.len(), 128);
         assert_eq!(read(&aggregate(&vec![one; 129])), Err(Refused::Long));
+    }
+
+    /// A single QoS packet with an outer SNAP length, made independently of the reader.
+    fn wrapped(ip: &[u8]) -> Vec<u8> {
+        let inner = write_data(B, A, 9, ip);
+        let mut f = begin(0x88, B, A, 0);
+        f.extend([0, 0]); // QoS control
+        f.extend([0xaa, 0xaa, 3, 0, 0, 0]);
+        f.extend(u16::try_from(ip.len() + 16).unwrap().to_be_bytes());
+        f.extend(&inner[24..]);
+        f
+    }
+
+    #[test]
+    fn a_mac_can_put_a_length_before_the_links_own_snap() {
+        for (protocol, len) in [(6, 60), (17, 1497), (17, 1500)] {
+            let mut ip = vec![0; len];
+            ip[0] = 0x60;
+            ip[4..6].copy_from_slice(&u16::try_from(len - 40).unwrap().to_be_bytes());
+            ip[6] = protocol;
+            let mut f = wrapped(&ip);
+            f[1] = 8;
+            f[22] = 0x30;
+            let got = read(&f).unwrap();
+            assert!(got.again);
+            assert_eq!(got.number, 0x30);
+            assert_eq!(data(&f).packets, [(B, ip.clone())]);
+            f.drain(26..34);
+            assert_eq!(data(&f).packets, [(B, ip)]);
+        }
+    }
+
+    #[test]
+    fn only_one_whole_length_header_on_a_single_qos_packet() {
+        let mut ip = [0; 80];
+        ip[0] = 0x60;
+        ip[5] = 40;
+        ip[6] = 17;
+        let f = wrapped(&ip);
+        for end in 0..f.len() {
+            assert!(read(&f[..end]).is_err(), "cut at {end}");
+        }
+        // Protected, ordered, aggregated, wrong OUI, wrong outer length, wrong
+        // inner SNAP or protocol, non-IPv6 payload, wrong IPv6 length.
+        for at in [1, 24, 31, 32, 33, 34, 42, 46, 48, 50, 55] {
+            let mut bad = f.clone();
+            bad[at] ^= 0x80;
+            assert!(read(&bad).is_err(), "byte {at}");
+        }
+        let mut protected = f.clone();
+        protected[1] = 0x40;
+        assert!(read(&protected).is_err());
+        let mut nested = f.clone();
+        nested.splice(26..26, [0xaa, 0xaa, 3, 0, 0, 0, 0, 104]);
+        assert!(read(&nested).is_err());
+        let mut plain = f;
+        plain[0] = 8;
+        plain.drain(24..26);
+        assert!(read(&plain).is_err());
+        assert_eq!(read(&wrapped(&[0; 1501])), Err(Refused::Long));
     }
 
     #[test]

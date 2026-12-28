@@ -24,6 +24,7 @@ driver 13.4, on CachyOS) unless they say otherwise.
 | The failures NVDEC reports, which fail the pictures after them | `src/nvidia/decode.rs` |
 | Zero copy: guest memory registered with CUDA ("Zero copy") | `src/nvidia/zero_copy.rs` |
 | Another API's memory imported into CUDA, for a copy within the GPU | `src/nvidia/external.rs` |
+| Known bytes written there as a picture is, for the memory's exporter to check ("What the exporter reads") | `src/nvidia/copy_check.rs` |
 | The waits on the GPU, each bounded ("Waiting for the GPU") | `src/nvidia/wait.rs`, `src/nvidia/nvenc/locks.rs` |
 | NVENC's binding, and an encoder of raw frames | `src/nvidia/nvenc.rs`, `src/nvidia/nvenc/ffi.rs`, `src/nvidia/nvenc/encoder.rs` |
 | What the GPU answers, as `vainfo` would | `src/nvidia/probe.rs`, `examples/nvidia-probe.rs` |
@@ -53,6 +54,15 @@ NVIDIA parser is used: the codec module parses every stream, as for VA-API.
   names as checked (`CHECKED_HEADER_NVENCAPI_MINOR_VERSION`, 1), and the
   NVENC struct versions are the header's macros at the version sessions
   ask (13.0, below).
+- **Its code stays in memory.** Linux drops pages of a library's file while other
+  programs keep the memory and the disk busy, and a decode that needs one then
+  waits for the disk. The guest's first video session makes the code of libcuda
+  and libnvcuvid the process's own, on a thread nothing waits for
+  (`reims-vgpu-vulkan/src/os/linux/code.rs`). That takes 25 MiB more of each
+  VM's memory from then until the VM ends, since neither library is unloaded.
+  Where the host refuses it, the log says so once and the pages stay the files'.
+  The libraries' constants, 113 MiB, are never kept: with a decode running 14 MiB
+  of them were in memory, and reading the rest would hold it up.
 - **NVENC API 13.0.** Sessions ask API 13.0, and the driver's NVENC must
   answer at least that (`NvEncodeAPIGetMaxSupportedVersion`), or the
   module refuses it before a session opens. Video Codec SDK 13.0's headers
@@ -155,20 +165,28 @@ The device's arm chooses the runtime device's own GPU, by its PCI address,
 where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
 
 - **The GPU's context is open only while a session uses it**
-  (`nvidia::OnDemand`), and for a minute after the last one. An idle
-  context holds some GPUs' memory below its full clock: with it retained, a
-  Vulkan load that fills an RTX 2080 ran at 6,800 of 7,000 MHz and took 3.2 %
-  longer (2.710 to 2.796 ms a command buffer), and was back at its full clock
-  and time at once after the release (**measured**, potluck job 128168). An RTX
-  3090 did the same: 9,501 of 9,751 MHz, blits 2.7 % and copies 1.6 % longer
-  (**measured**, job 128838). An RTX 5080's clocks under such a load were the
-  same either way (job 128140). Under a load that leaves the GPU idle most of
-  the time the context does the opposite, as it holds the clocks up: a command
-  buffer took 0.166 ms with it and 0.42 to 0.67 ms without on the RTX 3090,
-  0.348 and 0.512 ms on the RTX 2080, 0.183 and 0.252 ms on the RTX 5080 (the
-  same jobs). Letting it go gives a light load the clocks a native host gives
-  it, and so longer command buffers than it had beside the context. The
-  arm opens the context as the device is made, for the caps and the trial
+  (`nvidia::OnDemand`), and for a minute after the last one. An open context
+  holds some GPUs' memory below its full clock under a load that fills the
+  GPU, for as long as it is open. In guests on an RTX 2080 such a load ran at
+  6,800 of 7,000 MHz two and four minutes after the open, and a command buffer
+  took about 1 % longer (2.65 against 2.62 ms, in phases of 6 s; **measured**,
+  job 130560). A native Vulkan load lost more, but each of its arms lasted
+  about 8 s, from the open on: 3.2 % on the RTX 2080 (2.710 to 2.796 ms, job
+  128168), 2.7 % for blits and 1.6 % for copies on an RTX 3090, at 9,501 of
+  9,751 MHz (job 128838), and nothing on an RTX 5080 (job 128140).
+  Under a load that leaves the GPU idle most of the time, as a desktop does, a
+  context holds the clocks up for its first seconds alone. An RTX 5080 left P2
+  17 to 19 s after the open and was at P8 after 19 to 21 s, the context still
+  open in a process beside QEMU (three times, a guest's still desktop at
+  3840x2160 and 120 Hz, job 163442). In guests on the RTX 2080 an app that
+  drew 60 frames a second had P8, memory at 405 MHz, a GPU time of 0.02 ms and
+  the same frame times one to two minutes after the start, whether QEMU held
+  the context or not (**measured**, job 130560). So holding it does a desktop
+  no lasting good. The native arms of about 8 s showed the first seconds
+  alone: 0.166 ms a command buffer with the context and 0.42 to 0.67 ms
+  without on the RTX 3090, 0.348 and 0.512 ms on the RTX 2080, 0.183 and
+  0.252 ms on the RTX 5080.
+  The arm opens the context as the device is made, for the caps and the trial
   import below, and lets it go when no session comes; before that it has NVDEC
   answer the caps that only a stream's check asks, so that the check opens
   nothing. A session opens it again on a thread of its own as the session is
@@ -187,9 +205,8 @@ where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
   later. A player's video played 0.13 s later; in one of the two boots 0.26 s,
   nearly half of it before its session was made. No picture was dropped after
   that, and a session made while the context lingered started as before.
-  **What it gains**: a full load ran at 7,000 MHz in place of 6,800 in the same
-  boots, 1.2 % less time a command buffer in the guest; on the RTX 3090 the
-  clocks and times above; on the RTX 5080 nothing. Letting it go drops the kept
+  **What it gains** is the time above under a full load: about 1 % in a guest
+  on the RTX 2080, and nothing seen on the RTX 5080. Letting it go drops the kept
   decoders, the registrations of guest memory and the imported caches, which a
   later session makes again. A session that an app keeps open but idle, as a
   paused video's in a browser, keeps the context open.
@@ -205,13 +222,11 @@ where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
   surface into the plane at its pitch, its crop's rows alone, waited for
   before the session signals the decode's value. Any pitch is taken, so the
   device asks no layout of the guest.
-  - **Into the output's device caches**, where CUDA imports the runtime
-    device's exportable buffers, which the arm learns once as the video opens
-    (a buffer of a 4K picture's bytes made exportable and imported, logged
-    with the make's time). The caps then ask the guest for cached outputs
-    (`RGFX_VIDEO_CAPS_OUTPUT_CACHED`), the device makes each cache of a surface
-    of two planes (NV12, P010) exportable as it makes its memory (at the
-    memory's first use), the others as any buffer, and
+  - **Into the output's device caches**, where the runtime's device reads
+    right what CUDA writes into the memory it exports, which the arm checks
+    once, before the first one ("What the exporter reads"). The device makes each
+    cache of a surface of two planes (NV12, P010) exportable as it makes its
+    memory (at the memory's first use), the others as any buffer, and
     the picture is copied within the GPU into the cache's
     memory, imported once a cache (`src/nvidia/external.rs`) and let go of as the
     cache goes. On a Windows host too, that import is what makes the caches
@@ -224,8 +239,19 @@ where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
     reaches in place (the surface's view of the guest's RAM, or a copy block
     of the device's region): their view is registered with CUDA once a
     mapping, as "Zero copy" registers a guest buffer's, and written by DMA.
+  - **Into pages of the session's own**, where the check found the device to
+    misread its exported memory, or CUDA does not import it: the session's
+    staging buffer lies over whole pages of the host's, registered with CUDA
+    as a surface's are, which the GPU writes by DMA; the runtime then copies
+    the picture from them into the output's caches, as it does a picture the
+    CPU staged, and the CPU copies nothing
+    (`video_host`'s `Landing::staged_for_hardware`).
 
-  Elsewhere the picture is read back and copied by the CPU.
+  Elsewhere the picture is read back and copied by the CPU. The library counts
+  the pictures that landed each way (`video-pictures-landed-surface`,
+  `-surface-copied`, `-cache-buffer`, `-pages`, `-staged`, `-by-cpu`), and those
+  NVDEC failed (`video-pictures-hardware-failed`), in the counts a report
+  carries.
 - **A picture that does not land is a decode error.** A picture whose planes
   the session refuses still signals the decode's value, so its command
   buffer completes, failed with Metal's internal error. Where its write into
@@ -524,6 +550,61 @@ RTX 3090, the module's docs), so a buffer at any offset of any allocation
 maps. The import is freed as the `ImportedBuffer` drops, and the exporter's
 buffer must outlive it.
 
+### What the exporter reads
+
+On NVIDIA's Linux driver 580 the memory a Vulkan device exports as an opaque
+file descriptor is compressed: CUDA's copy from other device memory stores each
+256-byte block that compresses compressed, and a linear image over the memory
+reads the stored bytes as texels. CUDA reads its own bytes back, and a copy
+from host memory reads right through Vulkan too (**measured** at 580.196.07 on
+an RTX 4060 Laptop GPU by a user, metal2vulkan's pull request 127). A decoded
+picture then shows runs of 256 bytes of green or black wherever it is smooth.
+Pictures in a bug report from an RTX 5060 Laptop GPU at 580.178.04 are damaged
+so (**measured** in its screenshots: the damage repeats every 256 bytes of a
+tile's rows, and lies in the smooth parts); that the cause there is the same is
+inferred. The drivers tried here read every byte right (**measured** on an RTX
+2080 at 620.85.02 and an RTX 5080 Laptop GPU).
+
+Nothing CUDA or Vulkan answers says whether a driver does this, so the arm asks
+the memory, once a device, before the first cache the video may write is made
+(`reims-vgpu`'s `graphics::nvidia::landing_check`): as the device is made, or, on
+one made to load a snapshot, once the load has the guest's memory. Of a 512x512
+NV12 picture, a HEIC image's tile, and the first rows of a 4K P010 one, it makes
+a surface and an exportable buffer as the caches make theirs, has CUDA write
+known bytes into both by the copy a picture lands by, from CUDA's own device
+memory (`copy_and_read_back`), and reads them by a copy out of the surface's
+images, a copy out of the buffer, and CUDA. The bytes are of four kinds: one
+value, blocks of one value, a slow gradient, and noise.
+
+| what read wrong | where pictures land |
+|---|---|
+| nothing | in the caches' surfaces |
+| the images alone, or the device makes no surface | in the caches' buffers, which the runtime copies into the guest's textures; no cache takes a surface |
+| the buffer or CUDA's own read, or the check did not run | in pages of the session's own, and from there into the caches; CUDA is given no memory of the device's, so NVENC's frames and the 4:4:4 pictures of an arm64 guest go through the CPU |
+
+The answer is one line in the log, with the driver's version, which a VM's log
+has with its logs off too (reims-ctl's `LOGS_OFF`). Where a read was wrong it is
+a warning, with the first wrong word, what was expected and got there, and how
+many were wrong, and counted (`video-export-image-misread`,
+`video-export-buffer-misread`).
+
+What each way costs, in ms from a picture's decode to its landing, one picture
+at a time (**measured**, `time_each_way_a_picture_lands` in a release build,
+December 2026: the medians of 100 pictures in two rounds, the card held alone,
+the hosts at other work; the RTX 2080 is on a Thunderbolt link):
+
+| | in the surfaces | in the buffers | through host pages | read back, by the CPU |
+|---|---|---|---|---|
+| RTX 2080, 1080p NV12 | 1.5 to 1.9 | 1.5 to 1.9 | 5.2 to 5.3 | 5.4 |
+| RTX 2080, 4K NV12 | 4.8 to 5.6 | 4.8 to 5.0 | 16.5 | 17.7 |
+| RTX 2080, 4K P010 | 5.5 to 6.5 | 5.5 | 26.0 | 28.0 |
+| RTX 5080 Laptop GPU, 1080p NV12 | 1.4 to 1.5 | 1.2 to 2.1 | 5.4 to 6.6 | 6.3 to 12.7 |
+| RTX 5080 Laptop GPU, 4K NV12 | 5.6 to 6.0 | 5.6 to 6.3 | 13.7 to 16.1 | 21.3 to 25.7 |
+| RTX 5080 Laptop GPU, 4K P010 | 6.1 to 6.5 | 6.4 to 7.2 | 15.8 to 17.2 | 26.0 to 32.3 |
+
+The check takes 15 to 50 ms, and 30 to 140 the first time in a process, before
+the device is there for the guest.
+
 ## Waiting for the GPU
 
 Every wait of the module's on the GPU is bounded by core's `DEVICE_WAIT`,
@@ -598,7 +679,11 @@ its place at the next frame, which is an IDR picture
   (`crates/reims-vgpu/src/graphics/nvidia/tests.rs`, ignored):
   `a_picture_lands_in_an_imported_rt_cache_as_it_reads_back`, a picture
   copied within the GPU into a device cache CUDA imported, read through the
-  runtime as NVDEC's own read back of it; and
+  runtime as NVDEC's own read back of it;
+  `each_way_a_picture_lands_reads_as_nvdecs_read_back` (`tests/landing.rs`),
+  the pictures of a session, H.264, HEVC at 8 and 10 bits, a HEIC tile's size
+  and 4K, landed each way "What the exporter reads" has, the answer forced;
+  `the_check_finds_the_tested_drivers_reads_right`; and
   `an_encode_first_processs_waits_run_on_the_arms_runtime`, an encode made
   before any decode waiting on the runtime the arm opened with, which the open
   hands the module (`use_runtime`).

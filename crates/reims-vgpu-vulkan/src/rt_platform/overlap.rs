@@ -1,6 +1,7 @@
-//! What a slow guest answer ran over, for reims-vgpu's `graphics::slow_answers`, which is told of
-//! each ring-0 answer the host gave a frame or more after its make (reims-vgpu-graphics'
-//! `Host::answer_slow`). A diagnostic: which lines the host writes is free under the contract.
+//! What a slow guest answer or a window's late frame ran over, for reims-vgpu's
+//! `graphics::slow_answers`, which is told of each ring-0 answer the host gave a frame or more after
+//! its make (reims-vgpu-graphics' `Host::answer_slow`), and its `graphics::late_frames` ([`met`]).
+//! A diagnostic: which lines the host writes is free under the contract.
 //!
 //! - **The makes of rt's pool.** rt tells the device's `BlockMappings` (`super::fault`'s
 //!   `Allocations`) of each allocation of its pool right after it made it, on the thread that made
@@ -32,6 +33,10 @@
 //!   slow answer, and counts each make's waits once: the compute dispatches' share of the two.
 //!   A draw that waits for a render state's main pipeline waits for no variant make, and is not
 //!   among them.
+//! - **The makes of render pipelines and of textures.** The platform times each of its makes of a
+//!   render state (`super::render_pipeline`) and of a texture (`super::texture`), of which
+//!   [`render_made`] keeps the last [`KEPT`]'s start and end in atomics, and [`texture_made`] the
+//!   last [`TEXTURES`]', with about their bytes, for [`met`] alone. A make a state finishes later, on rt's thread, is not among them.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -40,6 +45,7 @@ use std::thread::Thread;
 
 use metal2vulkan_runtime as rt;
 
+use crate::core::num::{ToU64 as _, ToUsize as _};
 use crate::core::sync::Mutex;
 
 /// The log target of a slow make's line.
@@ -93,6 +99,130 @@ impl PoolMake {
 thread_local! {
     /// This thread's CPU time, in nanoseconds, as rt last told it of a make of its own.
     static CPU_TOLD: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The makes of textures kept: more than a frame of a guest's desktop makes.
+const TEXTURES: usize = 128;
+
+/// The last `N` makes of a kind, each its start, its end and its bytes, and how many there were.
+/// Two makes that end at once, or a read during one's store, can mix two makes' numbers: a
+/// diagnostic's error.
+struct Last<const N: usize> {
+    made: [[AtomicU64; 3]; N],
+    count: AtomicU64,
+}
+
+impl<const N: usize> Last<N> {
+    const fn new() -> Self {
+        Last {
+            made: [const { [const { AtomicU64::new(0) }; 3] }; N],
+            count: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, began: u64, ended: u64, bytes: u64) {
+        let number = self.count.fetch_add(1, Ordering::Relaxed);
+        if let Some([from, to, of]) = self.made.get((number % N.to_u64()).to_usize()) {
+            to.store(0, Ordering::Relaxed);
+            from.store(began, Ordering::Relaxed);
+            of.store(bytes, Ordering::Relaxed);
+            to.store(ended, Ordering::Relaxed);
+        }
+    }
+
+    /// Those that ran during `start..=end`, or for a part of it: how many, the longest's
+    /// nanoseconds, and their bytes.
+    fn met(&self, start: u64, end: u64) -> (usize, u64, u64) {
+        let mut met = (0, 0, 0);
+        for made in &self.made {
+            let [began, ended, bytes] = made.each_ref().map(|n| n.load(Ordering::Relaxed));
+            if ended != 0 && began <= end && ended >= start {
+                let took = ended.saturating_sub(began);
+                met = (met.0 + 1, met.1.max(took), bytes.saturating_add(met.2));
+            }
+        }
+        met
+    }
+}
+
+static RENDER_MADE: Last<KEPT> = Last::new();
+static TEXTURES_MADE: Last<TEXTURES> = Last::new();
+
+/// The platform made a render state from `began` to `ended` of rt's host clock.
+pub(super) fn render_made(began: u64, ended: u64) {
+    RENDER_MADE.add(began, ended, 0);
+}
+
+/// The platform made a texture of `bytes`, about, from `began` to `ended` of rt's host clock.
+pub(super) fn texture_made(began: u64, ended: u64, bytes: impl FnOnce() -> u64) {
+    TEXTURES_MADE.add(began, ended, bytes());
+}
+
+/// What ran during a span of rt's host clock ([`met`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Met {
+    /// The makes of rt's pool, among the last [`KEPT`]: how many, and the longest's nanoseconds,
+    /// bytes and thread.
+    pub blocks: usize,
+    /// The longest's nanoseconds.
+    pub block_ns: u64,
+    /// Its bytes.
+    pub block_bytes: u64,
+    /// Its thread's name.
+    pub block_thread: String,
+    /// The makes of textures, among the last 128, the guest's and the platform's own.
+    pub textures: usize,
+    /// The longest's nanoseconds.
+    pub texture_ns: u64,
+    /// About the bytes of all of them.
+    pub texture_bytes: u64,
+    /// The makes of pipelines: of render states, and of compute kernels for a dispatch's variant.
+    pub pipelines: usize,
+    /// The longest's nanoseconds.
+    pub pipeline_ns: u64,
+    /// The dispatches that waited for a variant's make.
+    pub waits: u32,
+    /// The longest time from the earliest wait for a make to its end, in nanoseconds.
+    pub wait_ns: u64,
+}
+
+/// What ran during `start..=end` of rt's host clock, or for a part of it: the makes of rt's pool,
+/// of textures, of render states and of compute pipelines, and the dispatches' waits for those. None still
+/// running at `end` is among them. It takes the locks its makes and rt's are kept under: for a
+/// late frame, not for each.
+pub fn met(start: u64, end: u64) -> Met {
+    let mut met = Met::default();
+    let blocks = pool_makes_met(start, end);
+    met.blocks = blocks.len();
+    let took = |make: &PoolMake| make.ended.saturating_sub(make.began);
+    if let Some(longest) = blocks.iter().max_by_key(|make| took(make)) {
+        met.block_ns = took(longest);
+        met.block_bytes = longest.len;
+        longest
+            .thread
+            .name()
+            .unwrap_or(UNNAMED)
+            .clone_into(&mut met.block_thread);
+    }
+    (met.textures, met.texture_ns, met.texture_bytes) = TEXTURES_MADE.met(start, end);
+    (met.pipelines, met.pipeline_ns, _) = RENDER_MADE.met(start, end);
+    let mut pipeline = |began: u64, ended: u64| {
+        if began <= end && ended >= start && began <= ended {
+            met.pipelines += 1;
+            met.pipeline_ns = met.pipeline_ns.max(ended - began);
+        }
+    };
+    let variants = super::device::variant_makes().unwrap_or_default();
+    for make in &variants {
+        pipeline(make.began, make.ended);
+    }
+    for make in &variants {
+        if make.waits > 0 && make.first_wait <= end && make.ended >= start {
+            met.waits = met.waits.saturating_add(make.waits);
+            met.wait_ns = (met.wait_ns).max(make.ended.saturating_sub(make.first_wait));
+        }
+    }
+    met
 }
 
 /// The makes of [`SLOW_MAKE_NS`] or more so far.
@@ -217,6 +347,21 @@ mod tests {
         assert!(earlier.iter().all(|make| make.len != LEN), "{earlier:?}");
         let later = pool_makes_met(began + 5_001, began + 6_000);
         assert!(later.iter().all(|make| make.len != LEN), "{later:?}");
+    }
+
+    /// The textures whose makes ran during a span are counted, with the longest's time and their
+    /// bytes; those before it are not, and only the last are kept
+    #[test]
+    fn the_textures_made_during_a_span_are_counted() {
+        let made: Last<4> = Last::new();
+        assert_eq!(made.met(0, u64::MAX), (0, 0, 0));
+        for (began, ended, bytes) in [(5, 9, 1), (20, 24, 10), (30, 37, 100), (45, 60, 1000)] {
+            made.add(began, ended, bytes);
+        }
+        assert_eq!(made.met(22, 40), (2, 7, 110));
+        assert_eq!(made.met(0, 50), (4, 15, 1111));
+        made.add(70, 71, 10_000);
+        assert_eq!(made.met(0, 100), (4, 15, 11_110));
     }
 
     /// A make that began before a span and ended in it, and one that began in it and ended after

@@ -55,6 +55,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -103,7 +104,9 @@ struct RgfxAirConstant {
 	bool required = false;
 };
 
-// One entry point: its name, stage and binding arguments, in the module's order, and the function
+// One entry point: its name, stage and binding arguments, in the module's order, then the bindings
+// its module's program names at its own scope (`device uint *constant words [[buffer(2)]];`, Metal
+// 3.2), which the function reaches with no argument and may write; and the function
 // constants its module declares (`constantsRead` false where they did not read). `argumentsRead`
 // is false where an argument's node is not one the reader follows (a binding of a kind it does
 // not know, a texture of no access it knows, a binding it cannot read): which bindings the
@@ -383,6 +386,9 @@ struct RgfxAirNode {
 	// `air.patch_control_point_input`, its kind: the control point's attributes, each a node of no
 	// kind and no position, its `index` the attribute's.
 	std::vector<RgfxAirNode> controlPoints;
+	// A binding the program names at its own scope: the global that holds it (UINT64_MAX: an
+	// argument's node). It has no position.
+	uint64_t programGlobal = UINT64_MAX;
 };
 
 enum class RgfxAirEntryStage : uint8_t { Kernel, Vertex, Fragment, Object, Mesh };
@@ -402,6 +408,11 @@ struct RgfxAirEntry {
 	// Its outputs (the entry's second node), in order: none for a kernel or a void function.
 	std::vector<RgfxAirOutput> outputs;
 	std::vector<RgfxAirNode> arguments;
+	// The bindings its module's program names at its own scope (`constant T *constant p
+	// [[buffer(n)]];`, Metal 3.2), by the names of their globals, as Metal lists them behind a
+	// function's own (measured: tests/program_scope.metal, the M3 Max under macOS 27). A function's
+	// module of a .metallib names those the function reaches, itself or through one it calls.
+	std::vector<RgfxAirNode> programScope;
 	// A kernel's `air.work_group_size` and its three sizes, a node of the entry's after its
 	// arguments' (an OpenCL C kernel's reqd_work_group_size, as Metal's compiler writes it for the
 	// GL renderer's programs; measured: macOS 26.7.1 and macOS 27).
@@ -413,6 +424,9 @@ struct RgfxAirEntry {
 	// tests/air_arguments.metal's reads_patch, as Apple's Metal compiler builds them); None for any
 	// other function.
 	RgfxAirPatch patch = RgfxAirPatch::None;
+	// Its [[user_annotation("...")]], from its node of `air.user_annotation` after its arguments';
+	// empty without one.
+	std::string annotation;
 };
 
 // The code of a module that declares function constants: its functions' bodies, as the reader
@@ -556,6 +570,9 @@ struct RgfxAirSpecialisation {
 	// use each of its parameters, by position.
 	bool bodyRead = false;
 	std::vector<bool> used;
+	// The globals of its `programScope` that its code and that of the functions it calls read
+	// whatever the constants' values are, and not under these.
+	std::set<uint64_t> unreadGlobals;
 };
 
 // The specialisation of `entry` of `module` by the `count` function constant values at `values`;

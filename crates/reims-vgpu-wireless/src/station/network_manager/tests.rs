@@ -632,11 +632,15 @@ fn no_scan_for_the_guest_starts_while_a_file_goes_over_its_direct_link() {
         );
         asked
     };
-    assert!(asks(&mut played));
-    played.files.went(played.now);
+    // A packet can arrive after the station took the time of the request.
+    played.files.went(played.now + Duration::from_millis(1));
+    assert!(!asks(&mut played), "even before the first scan");
+    played.now += Duration::from_millis(1);
     assert!(!asks(&mut played));
     played.now += Duration::from_secs(2);
     assert!(asks(&mut played), "once the file is there");
+    played.files.went(played.now);
+    assert!(!asks(&mut played), "with a previous scan too");
 }
 
 /// A scan takes the radio off its channel, and some lose the link by it.
@@ -953,9 +957,12 @@ fn a_scan_by_iwd_ends_as_the_networks_come() {
     played.after(Duration::from_millis(300));
     assert_eq!(heard(&played), 1, "one network less");
 
-    // Where all is as it was, nothing is said.
+    // Where all is as it was, nothing is said. A scan of every band takes some 11 s, and one that is
+    // answered before its end has none of what it hears.
     scans(&mut played);
-    played.after(Duration::from_secs(12));
+    played.after(Duration::from_secs(11));
+    assert_eq!(heard(&played), 0, "it may still run");
+    played.after(Duration::from_secs(1));
     assert_eq!(heard(&played), 1, "nothing new");
 }
 
@@ -1150,6 +1157,18 @@ fn a_master_key_reaches_iwd_by_a_profile_for_everybody() {
         joined("yes", supplicants, Security::Wpa2, master()),
         made(true)
     );
+}
+
+/// A server's root has no session, and NetworkManager shows a user's network only in one.
+#[test]
+fn a_network_that_root_joins_is_no_users_own() {
+    assert_eq!(owner(0), None);
+    // SAFETY: it only reads the process's own user id.
+    let own = unsafe { libc::geteuid() };
+    // A machine may know the tests' user by its number alone.
+    // SAFETY: of what it gives, only whether there is any is read.
+    let known = own != 0 && !unsafe { libc::getpwuid(own) }.is_null();
+    assert_eq!(owner(own).is_some(), known);
 }
 
 #[test]

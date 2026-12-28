@@ -2,8 +2,8 @@
 //! VM's state until it is done with its disk, its firmware's variables, its OpenCore image or its
 //! settings. A start holds the VM until its QEMU answers, and a suspended VM's until its state is
 //! loaded; a suspend, a snapshot taken, restored, renamed or deleted, a new OpenCore image, an
-//! installer put in or taken out, a save of the settings, a copy of its disk for another VM and
-//! its delete hold it until they end.
+//! installer put in or taken out, a larger disk, a new name, a save of the settings, a copy of its
+//! disk for another VM and its delete hold it until they end.
 //!
 //! Without it two commands on one VM each looked only for a running QEMU, and met in what they
 //! wrote: two starts compacted its disk into one copy, and the first renamed the second's half of
@@ -22,9 +22,9 @@
 //! `__prepare-start` runs, since its QEMU is the shell's own.
 //!
 //! Two VMs can name one disk, used in place, and each command on them holds its own VM. So what
-//! reads or writes the disk itself, a start with its compaction, a snapshot and a copy of the
-//! disk for another VM, holds the disk too ([`with_disk`]), by its real path: a second start on it
-//! is refused before it touches the first one's compacted copy, or puts its own over a disk the
+//! reads or writes the disk itself, a start with its compaction, a snapshot, a resize and a copy of
+//! the disk for another VM, holds the disk too ([`with_disk`]), by its real path: a second start on
+//! it is refused before it touches the first one's compacted copy, or puts its own over a disk the
 //! first one's VM has opened.
 //!
 //! A command run by another that holds the VM, on the same thread, as the renewal of its image
@@ -48,8 +48,9 @@ const BY: &str = ".reims-ctl-held-by";
 /// What a save of a VM's settings does to it.
 pub const SAVING: &str = "saving its settings";
 
-/// How long a change of a VM's settings waits for another's ([`to_save`]).
-const SAVES_WAIT: Duration = Duration::from_secs(10);
+/// How long a change of a VM's settings waits for another's ([`to_save`]). A test's waits longer: it
+/// may run where a drive takes longer than this for one save.
+const SAVES_WAIT: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 10 });
 
 /// How often a start looks again whether a VM it waits for is free ([`waiting`]).
 const LOOK: Duration = Duration::from_millis(100);
@@ -546,14 +547,63 @@ pub(crate) mod tests {
         assert!(!vm.dir.exists());
     }
 
+    /// A delete holds the VM until its files are gone: another command never gets hold of what is
+    /// left of them, to start it or write in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_holds_the_vm_until_its_files_are_gone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let env = Env::new("hold-to-the-end");
+        let vm = vm(&env);
+        vm.save().unwrap();
+        crate::vm::Registry::change(&mut |_| {}, |reg| reg.add("t", &vm.dir)).unwrap();
+        // Enough that their removal takes a while, for a command that asks all along.
+        let many = vm.dir.join("many");
+        std::fs::create_dir(&many).unwrap();
+        for i in 0..5000 {
+            std::fs::write(many.join(i.to_string()), "").unwrap();
+        }
+        let (asks, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let other = s.spawn(|| {
+                let mut refused = 0;
+                while !done.load(Ordering::SeqCst) {
+                    match of_dir("t", &vm.dir, "starting it") {
+                        // The delete has it from now on.
+                        Err(_) => refused += 1,
+                        Ok(_held) if refused > 0 => {
+                            assert!(!vm.dir.exists(), "held while its files are being removed");
+                        }
+                        Ok(_held) => asks.store(true, Ordering::SeqCst),
+                    }
+                }
+                refused
+            });
+            while !asks.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            // The delete is refused itself where the other command has the VM just then.
+            let deleted = loop {
+                match crate::cli::delete_vm("t", false) {
+                    Err(e) if e.to_string().starts_with("t is busy") => {}
+                    r => break r,
+                }
+            };
+            done.store(true, Ordering::SeqCst);
+            assert!(other.join().unwrap() > 0);
+            deleted.unwrap();
+        });
+        assert!(!vm.dir.exists());
+    }
+
     /// Whatever writes a VM's disk, image, variables or settings is refused while another command
-    /// holds the VM, before it changes anything: a second start, a snapshot taken, restored,
-    /// renamed or deleted, a new image, an installer, a save of the settings, a suspended state
-    /// discarded and a delete.
+    /// holds the VM, before it changes anything: a second start, what a script runs before its
+    /// QEMU, a snapshot taken, restored, renamed or deleted, a new image, an installer, a save of
+    /// the settings, a suspended state discarded and a delete.
     #[test]
     fn whatever_writes_a_vm_is_refused_while_another_command_holds_it() {
-        use crate::runtime::{StartExtras, start};
-        use crate::{cli, opencore, snapshot, vm::CONFIG_FILE};
+        use crate::runtime::{StartExtras, prepare_start, start};
+        use crate::{cli, opencore, qemu, snapshot, vm::CONFIG_FILE};
         let env = Env::new("hold-writers");
         let vm = vm(&env);
         vm.save().unwrap();
@@ -577,10 +627,22 @@ pub(crate) mod tests {
         let go = std::sync::atomic::AtomicBool::new(false);
         let mut quiet = |_: &str| {};
         let mut copy = vm.clone();
+        let extras = StartExtras::default();
+        let script = qemu::Invocation {
+            program: "qemu".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            unset: Vec::new(),
+            dirs: Vec::new(),
+        };
         let refused: Vec<(&str, Result<()>)> = vec![
             (
                 "start",
-                start(&vm, linux, true, &StartExtras::default(), &mut quiet).map(drop),
+                start(&vm, linux, true, &extras, &mut quiet).map(drop),
+            ),
+            (
+                "script",
+                prepare_start(&vm, linux, true, &extras, "", &script, &mut quiet),
             ),
             ("take", snapshot::take(&vm, None, &mut quiet, &go).map(drop)),
             (
@@ -599,6 +661,7 @@ pub(crate) mod tests {
             ),
             ("save", vm.save()),
             ("discard", crate::suspend::discard(&vm).map(drop)),
+            ("rename the VM", crate::rename::rename("t", "u").map(drop)),
             ("delete the VM", cli::delete_vm("t", false).map(drop)),
         ];
         for (what, r) in refused {

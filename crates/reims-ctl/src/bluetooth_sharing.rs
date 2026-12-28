@@ -24,6 +24,7 @@ use crate::airdrop;
 use crate::bluetooth_address::Address;
 use crate::bluetooth_advertising::{self, SETS};
 use crate::host::{Host, Os, Profile};
+use crate::words::Words;
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -108,6 +109,24 @@ A VM with wireless on can connect to Bluetooth devices you paired with this host
 or a phone, without asking you again. Such a device may then reconnect to the VM while the VM runs,
 and not to this host. So turn wireless on only for VMs you trust.
 reims-ctl bluetooth-sharing remove takes it out again.";
+
+/// [`what`] in fewer words, for the window.
+pub fn in_short(airdrop: bool) -> Words {
+    let (services, share) = match airdrop {
+        true => ("two system services that share", "Bluetooth and AirDrop"),
+        false => ("a system service that shares", "Bluetooth"),
+    };
+    Words::new(
+        format!(
+            "reims-ctl installs {services} this computer's {share} with your VMs. A VM can then use \
+             the Bluetooth devices you paired here without asking: turn wireless on only for VMs you \
+             trust."
+        ),
+        "It runs as root, only while a VM uses it, and only programs you run reach it. Bluetooth \
+         devices drop for some seconds as a VM starts to share them, and again when that ends. \
+         reims-ctl bluetooth-sharing remove takes it out again.",
+    )
+}
 
 /// The file, in reims-ctl's settings, with the version of the services whose renewal the user put
 /// off ([`put_off_renewal`]).
@@ -252,18 +271,24 @@ fn chosen(there: &[(u16, Option<Address>)], recorded: Option<Address>) -> Option
 impl Files {
     /// The host's.
     pub fn host() -> Files {
+        #[cfg(not(test))]
+        let root = Path::new("/");
+        #[cfg(test)]
+        let root = &crate::testenv::services_root();
+        Files::under(root)
+    }
+
+    /// Those of a host whose files are in `root`.
+    fn under(root: &Path) -> Files {
+        let at = |path: &str| root.join(path.trim_start_matches('/'));
+        let service = |name, socket| Service::new(name, &at(PROGRAMS), &at(UNITS), at(socket));
         Files {
-            bluetooth: Service::new(NAME, PROGRAMS.as_ref(), UNITS.as_ref(), SOCKET.into()),
-            airdrop: Service::new(
-                airdrop::NAME,
-                PROGRAMS.as_ref(),
-                UNITS.as_ref(),
-                AIRDROP_SOCKET.into(),
-            ),
-            airdrop_kept: AIRDROP_KEPT.map(PathBuf::from),
-            listeners: LISTENERS.into(),
-            state: STATE.into(),
-            controllers: CONTROLLERS.into(),
+            bluetooth: service(NAME, SOCKET),
+            airdrop: service(airdrop::NAME, AIRDROP_SOCKET),
+            airdrop_kept: AIRDROP_KEPT.map(at),
+            listeners: at(LISTENERS),
+            state: at(STATE),
+            controllers: at(CONTROLLERS),
         }
     }
 
@@ -404,9 +429,12 @@ impl Files {
         const LISTENS: &str = "00010000";
         let listeners = std::fs::read_to_string(&self.listeners).unwrap_or_default();
         listeners.lines().any(|line| {
-            // Num RefCount Protocol Flags Type St Inode Path
-            let mut fields = line.split_whitespace();
-            fields.nth(3) == Some(LISTENS) && fields.nth(3).map(Path::new) == Some(socket)
+            // Num RefCount Protocol Flags Type St Inode Path, which alone can hold a space
+            let Some(rest) = socket.to_str().and_then(|s| line.strip_suffix(s)) else {
+                return false;
+            };
+            let fields: Vec<_> = rest.split_whitespace().collect();
+            fields.len() == 7 && fields[3] == LISTENS && rest.ends_with(' ')
         })
     }
 
@@ -557,7 +585,9 @@ impl Files {
     }
 
     /// The shell script that takes the services out, as root, those of which something is there.
-    /// The sockets stop first, which would start the services again.
+    /// The sockets stop first, which would start the services again. Their units go last, by which
+    /// reims-ctl knows that there is something to take out ([`Files::is_installed`]): a removal that
+    /// ends half way is ended by the next.
     fn remove_script(&self) -> String {
         let mut services = vec![&self.bluetooth, &self.airdrop];
         services.retain(|s| s.is_there());
@@ -566,23 +596,31 @@ impl Files {
             kept.extend(self.airdrop_kept.iter().map(|p| quoted(p)));
         }
         let files: Vec<_> = (services.iter())
-            .flat_map(|s| [&s.socket_unit, &s.service_unit, &s.program])
+            .flat_map(|s| [&s.program, &s.service_unit])
             .map(|p| quoted(p))
             .collect();
+        let sockets: Vec<_> = services.iter().map(|s| quoted(&s.socket_unit)).collect();
         format!(
             "set -eu\n\
              systemctl disable --now {} || :\n\
              systemctl stop {} || :\n\
-             rm -f -- {}\n\
              rm -rf -- {}\n\
              {}\
-             systemctl daemon-reload\n",
+             rm -f -- {}\n\
+             rm -f -- {}\n\
+             systemctl daemon-reload || :\n",
             units(&services, &["socket"]),
             units(&services, &["service"]),
-            files.join(" "),
             kept.join(" "),
-            services.iter().map(|s| s.leave_run()).collect::<String>()
+            services.iter().map(|s| s.leave_run()).collect::<String>(),
+            files.join(" "),
+            sockets.join(" "),
         )
+    }
+
+    /// Whether there is anything for a removal to take out.
+    fn is_installed(&self) -> bool {
+        self.state() != State::NotInstalled || self.airdrop_there().is_some()
     }
 
     /// AirDrop's service, where any of it is installed.
@@ -783,7 +821,9 @@ fn install_script(parts: &[Part]) -> String {
             )
         }),
         format!("systemctl stop {both}\n"),
-        lines(&|f| format!("if [ -e {f}.old ]; then mv -f {f}.old {f}; else rm -f {f}; fi\n")),
+        lines(&|f| {
+            format!("if [ -e {f}.old ]; then mv -f {f}.old {f} || kept=yes; else rm -f {f}; fi\n")
+        }),
         "systemctl daemon-reload\n".into(),
         own(&|s, unit, both| {
             format!(
@@ -799,11 +839,11 @@ fn install_script(parts: &[Part]) -> String {
         }),
     ]
     .concat();
-    let beside: String = files.iter().map(|f| format!(" {f}.new {f}.old")).collect();
+    let [new, old] = ["new", "old"].map(|x| lines(&|f| format!(" {f}.{x}")));
     let mut script = format!(
         "set -eu\n\
          umask 022\n\
-         begun=\n\
+         copied= begun= kept=\n\
          finish() {{\n\
          r=$?\n\
          trap - EXIT\n\
@@ -811,17 +851,23 @@ fn install_script(parts: &[Part]) -> String {
          set +e\n\
          if [ $r != 0 ] && [ -n \"$begun\" ]; then\n\
          {back}\
+         if [ -n \"$kept\" ]; then\n\
+         echo 'The install failed, and could not put back all that was there before. It is in:' >&2\n\
+         for f in{old}; do [ ! -e \"$f\" ] || echo \"$f\" >&2; done\n\
+         else\n\
          echo 'The install failed, and what was there before is back.' >&2\n\
+         fi\n\
          elif [ $r != 0 ]; then\n\
          echo 'The install failed before it changed anything.' >&2\n\
          fi\n\
-         rm -f {all}{beside}\n\
+         [ -z \"$copied\" ] || [ -n \"$kept\" ] || rm -f{old}\n\
+         rm -f {all}{new}\n\
          exit $r\n\
          }}\n\
          trap finish EXIT\n\
          trap 'exit 1' HUP INT TERM\n\
          mkdir -p {folder}\n\
-         rm -f{beside}\n\
+         rm -f{new}\n\
          cat >{all}\n\
          [ $(wc -c <{all}) -eq {size} ]\n"
     );
@@ -842,7 +888,9 @@ fn install_script(parts: &[Part]) -> String {
         ));
         first += p.size;
     }
-    script.push_str(&format!("rm -f {all}\n"));
+    // The copies that are there may be the last ones of an install that couldn't put them back: they
+    // stay until this one's files are whole beside them.
+    script.push_str(&format!("rm -f {all}\ncopied=yes\nrm -f{old}\n"));
     script.push_str(&lines(&|f| format!("[ ! -e {f} ] || cp -p {f} {f}.old\n")));
     script.push_str("begun=yes\n");
     script.push_str(&own(&|_, unit, both| {
@@ -898,6 +946,11 @@ fn with_airdrop(host: Host) -> Option<PathBuf> {
 /// What an install on `host` does ([`what`]).
 pub fn what_here(host: Host) -> &'static str {
     what(with_airdrop(host).is_some())
+}
+
+/// [`in_short`] of `host`.
+pub fn in_short_here(host: Host) -> Words {
+    in_short(with_airdrop(host).is_some())
 }
 
 /// The user the service is installed for: whoever runs reims-ctl.
@@ -1170,7 +1223,7 @@ fn put_there(parts: &[Part], programs: &[&Path], asks: Asks) -> Result<()> {
         Asks::Window => by_the_desktop("pkexec".as_ref(), &script, from),
     };
     // It ended as its reader did.
-    let _ = read.wait();
+    crate::ask::end_within(&mut read, std::time::Duration::from_secs(1));
     done
 }
 
@@ -1179,7 +1232,7 @@ pub fn remove(host: Host) -> Result<String> {
     refuse_elsewhere(host)?;
     let files = Files::host();
     let airdrop = files.airdrop_there().is_some();
-    if files.state() == State::NotInstalled && !airdrop {
+    if !files.is_installed() {
         return Ok("The Bluetooth sharing service is not installed".into());
     }
     if airdrop {
@@ -1253,6 +1306,7 @@ const WHAT_FOR: &str = "reims-ctl updates your VMs' services";
 /// Runs the shell script `script` as root by polkit's `pkexec`, with `input` as its standard input:
 /// the desktop asks for the password in a window of its own. pkexec never asks on the terminal this
 /// was started from, which the user need not see.
+#[expect(clippy::disallowed_methods, reason = "a person answers it")]
 fn by_the_desktop(pkexec: &Path, script: &str, input: Stdio) -> Result<()> {
     let mut asked = Command::new(pkexec);
     asked

@@ -49,10 +49,12 @@ libc.workspace = true
 # compile helper's Job Object and private commit (`os/compile_helper/windows.rs`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ProcessSnapshotting",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
@@ -62,6 +64,24 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
+] }
+# A window's frames through Direct3D 11 (`rt_platform/direct_window.rs`): the COM interfaces of
+# Direct3D 11, DXGI and DirectComposition, and the question it asks the driver first, a window
+# beside the screens whose picture GDI reads (`direct_window/asks.rs`).
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_Xps",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # The hashes of the metallibs' sources, which a metallib built elsewhere is checked by (build.rs).

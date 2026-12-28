@@ -3,7 +3,9 @@
 //! window's pointer driving the guest's own mouse (`POINTER_MOTION`).
 
 use reims_vgpu_graphics::Spot;
-use reims_vgpu_window::{GuestScroll, Landed, MomentumPhase, ScrollPhase};
+use reims_vgpu_window::beyond::Hold;
+use reims_vgpu_window::game::Game;
+use reims_vgpu_window::{GuestScroll, GuestTouch, Landed, MomentumPhase, ScrollPhase};
 
 use super::*;
 
@@ -644,6 +646,22 @@ fn a_window_s_device_offers_pointer_motion_and_drives_the_guest_s_mouse() {
         assert!(mouse.scrolled(swiped((256, 512), phase, momentum)));
         assert_eq!(step(&mut guest), ((0, 0, 256, -512), (0, sent.0, sent.1)));
     }
+    // The guest's trackpad takes the fingers on the host's touchpad.
+    let finger = GuestTouch {
+        finger: 9,
+        x: -300,
+        y: 200,
+    };
+    assert!(!mouse.takes_touches() && !mouse.touched(&[finger], 77));
+    devices.devices |= RGFX_SCROLL_DEVICE_TOUCHES;
+    carried(&device, &mut guest, devices.as_bytes().to_vec());
+    assert!(mouse.takes_touches() && mouse.touched(&[finger], 77));
+    let t = RgfxTouches::read_from_bytes(&guest.event().unwrap()).unwrap();
+    let on = t.fingers[0];
+    assert_eq!(
+        (t.header.r#type, t.count, t.time_us, on.finger, on.x, on.y),
+        (RGFX_EVT_TOUCHES, 1, 77, 9, -300, 200)
+    );
 }
 
 /// The modes display 0 lists in `device`'s answer to a `GET_DISPLAYS` (the guest took no
@@ -673,6 +691,66 @@ fn listed_rates(device: &GraphicsDevice<FakePlatform>, guest: &mut Guest) -> Vec
         .collect();
     rates.dedup();
     rates
+}
+
+/// A window's game takes no pointer of a guest that stands still at the hide's first move, with
+/// nothing else on its ring: typing's hide, whose cursor the guest shows once it goes on, drives
+/// nothing, and a game's hide drives the guest's mouse once the guest has answered for the settle
+#[test]
+fn a_guest_that_stands_still_keeps_its_pointer_until_it_answers() {
+    let mut config = WindowConfig::default();
+    config.callbacks.pointer = Some(Arc::new(|_x, _y, _width, _height, _buttons| {}));
+    let config_of = GraphicsConfig {
+        window: Some(config.clone()),
+        ..GraphicsConfig::default()
+    };
+    let device = GraphicsDevice::with_platform(Arc::new(FakePlatform::new()), config_of).unwrap();
+    device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_POINTER_MOTION >> 32) as u32,
+    );
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    let link = Arc::new(OnceLock::new());
+    let _ = link.set(device.device.pointer_link());
+    crate::window::give_motion(&mut config, &link);
+    let mouse = config.callbacks.motion.unwrap();
+    let hide = RgfxMoveCursor {
+        header: RgfxMsgHeader::of(RGFX_CMD_MOVE_CURSOR, 0, 0),
+        display: 0,
+        x: 10,
+        y: 10,
+        visible: 0,
+    };
+    let mut game = Game::new();
+    let at = (5.0, 5.0);
+    let asked = |guest: &mut Guest| {
+        let ask = guest.event().expect("an ask");
+        let (header, _) = RgfxMsgHeader::read_from_prefix(&ask).unwrap();
+        assert_eq!(header.r#type, RGFX_EVT_SUBMIT_ROOM);
+    };
+    for shows in [true, false] {
+        carried(&device, &mut guest, hide.as_bytes().to_vec());
+        assert_eq!(game.begin(mouse.as_ref(), at), None, "the first move");
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(1));
+            assert_eq!(game.begin(mouse.as_ref(), at), None, "it stands still");
+        }
+        if shows {
+            guest.send(&device, move_cursor(0, 10, 10));
+            assert!(eventually(|| mouse.hidden_for().is_none()));
+            assert_eq!(game.begin(mouse.as_ref(), at), None, "shown");
+            asked(&mut guest);
+            continue;
+        }
+        let hold = loop {
+            if let Some(hold) = game.begin(mouse.as_ref(), at) {
+                break hold;
+            }
+            asked(&mut guest);
+        };
+        assert_eq!(hold, Hold::Raw);
+    }
 }
 
 /// A borderless window whose whole points come to a column less than its screen's pixels (1706
@@ -1315,6 +1393,7 @@ fn a_load_takes_the_guest_s_blocks_before_the_device_takes_anything() {
                 context: 1,
                 len: REPLAYED_LEN as u64,
                 serial: n,
+                holds: crate::pool::BlockHolds::Anything,
                 capture: Some(BlockCapture {
                     class: MemoryClass::Private,
                     alloc_len: REPLAYED_LEN as u64,
@@ -1324,6 +1403,7 @@ fn a_load_takes_the_guest_s_blocks_before_the_device_takes_anything() {
                     opaque_buffer_address: gpu_address,
                     opaque_memory_address: 0,
                     imported: false,
+                    buffers_only: false,
                 }),
             }
         })
@@ -1361,4 +1441,29 @@ fn a_load_takes_the_guest_s_blocks_before_the_device_takes_anything() {
     let (other, platform) = on(false);
     assert_eq!(kind(loaded(&other, &bytes)), Err(Error::InvalidArgument));
     assert_eq!(platform.call_log().count(REPLAYED), 0);
+}
+
+/// Who is told of the displays' sleep hears of it as the last one that shows anything turns its
+/// panel off, and of the wake as the first turns it on; a display no guest drives keeps none awake.
+#[test]
+fn the_displays_sleep_once_the_last_one_does() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let sleeps = Arc::new(Sleeps::new(3));
+    let hears = Arc::clone(&told);
+    sleeps.tell(Box::new(move |asleep| hears.lock().push(asleep)));
+    let shows = |display, shows| sleeps.change(display, |of| of.shows = shows);
+    let off = |display, off| sleeps.change(display, |of| of.off = off);
+    shows(0, true);
+    shows(1, true);
+    off(0, true);
+    assert!(told.lock().is_empty(), "display 1 is awake");
+    off(1, true);
+    off(1, true);
+    assert_eq!(*told.lock(), [true]);
+    shows(2, true);
+    assert_eq!(*told.lock(), [true, false], "display 2 shows a scanout");
+    shows(2, false);
+    off(0, false);
+    off(1, false);
+    assert_eq!(*told.lock(), [true, false, true, false]);
 }

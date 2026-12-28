@@ -99,7 +99,8 @@ pub(crate) struct QueueCounts {
     /// walk have not completed ([`super::early_copy`]): in flight, and not among `out`.
     pub(crate) copies: Arc<AtomicUsize>,
     /// Its last rate of GPU time to walk time, as a walk in parts of one of its buffers measured
-    /// it ([`super::split`], "How far ahead of the GPU").
+    /// it, and the device's to threads ([`super::split`], "What a part's GPU time is estimated
+    /// from").
     pub(crate) rate: Arc<super::split::QueueRate>,
     /// Its marks in the surface order, which a command buffer that holds no op reads and writes
     /// with no lock ([`super::surface_order::Marks`]).
@@ -128,8 +129,12 @@ pub(crate) struct QueueCounts {
 
 impl QueueCounts {
     /// A queue's counts, its command buffers carried out on `lane`, its marks in the surface order
-    /// `order`.
-    pub(crate) fn on(lane: Arc<Lane>, order: Arc<super::surface_order::Marks>) -> QueueCounts {
+    /// `order`, `rate` what its walks estimate GPU time from.
+    pub(crate) fn on(
+        lane: Arc<Lane>,
+        order: Arc<super::surface_order::Marks>,
+        rate: super::split::QueueRate,
+    ) -> QueueCounts {
         QueueCounts {
             held: Arc::default(),
             held_whole: Arc::default(),
@@ -137,7 +142,7 @@ impl QueueCounts {
             in_flight: Arc::default(),
             out: Arc::default(),
             copies: Arc::default(),
-            rate: Arc::default(),
+            rate: Arc::new(rate),
             order,
             line: Arc::default(),
             completions: Arc::default(),
@@ -163,7 +168,8 @@ impl Drop for QueueCounts {
 /// Where a buffer over the guest's memory has its contents, as the host reaches them: `length`
 /// bytes from `at`, past `ram` where it has one (a byte of a block of the guest's Shared pool,
 /// which the buffer's heap keeps, or of a pages block's view, which the buffer keeps mapped), else
-/// at region offset `at`. What a `Managed` texture's CPU copy is read through ([`super::managed`]).
+/// at region offset `at`. A buffer over a view whose pages no one address has
+/// ([`SurfaceView::first`](super::surface_pages::SurfaceView::first)) has none. What a `Managed` texture's CPU copy is read through ([`super::managed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GuestBytes {
     /// The first byte `at` counts from; `None` for the region's.
@@ -204,6 +210,9 @@ pub(crate) struct Entry<P: Platform> {
     /// A buffer whose contents are the guest's bytes: where they lie, which `span` names only for
     /// a buffer over its own block (`BUFFER_OVER_HOST_MEMORY`); `None` for any other object.
     pub(crate) bytes: Option<GuestBytes>,
+    /// Where a buffer over a pages block (`BUFFER_OVER_PAGES`) starts in the block's pages; `None`
+    /// for any other object.
+    pub(crate) in_view_at: Option<u64>,
     /// A buffer over a block's surface view (`BUFFER_OVER_SURFACE_PAGES`), whose drop may be the
     /// last hold of the view's mapping and lets go of an import, and gives back nothing the guest
     /// picked (the host places it): it is let go of on the surface worker
@@ -263,6 +272,15 @@ impl<P: Platform> Entry<P> {
         matches!(self.handle, ObjHandle::Texture(_)) && (self.over_cache || self.shape.is_some())
     }
 
+    /// The entry as its object is now: a no-copy buffer's made late, once it is made
+    /// ([`super::late_pages`]), else itself.
+    pub(crate) fn now(&self) -> &Entry<P> {
+        match &self.handle {
+            ObjHandle::Late(late) => late.made().unwrap_or(self),
+            _ => self,
+        }
+    }
+
     /// An entry of `handle` alone.
     pub(crate) fn of(handle: ObjHandle<P>) -> Self {
         Entry {
@@ -275,6 +293,7 @@ impl<P: Platform> Entry<P> {
             queue: None,
             ram: None,
             bytes: None,
+            in_view_at: None,
             over_view: false,
             icb_dropped: None,
             dispatched: AtomicBool::new(false),
@@ -312,6 +331,13 @@ impl<P: Platform> Entry<P> {
     /// The entry, a buffer whose contents are the guest's `bytes` (the field `bytes`).
     pub(crate) fn with_bytes(mut self, bytes: Option<GuestBytes>) -> Self {
         self.bytes = bytes;
+        self
+    }
+
+    /// The entry, a buffer that starts `at` bytes into its pages block's pages (the field
+    /// `in_view_at`).
+    pub(crate) fn in_view_at(mut self, at: u64) -> Self {
+        self.in_view_at = Some(at);
         self
     }
 
@@ -748,7 +774,7 @@ pub(crate) struct Context<P: Platform> {
 /// rt's record of the command buffers that set it names it by, a downcast and an atomic store
 /// on the rt platform (`super::super::fault_walk::name_pipeline`); nothing on another platform or
 /// for another object.
-fn name_for_loss<P: Platform>(id: u64, entry: &Entry<P>) {
+pub(super) fn name_for_loss<P: Platform>(id: u64, entry: &Entry<P>) {
     use super::super::fault_walk::{PipelineObject, name_pipeline};
     let object = match &entry.handle {
         ObjHandle::Buffer(buffer) => TableObject::<P>::Buffer(buffer),
@@ -781,11 +807,11 @@ impl<P: Platform> Context<P> {
             (entry.managed.as_ref()).and_then(|copy| copy.cpu.as_ref())
         }
         for (&id, owned) in &tables.live {
-            let entry = owned.entry();
+            let entry = owned.entry().now();
             f(id, false, &entry.handle, cpu(entry));
         }
         for g in &tables.gone {
-            let entry = g.removed.entry();
+            let entry = g.removed.entry().now();
             f(g.removed.id(), true, &entry.handle, cpu(entry));
         }
         true
@@ -796,8 +822,11 @@ impl<P: Platform> Context<P> {
     pub(crate) fn counts(&self, bound: std::time::Duration) -> Option<TableCounts> {
         let tables = self.tables.try_read_for(bound)?;
         let mut counts = TableCounts::default();
-        let live = tables.live.values().map(|owned| (owned.entry(), false));
-        let gone = tables.gone.iter().map(|g| (g.removed.entry(), true));
+        let live = tables
+            .live
+            .values()
+            .map(|owned| (owned.entry().now(), false));
+        let gone = tables.gone.iter().map(|g| (g.removed.entry().now(), true));
         for (entry, gone) in live.chain(gone) {
             counts.add(entry, gone);
         }
@@ -949,7 +978,7 @@ impl<P: Platform> Context<P> {
         pending: Vec<Pending>,
     ) -> Option<(Retired, Option<Removed<P>>)> {
         let mut t = self.tables.write();
-        let entry = t.live.get(&id)?.entry();
+        let entry = t.live.get(&id)?.entry().now();
         let retired = Retired {
             texture: matches!(entry.handle, ObjHandle::Texture(_)),
             in_flight: entry.live.as_ref().and_then(|l| l.destroyed_in_flight()),
@@ -1024,20 +1053,24 @@ impl<P: Platform> Context<P> {
             },
         };
         for (&id, owned) in &t.live {
-            f(id, owned.entry());
+            f(id, owned.entry().now());
         }
         true
     }
 
     /// What `f` makes of `id`'s entry as the table holds it now, under its read lock.
     pub(crate) fn with_live<R>(&self, id: u64, f: impl FnOnce(&Entry<P>) -> R) -> Option<R> {
-        self.tables.read().live.get(&id).map(|o| f(o.entry()))
+        self.tables.read().live.get(&id).map(|o| f(o.entry().now()))
     }
 
     /// [`Self::with_live`], waiting for nothing and allocating nothing (a doorbell's thread): no
     /// view is taken. `None` where the table is busy or holds no entry of `id`.
     pub(crate) fn try_with_live<R>(&self, id: u64, f: impl FnOnce(&Entry<P>) -> R) -> Option<R> {
-        self.tables.try_read()?.live.get(&id).map(|o| f(o.entry()))
+        self.tables
+            .try_read()?
+            .live
+            .get(&id)
+            .map(|o| f(o.entry().now()))
     }
 
     /// Whether each compute state of `states` in the table now is one a command buffer ran with

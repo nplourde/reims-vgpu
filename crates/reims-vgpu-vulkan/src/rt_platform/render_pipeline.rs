@@ -51,6 +51,7 @@
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
+use metal2vulkan::Budget;
 use metal2vulkan::metal::{
     BlendFactor, BlendOperation, ColorWriteMask, PixelFormat, PrimitiveTopologyClass,
     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction,
@@ -273,20 +274,20 @@ impl RtRenderPipeline {
         self.functions.clone()
     }
 
-    /// The buffer slots a draw of it may write, by stage. rt answers the vertex and fragment
-    /// functions' alone (`writable_buffer_masks`), so a mesh state's object and mesh functions may
-    /// write every slot of theirs.
+    /// The buffer slots a draw of it may write, by stage. rt answers one mask for what runs before
+    /// the fragments (`writable_buffer_masks`): the vertex function's, or those of a mesh state's
+    /// object and mesh functions together, so a slot either of the two writes counts for both.
     pub(super) fn writable_buffers(&self) -> StageMasks {
-        let (vertex, fragment) = self.rt.writable_buffer_masks();
-        let all = match self.mesh {
-            true => u32::MAX,
-            false => 0,
+        let (before, fragment) = self.rt.writable_buffer_masks();
+        let (vertex, meshes) = match self.mesh {
+            true => (0, before),
+            false => (before, 0),
         };
         StageMasks {
             vertex,
             fragment,
-            object: all,
-            mesh: all,
+            object: meshes,
+            mesh: meshes,
         }
     }
 
@@ -633,19 +634,104 @@ fn make(
 ) -> Result<RtObj<RtRenderPipeline>, NsErrorText> {
     let mut taking = Taking::new(device);
     let made = timed(|| (device.rt()).new_render_pipeline_state(descriptor, |all| taking.ids(all)));
+    let functions = names([
+        ("vertex", Some(&descriptor.vertex)),
+        ("fragment", descriptor.fragment.as_ref()),
+    ]);
     if let Err(error) = &made {
         super::diag::keep_refused_render(WITH_DESCRIPTOR, error, descriptor);
+        vertex_input_detail(error, descriptor, &functions);
     }
     let shape = Shape {
         mesh: false,
         raster: Raster::of(descriptor),
         formats: Formats::of(descriptor),
-        functions: names([
-            ("vertex", Some(&descriptor.vertex)),
-            ("fragment", descriptor.fragment.as_ref()),
-        ]),
+        functions,
     };
     state(WITH_DESCRIPTOR, taking, made, shape)
+}
+
+/// Writes the first line of a refusal of `descriptor`'s vertex input, naming what its vertex
+/// descriptor sets and its vertex function reads ([`VertexInput`]): the translator's `error` names
+/// the attribute alone. Of any other error it writes nothing.
+fn vertex_input_detail(
+    error: &rt::Error,
+    descriptor: &rt::RenderPipelineDescriptor,
+    functions: &Named,
+) {
+    use metal2vulkan::error::{Error as Translator, Feature, LowerFamily};
+    let of_input = match error {
+        rt::Error::Translation { error, .. } => match error {
+            Translator::InvalidDescriptor(_) => true,
+            Translator::Unsupported(u) => {
+                matches!(u.feature, Feature::Lowering(LowerFamily::StageIo))
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if of_input {
+        naming_functions(functions.clone(), || {
+            super::unbuilt::refusal_detail(WITH_DESCRIPTOR, error, Some(&VertexInput(descriptor)));
+        });
+    }
+}
+
+/// The vertex input a render pipeline's descriptor asks for: the attributes its vertex function
+/// reads, each with its type, and the attributes and layouts its vertex descriptor sets. Structure
+/// alone: an attribute's name is the guest's.
+struct VertexInput<'a>(&'a rt::RenderPipelineDescriptor);
+
+impl std::fmt::Display for VertexInput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let properties = match &self.0.vertex {
+            rt::StageSource::Function(v) => v.function.properties(&Budget::standard()).ok(),
+            rt::StageSource::Compiled(_) => None,
+        };
+        match &properties {
+            Some(p) => {
+                f.write_str("a vertex function that reads")?;
+                let all = p.vertex_attributes().unwrap_or_default();
+                let mut any = false;
+                for a in all.iter().filter(|a| a.is_active()) {
+                    let split = if any { "," } else { "" };
+                    let (index, data_type) = (a.attribute_index(), a.attribute_type());
+                    write!(f, "{split} attribute {index} as {data_type:?}")?;
+                    any = true;
+                }
+                if !any {
+                    f.write_str(" no attribute")?;
+                }
+            }
+            None => f.write_str("a vertex function of unknown attributes")?,
+        }
+        let Some(set) = &self.0.vertex_descriptor else {
+            return f.write_str(", and no vertex descriptor");
+        };
+        f.write_str(", and a vertex descriptor of")?;
+        if set.attributes.is_empty() && set.layouts.is_empty() {
+            return f.write_str(" nothing");
+        }
+        let mut split = "";
+        for (index, a) in &set.attributes {
+            write!(
+                f,
+                "{split} attribute {index} {:?} at offset {} of buffer {}",
+                a.format, a.offset, a.buffer_index
+            )?;
+            split = ",";
+        }
+        for (buffer, l) in &set.layouts {
+            write!(f, "{split} buffer {buffer}'s layout of ")?;
+            match l.stride {
+                Some(stride) => write!(f, "stride {stride}")?,
+                None => f.write_str("dynamic stride")?,
+            }
+            write!(f, ", {:?} at rate {}", l.step_function, l.step_rate)?;
+            split = ",";
+        }
+        Ok(())
+    }
 }
 
 /// As [`make`], of a mesh descriptor.
@@ -672,13 +758,15 @@ fn make_mesh(
     state(WITH_MESH_DESCRIPTOR, taking, made, shape)
 }
 
-/// `make`'s answer, its time traced.
+/// `make`'s answer, its time kept for what a late frame ran over (`super::overlap`), and traced.
 fn timed<T>(make: impl FnOnce() -> T) -> T {
-    let started = trace::on().then(trace::now);
+    let started = rt::host_time();
     let made = make();
-    if let Some(started) = started {
+    let ended = rt::host_time();
+    super::overlap::render_made(started, ended);
+    if trace::on() {
         // rtpso: the nanoseconds rt's make of the state took
-        trace::event("rtpso", &[trace::now().saturating_sub(started)]);
+        trace::event("rtpso", &[ended.saturating_sub(started)]);
     }
     made
 }
@@ -870,6 +958,73 @@ mod tests {
 
     /// `mesh.metal`'s functions, compiled by build.rs.
     const MESH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.metallib"));
+
+    /// The first line of a refusal of a vertex input names the attributes the vertex function
+    /// reads and what the vertex descriptor sets, where the translator names an attribute alone,
+    /// and no name of the guest's but its functions' (in a child, whose stderr is its own).
+    #[test]
+    fn a_refused_vertex_input_s_line_names_its_attributes_and_layouts() {
+        use crate::core::testkit::child::said_by_a_child;
+        use metal2vulkan::error::{DescriptorError, Error as Translator};
+        let descriptor = |vertex_descriptor| {
+            let library = rt::Library::from_metallib(VDESC).expect("a library");
+            let vertex = library.function("render_vdesc").expect("the function");
+            let vertex = rt::StageSource::Function(rt::FunctionDescriptor::new(vertex));
+            let mut d = rt::RenderPipelineDescriptor::new(vertex);
+            d.vertex_descriptor = vertex_descriptor;
+            d
+        };
+        let reads = "a vertex function that reads attribute 0 as Float2, attribute 1 as Float4";
+        assert_eq!(
+            VertexInput(&descriptor(None)).to_string(),
+            format!("{reads}, and no vertex descriptor")
+        );
+        let empty = descriptor(Some(rt::VertexDescriptor::new()));
+        assert_eq!(
+            VertexInput(&empty).to_string(),
+            format!("{reads}, and a vertex descriptor of nothing")
+        );
+        let out = said_by_a_child(
+            module_path!(),
+            "a_refused_vertex_input_s_line_names_its_attributes_and_layouts",
+            || {
+                let layout = |buffer_index, stride| BufferLayoutDesc {
+                    buffer_index,
+                    stride,
+                    step_function: 1,
+                    step_rate: 1,
+                };
+                // Attribute 1 alone, of two layouts, one of a dynamic stride.
+                let set = VertexDesc {
+                    layouts: vec![layout(0, 12), layout(3, STRIDE_DYNAMIC)],
+                    attributes: vec![AttributeDesc {
+                        attribute_index: 1,
+                        format: 9,
+                        offset: 8,
+                        buffer_index: 0,
+                    }],
+                };
+                let d = descriptor(Some(vertex_descriptor(&set).expect("rt's")));
+                let error = rt::Error::Translation {
+                    error: Translator::InvalidDescriptor(DescriptorError::VertexAttribute {
+                        attribute: 0,
+                    }),
+                    functions: Box::default(),
+                };
+                let functions = names([("vertex", Some(&d.vertex))]);
+                vertex_input_detail(&error, &d, &functions);
+            },
+        );
+        let Some(out) = out else { return };
+        let line = format!(
+            "(the translator refused it: InvalidDescriptor(VertexAttribute {{ attribute: 0 }})); \
+             the first of Translation-InvalidDescriptor (rt-refused-translation): {reads}, and a \
+             vertex descriptor of attribute 1 UChar4Normalized at offset 8 of buffer 0, buffer 0's \
+             layout of stride 12, PerVertex at rate 1, buffer 3's layout of dynamic stride, \
+             PerVertex at rate 1; vertex "
+        );
+        assert!(out.contains(&line), "{out}");
+    }
 
     /// Each value of a whole descriptor is rt's, Metal's defaults where the value's are; a value
     /// rt has none of is named.
@@ -1304,8 +1459,7 @@ mod tests {
     /// A mesh state, on the GPU the test holds: made where rt makes them, with the answers of a
     /// mesh state, an object stage's 0 without one, and its functions' slot writes; and elsewhere
     /// the creator's `NSError` for each, the translator's refusal, counted, as a device whose
-    /// `supportsMeshShaders` is NO. An object function with a threadgroup memory argument is
-    /// refused on both.
+    /// `supportsMeshShaders` is NO.
     #[test]
     fn mesh_states_on_vulkan() {
         let platform = RtPlatform::new();
@@ -1316,8 +1470,16 @@ mod tests {
             let made = library.new_function(name);
             made.expect("a function of the table")
         };
-        let [plain, cells, object, memory, color] =
-            ["m_plain", "m_cells", "o_cells", "o_fn", "f_col"].map(function);
+        let [plain, cells, payload, writes, object, memory, color] = [
+            "m_plain",
+            "m_cells",
+            "m_payload",
+            "m_writes",
+            "o_cells",
+            "o_fn",
+            "f_col",
+        ]
+        .map(function);
         let make = |desc: &FullMeshRenderPipelineDesc<'_, RtPlatform>| {
             let made = device.new_mesh_render_pipeline_state_full(desc);
             made.map(|state| state.expect("a state, or its error"))
@@ -1385,18 +1547,23 @@ mod tests {
         ] {
             assert_eq!(under.texture_slot_writes(function, 0), Some(false));
         }
-        let every = StageMasks {
-            object: u32::MAX,
-            mesh: u32::MAX,
+        // Neither of its functions writes a buffer; `m_writes` writes its slot 2, which counts for the
+        // object stage too, and for no vertex function.
+        assert_eq!(under.writable_buffers(), StageMasks::default());
+        let writes = make(&colored(&writes, None)).expect("a mesh state that writes a buffer");
+        let third = StageMasks {
+            object: 1 << 2,
+            mesh: 1 << 2,
             ..StageMasks::default()
         };
-        assert_eq!(under.writable_buffers(), every);
+        assert_eq!(writes.writable_buffers(), third);
 
-        // rt's gap: a threadgroup memory argument of the object function.
-        let gap = RtRefusal::Gap.code();
-        let before = counted(gap);
-        assert!(make(&colored(&cells, Some(&memory))).is_err());
-        assert_eq!(counted(gap), before + 1);
+        // An object function with a threadgroup memory argument, whose length a draw's encoder
+        // sets.
+        let before = counted(RtRefusal::Gap.code());
+        let sized = make(&colored(&payload, Some(&memory))).expect("a mesh state");
+        assert_eq!(sized.finish(), Ok(()));
+        assert_eq!(counted(RtRefusal::Gap.code()), before);
     }
 
     /// The `VkPipeline`s one finish of a render state makes on `device`: its main one, made

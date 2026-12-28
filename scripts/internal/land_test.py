@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """land.py's --checked: what runs again before a push, on an origin of two commits. No job is sent: the legs a
-landing would run are noted instead. Which fixes it refuses for want of a test. And a leg's script run here: its
-jobs where the landing is stopped, and a second call beside it. xtask's tests run it."""
+landing would run are noted instead. What runs again after a rebase, and where a job is sent. Whose Windows run
+comes next, and what a push says of those that ended red or never ended. When a red run of GitHub's stops one.
+Which fixes it refuses for want of a test or a guard. Which tests it repeats. That a push has the disk tidied, and
+holds the landing meanwhile. How a leg waits for a machine of one job. And a leg's script run here: its jobs where
+the landing is stopped, and a second call beside it. Which legs a landing takes from another that was green on the
+same files, and which paths ask for the Mac's. xtask's tests run it."""
 
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import subprocess
 import sys
@@ -14,6 +19,7 @@ import threading
 import time
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +31,7 @@ spec.loader.exec_module(land)
 
 LIBRARY = "crates/reims-vgpu/src/lib.rs"
 CTL = "crates/reims-ctl/src/main.rs"
+WINDOW = "crates/reims-vgpu-window/src/lib.rs"
 CHEAP = ["lints", "lints-mac", "rustdoc"]
 
 
@@ -48,7 +55,7 @@ class Origin(unittest.TestCase):
         self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
         self.git("checkout", "-q", "-b", "change")
         self.commit("a change", {LIBRARY: "// changed\n"})
-        self.runs, self.during = [], None
+        self.runs, self.during, self.red_run = [], None, None
 
     def git(self, *words, cwd=None):
         return subprocess.run(["git", *words], cwd=cwd or self.main, check=True, capture_output=True,
@@ -69,9 +76,19 @@ class Origin(unittest.TestCase):
         self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
         self.git("checkout", "-q", at)
 
-    def land(self, *words):
-        """The exit code of land.py; self.runs has the legs of each of its rounds, self.said what it printed."""
-        self.runs, said = [], io.StringIO()
+    def tidy(self, main):
+        """In tidy_disk.py's place, which cleans the machine it runs on: the landings that it would find held."""
+        self.tidied.append([out.name for out in Path(main, "target/land").iterdir()
+                            if out.name != land.GREEN and not self.free(out / "lock")])
+
+    def free(self, lock):
+        with open(lock) as f:
+            return land.taken(f)
+
+    def land(self, *words, legs=None, windows=lambda *_: 0):
+        """The exit code of land.py; self.runs has the legs of each of its rounds, self.said what it printed. LEGS
+        stands in for each leg instead, where a test is about which of them a round runs."""
+        self.runs, self.tidied, said = [], [], io.StringIO()
 
         def run(landing, plan, only=None):
             self.runs.append([name for name in plan.legs if only is None or name in only])
@@ -80,8 +97,10 @@ class Origin(unittest.TestCase):
                 during()
             return True
 
-        patches = [mock.patch.object(land.Landing, "run", run), mock.patch.object(land, "machines", lambda repo: None),
-                   mock.patch.object(land, "ci_is_red", lambda url: None), mock.patch.object(land, "windows", lambda *_: 0),
+        patches = [mock.patch.object(land, "tidy", self.tidy),
+                   mock.patch.object(land.Landing, *(("run_leg", legs) if legs else ("run", run))),
+                   mock.patch.object(land, "machines", lambda repo: None),
+                   mock.patch.object(land, "ci_is_red", lambda url: self.red_run), mock.patch.object(land, "windows", windows),
                    mock.patch.object(sys, "argv", ["land.py", *words])]
         at = os.getcwd()
         os.chdir(self.main)
@@ -146,8 +165,28 @@ mod tests {
 """
 
 
-class Fixes(Origin):
-    """A `:bug:` commit of product code has a test in its branch, or says why not."""
+class Tidied(Origin):
+    def test_a_push_has_the_disk_tidied_while_its_landing_is_held(self):
+        self.assertEqual(self.land("change"), 0)
+        self.assertEqual(self.tidied, [])
+        self.assertEqual(self.land("--push", "change"), 0)
+        self.assertEqual([len(held) for held in self.tidied], [1])
+
+    def test_a_landing_whose_tree_was_removed_is_frozen_again(self):
+        self.assertEqual(self.land("change"), 0)
+        tree, = self.main.glob("target/land/*/tree")
+        self.git("worktree", "remove", "--force", str(tree))
+        self.assertEqual(self.land("--push", "change"), 0)
+
+    def test_a_tidying_that_fails_leaves_the_landing_green(self):
+        with mock.patch.object(land.subprocess, "run", side_effect=OSError("no python")), \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            land.tidy(str(self.main))
+        self.assertIn("no python", said.getvalue())
+
+
+class FixBranch(Origin):
+    """A branch `fix` for a test's commits, which land.py refuses before any leg or lands."""
 
     def setUp(self):
         super().setUp()
@@ -165,6 +204,10 @@ class Fixes(Origin):
         self.assertEqual(self.land(*branches), 0)
         self.assertEqual(len(self.runs), 1)
         return self.said
+
+
+class Fixes(FixBranch):
+    """A `:bug:` commit of product code has a test in its branch, or says why not."""
 
     def test_a_fix_with_no_test_is_refused_by_name(self):
         self.commit(":bug: Give two", {LIBRARY: FIXED})
@@ -252,6 +295,412 @@ class Fixes(Origin):
         self.assertEqual((helper, test), ([3, 4, 5, 6], [9, 10, 11, 12, 13, 14, 16, 17]))
 
 
+class Guards(FixBranch):
+    """A `:bug:` commit of product code says what keeps its kind from coming back."""
+
+    RULE = {"AGENTS.md": "It has a line `Guard: <what>`.\n"}
+
+    def setUp(self):
+        super().setUp()
+        self.commit("The rule", self.RULE)
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+
+    def test_a_fix_that_names_no_guard_is_refused_by_name(self):
+        self.commit(":bug: Give two", {LIBRARY: WITH_TEST})
+        said = self.refused("fix")
+        self.assertIn(":bug: Give two", said)
+        self.assertIn("Guard: none, WHY", said)
+        self.git("commit", "-q", "--amend", "-m", ":bug: Give two\n\nGuard: none.")
+        self.refused("fix")
+
+    def test_a_guard_or_why_there_is_none_lands_and_is_told(self):
+        self.commit(":bug: Give two\n\nNo test: no host has it.\nGuard: the type Two, which\nholds nothing else.\n"
+                    "Co-Authored-By: A <a@example.invalid>", {LIBRARY: FIXED})
+        self.commit(":bug: Give three\n\nGuard: none, a typo.", {CTL: "fn three() {}\n"
+                                                                "#[test]\nfn t() {}\n"})
+        said = self.lands("fix")
+        self.assertIn("Give two\n    Guard: the type Two, which holds nothing else.\n", said)
+        self.assertIn("Give three\n    Guard: none, a typo.\n", said)
+        self.assertNotIn("No test: no host has it. Guard", said)
+
+    def test_a_later_commit_of_the_branch_may_say_it_and_an_earlier_may_not(self):
+        self.commit("a lint\n\nGuard: the lint.", {CTL: "// lint\n"})
+        self.commit(":bug: Give two", {LIBRARY: WITH_TEST})
+        self.refused("fix")
+        self.commit("another\n\nGuard: its test.", {CTL: "// more\n"})
+        self.assertIn("Guard: its test.", self.lands("fix"))
+
+    def test_a_fix_from_before_the_rule_needs_none_though_rebased_since(self):
+        self.commit(":bug: Give two", {LIBRARY: WITH_TEST})
+        self.git("commit", "-q", "--amend", "--no-edit", "--date=2020-01-01T00:00:00Z")
+        self.assertNotIn("Give two\n    ", self.lands("fix"))
+
+    def test_another_authors_fix_and_an_excused_one_are_told_and_land(self):
+        self.commit(":bug: Give two", {LIBRARY: WITH_TEST})
+        self.assertEqual(self.land("--no-guard", "it is night", "fix"), 0)
+        self.assertIn("Give two\n    no guard: it is night\n", self.said)
+        self.git("commit", "-q", "--amend", "--no-edit", "--author=A <a@example.invalid>")
+        self.assertIn("Give two\n    no guard: of another author\n", self.lands("fix"))
+
+    def test_a_fix_of_a_tool_needs_none(self):
+        self.commit(":bug: Mend a tool", {"scripts/internal/x.sh": "true\n"})
+        self.lands("fix")
+
+
+class Repeated(Origin):
+    """Which tests a landing runs many times on one card."""
+
+    TESTS = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() {\n        a();\n    }\n\n" \
+            "    #[test]\n    #[ignore]\n    fn other() {\n        b();\n    }\n}\n"
+
+    def setUp(self):
+        super().setUp()
+        self.commit("tests", {WINDOW: self.TESTS, LIBRARY: "impl Drop for A {\n    fn drop(&mut self) {\n        a();\n    }\n}\n"})
+
+    def repeated(self):
+        return land.Plan(self.main, "HEAD~1", "HEAD").repeat
+
+    def test_those_it_adds_or_changes(self):
+        self.commit("change one, add one", {WINDOW: self.TESTS.replace("b();", "c();").replace(
+            "    #[test]\n    fn kept", "    #[test]\n    fn added() {\n        d();\n    }\n\n    #[test]\n    fn kept")})
+        self.assertIsNone(self.repeated())  # no card runs this crate's tests for its own change
+        self.assertEqual(land.repeat(self.main, "HEAD~1", "HEAD"), "test(/(^|::)added$/) | test(/(^|::)other$/)")
+
+    def test_the_c_apis_where_a_drop_unsafe_code_or_a_thread_changes(self):
+        self.commit("in a drop", {LIBRARY: "impl Drop for A {\n    fn drop(&mut self) {\n        b();\n    }\n}\n"})
+        self.assertEqual(self.repeated(), "package(reims-vgpu-c)")
+        for line, life in (("unsafe { f() }", True), ("std::thread::spawn(f)", True), ("// unsafe { f() }", False), ("f()", False)):
+            self.commit(line, {LIBRARY: f"fn g() {{\n    {line}\n}}\n"})
+            self.assertEqual(self.repeated(), "package(reims-vgpu-c)" if life else None, line)
+
+
+class ReachesCtl(Origin):
+    """A library change that only the lints know to reach reims-ctl."""
+
+    def land_with(self, other):
+        """The legs run, in their order, where a landing of the files OTHER comes in before the push."""
+        ran = []
+
+        def leg(landing, name):
+            ran.append(name)
+            if name == "lints":
+                (landing.out / f"{landing.head()[:12]}-lints-1.log").write_text(
+                    f"check: this change reaches `make check-ctl` too: {LIBRARY} changed, which reims-ctl reads\n")
+            if name == "ctl-tests" and ran.count(name) == 1:
+                self.git("checkout", "-q", "-b", "other", "origin/development")
+                self.commit("another landing", other)
+                self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+                self.git("checkout", "-q", "change")
+            return name, True
+
+        self.assertEqual(self.land("--push", "change", legs=leg), 0)
+        return ran
+
+    def test_its_tests_run_once_where_what_came_in_does_not_reach_it(self):
+        self.assertEqual(self.land_with({WINDOW: "// other\n"}).count("ctl-tests"), 1)
+
+    def test_its_tests_run_again_where_reims_ctl_came_in(self):
+        self.assertEqual(self.land_with({WINDOW: "// other\n", CTL: "// other\n"}).count("ctl-tests"), 2)
+
+
+class GreenAlready(Origin):
+    """The legs that a call takes from one before it."""
+
+    def legs_of(self, *words, red=()):
+        """The legs that ran, as the landing's machines answer: each green but those of RED."""
+        ran = []
+
+        def anew(landing, name):
+            ran.append(name)
+            (landing.out / f"{landing.head()[:12]}-lints-1.log").touch()
+            return name, name not in red, "the log"
+
+        with mock.patch.object(land.Landing, "run_anew", anew), mock.patch.object(land, "runtime", lambda *_: []):
+            self.code = self.land(*words, legs=land.Landing.run_leg)
+        return sorted(ran)
+
+    def test_a_leg_run_alone_is_taken_by_the_landing(self):
+        self.assertEqual(self.legs_of("--leg", "tests-gpus", "change"), ["tests-gpus"])
+        self.assertEqual(self.git("ls-remote", self.origin, "development").split()[0],
+                         self.git("rev-parse", "origin/development"))
+        self.assertEqual(self.legs_of("--push", "change"), sorted([*CHEAP, "tests-mac"]))
+        self.assertEqual(self.code, 0)
+        self.assertRegex(self.said, r"tests-gpus: green already on these files: [0-9a-f]{12}, .*the log")
+
+    def test_other_files_other_cards_a_red_and_again_take_none(self):
+        self.legs_of("--leg", "tests-gpus", "change", red=["tests-gpus"])
+        self.assertEqual(self.code, 1)
+        self.assertEqual(self.legs_of("--leg", "tests-gpus", "--card", "amd=1/n0", "change"), ["tests-gpus"])
+        self.assertEqual(self.legs_of("--leg", "tests-gpus", "change"), ["tests-gpus"])
+        self.assertEqual(self.legs_of("--leg", "tests-gpus", "change"), [])
+        self.assertEqual(self.legs_of("--leg", "tests-gpus", "--again", "tests-gpus", "change"), ["tests-gpus"])
+        self.git("config", "--add", "land.amd", "node=n0 gpu=1")
+        self.assertEqual(self.legs_of("--leg", "tests-gpus", "change"), ["tests-gpus"])
+        self.commit("more", {LIBRARY: "// more\n"})
+        self.assertEqual(self.legs_of("--leg", "tests-gpus", "change"), ["tests-gpus"])
+
+    def test_it_pushes_nothing_and_names_a_leg(self):
+        for words in (("--push", "--leg", "lints", "change"), ("--leg", "lint", "change"), ("--leg", "lints", "change", "other")):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.land(*words)
+
+    def test_what_copies_files_asks_for_the_mac_s_tests(self):
+        for path, asked in (("crates/reims-ctl/src/copy.rs", True), ("crates/reims-ctl/src/copy/unix.rs", True),
+                            ("crates/reims-restore/src/sys/unix.rs", True), ("crates/reims-ctl/src/os.rs", True),
+                            ("crates/reims-ctl/src/outbox/fat.rs", True), ("crates/reims-ctl/src/outbox.rs", False),
+                            ("crates/reims-ctl/src/created.rs", False), (CTL, False)):
+            base = self.git("rev-parse", "HEAD")
+            self.commit(path, {path: f"// {path}\n"})
+            legs = land.Plan(self.main, base, "HEAD").legs
+            self.assertIn("ctl-tests", legs)
+            self.assertEqual("ctl-tests-mac" in legs, asked, path)
+
+
+class Windows(Origin):
+    """The Windows host's tests of three landings, one after the other."""
+
+    def begin(self, name, script="exit 0"):
+        """The answer for the landing of `change` as it is, whose windows-tests.sh is SCRIPT, on a thread."""
+        out = self.main / "target/land" / name
+        self.commit(name, {LIBRARY: f"// {name}\n", "scripts/internal/windows-tests.sh": f"{script}\n"})
+        self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+        self.git("worktree", "add", "-q", "--detach", str(out / "tree"))
+        land.owe(out, self.git("rev-parse", "HEAD"))
+        said = []
+        thread = threading.Thread(target=lambda: said.append(land.windows(self.main, out, self.origin)), daemon=True)
+        thread.start()
+        return thread, said, out
+
+    def test_a_run_that_began_goes_to_its_end_and_the_last_landing_is_next(self):
+        with mock.patch.object(land, "TURN", 0.05):
+            first, one, out = self.begin("first", "touch began; while [ ! -e end ]; do sleep 0.05; done; exit 3")
+            while not (out / "tree/began").exists():
+                time.sleep(0.05)
+            second, two, _ = self.begin("second")
+            time.sleep(0.3)
+            self.assertTrue(first.is_alive() and second.is_alive())
+            third, three, _ = self.begin("third", "exit 4")
+            second.join(20)
+            self.assertEqual((two, one, three), ([None], [], []))
+            (out / "tree/end").touch()
+            first.join(20)
+            third.join(20)
+            self.assertEqual((one, three), ([3], [4]))
+
+    def test_a_landing_that_asks_for_no_such_run_replaces_none(self):
+        with mock.patch.object(land, "TURN", 0.05):
+            first, one, out = self.begin("first", "while [ ! -e end ]; do sleep 0.05; done")
+            while not (out / "windows-tests.log").exists():
+                time.sleep(0.05)
+            second, two, _ = self.begin("second", "exit 5")
+            self.move_origin()
+            time.sleep(0.3)
+            (out / "tree/end").touch()
+            first.join(20)
+            second.join(20)
+            self.assertEqual((one, two), ([0], [5]))
+
+    def test_a_landing_that_left_its_run_out_replaces_none(self):
+        with mock.patch.object(land, "TURN", 0.05):
+            first, one, out = self.begin("first", "while [ ! -e end ]; do sleep 0.05; done")
+            while not (out / "windows-tests.log").exists():
+                time.sleep(0.05)
+            second, two, _ = self.begin("second", "exit 5")
+            self.commit("third", {LIBRARY: "// third\n"})
+            self.git("push", "-q", "origin", "HEAD:development", "HEAD:master")
+            time.sleep(0.3)
+            (out / "tree/end").touch()
+            first.join(20)
+            second.join(20)
+            self.assertEqual((one, two), ([0], [5]))
+
+
+class RedRun(Origin):
+    """A red run of GitHub's CI on master, and the pushes after it."""
+
+    def at(self, commit):
+        self.red_run = {"headSha": commit, "url": "the run"}
+
+    def push(self, *words):
+        """The answer for a push of one more change, and origin's tip after it."""
+        self.count = getattr(self, "count", 0) + 1
+        self.commit("the next", {LIBRARY: f"// next {self.count}\n"})
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                code = self.land("--push", *words, "change")
+            except SystemExit as e:
+                code = e.code
+        return code, self.git("ls-remote", self.origin, "development").split()[0]
+
+    def test_it_stops_a_push_until_its_mend_landed(self):
+        red = self.git("rev-parse", "origin/development")
+        self.at(red)
+        self.assertEqual(self.push(), (2, red))
+        code, mend = self.push("--fixes-ci")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.push()[0], 0)  # though the newest ended run is the old one still
+        self.assertIn(f"mended by {mend[:12]}", self.said)
+
+    def test_one_that_has_the_mend_stops_a_push_again(self):
+        self.at(self.git("rev-parse", "origin/development"))
+        _, mend = self.push("--fixes-ci")
+        self.at(mend)
+        self.assertEqual(self.push(), (2, mend))
+        code, later = self.push("--fixes-ci")
+        self.assertEqual(code, 0)
+        self.at(later)
+        self.assertEqual(self.push(), (2, later))
+
+
+class Behind(Origin):
+    """What a landing's Windows run, which ends after the push, leaves for the next one."""
+
+    def red(self, main, out, url):
+        (out / "windows-tests.log").write_text("     FAIL [   1.000s] (1/2) reims-vgpu tests::odd_width\n")
+        return 100
+
+    def end(self):
+        """The script's process ends, and lets go of its landings."""
+        while land.HELD:
+            land.HELD.pop().close()
+
+    def next(self, *words, **how):
+        """The answer for the next landing's push, by a process of its own."""
+        self.end()
+        self.count = getattr(self, "count", 0) + 1
+        self.commit("the next", {LIBRARY: f"// next {self.count}\n"})
+        with contextlib.redirect_stderr(io.StringIO()) as self.refused:
+            try:
+                return self.land("--push", *words, "change", **how)
+            except SystemExit as e:
+                return e.code
+
+    def tip(self):
+        return self.git("ls-remote", self.origin, "development")[:12]
+
+    def test_a_red_run_stops_the_next_push_until_it_is_explained(self):
+        self.assertEqual(self.land("--push", "change", windows=self.red), 4)
+        self.assertIn("tests::odd_width", self.said)
+        red = self.tip()
+        self.assertEqual(self.next(), 2)
+        self.assertEqual((self.runs, self.tip()), ([], red))
+        self.assertIn(f"--behind {red}=WHY", self.refused.getvalue())
+        self.assertEqual(self.next("--behind", f"{red}="), 2)
+        self.assertEqual(self.next("--behind", f"{red}=its mend is this one", windows=self.red), 4)
+        self.assertIn("its mend is this one", self.said)
+
+    def test_a_green_run_closes_what_was_explained_and_nothing_else(self):
+        self.land("--push", "change", windows=self.red)
+        first = self.tip()
+        self.assertEqual(self.next("--behind", f"{first}=a lane has it"), 0)
+        self.assertEqual(self.next(), 0)
+        self.assertNotIn("a lane has it", self.said)
+        # One that went red while a later landing's run was on its way is not closed by that one's green.
+        def meanwhile(main, out, url):
+            other = self.main / "target/land/meanwhile"
+            other.mkdir()
+            land.owe(other, self.git("rev-parse", "HEAD"))
+            self.red(main, other, url)
+            return 0
+        self.assertEqual(self.next(windows=meanwhile), 0)
+        self.assertEqual(self.next(), 2)
+
+    def test_a_run_that_never_ended_is_red_and_one_that_runs_is_not(self):
+        def killed(*_):
+            raise SystemExit(130)
+        with self.assertRaises(SystemExit):
+            self.land("--push", "change", windows=killed)
+        self.assertEqual(land.behind(self.main), [])  # its process holds the landing still
+        self.assertEqual(self.next(), 2)
+        self.assertIn("it never began", self.said)
+
+    def test_a_landing_with_no_such_run_and_a_check_without_a_push_owe_nothing(self):
+        self.assertEqual(self.land("change"), 0)
+        self.assertEqual(self.land("--push", "--skip", "windows=no file of its", "change", windows=self.red), 0)
+        self.assertEqual(self.next(), 0)
+
+    def test_a_reason_for_a_tip_that_owes_nothing_is_refused(self):
+        self.assertEqual(self.next("--behind", "0123456789ab=nothing there"), 2)
+
+
+class Scripts(Origin):
+    def test_a_landings_own_scripts_ask_for_the_lints_whose_xtask_runs_their_tests(self):
+        for name in ("land.py", "land_test.py", "dispatch.sh", "without-card.sh", "tidy_disk.py", "tidy_disk_test.py",
+                     "dev-env.sh", "dev_env_test.py", "mini-base.sh", "mini_base_test.py", "windows-tests.sh",
+                     "windows_tests_test.py", "windows-gpu-job.sh", "test-archive.sh", "test_archive_test.py"):
+            with self.subTest(name):
+                base = self.git("rev-parse", "HEAD")
+                self.commit(name, {f"scripts/internal/{name}": f"# {name}\n"})
+                self.assertEqual(land.Plan(self.main, base, "HEAD").legs, ["lints"])
+
+
+class Place(Origin):
+    """The machine a job is sent to, of three that git's configuration names."""
+
+    def setUp(self):
+        super().setUp()
+        for n in range(3):
+            self.git("config", "--add", "land.linux", f"node=n{n}")
+
+    def place(self, reserved, queued):
+        """Its name, and whether it has room, with RESERVED of each one's 100 GiB in use and QUEUED (its number,
+        GiB, priority, and whether it asks for the machine to itself)."""
+        words, room = self.asked(reserved, queued, lambda: land.place("linux", 8, self.main))
+        return words[0].removeprefix("node="), room
+
+    def asked(self, reserved, queued, ask):
+        status = {"nodes": [{"alive": True, "exclusive_job": None, "gpus_busy": [], "ram_capacity_mib": 102400,
+                             "ram_reserved_mib": ram * 1024, "facts": {"node": f"n{n}", "gpus": []}}
+                            for n, ram in enumerate(reserved)],
+                  "queued": [{"spec": {"on": {"node": f"n{n}"} if n < 2 else {}, "workspace": f"n{n}-w7" if n == 2 else None,
+                                       "priority": priority, "request": {"ram_mib": ram * 1024, "exclusive": alone}}}
+                             for n, ram, priority, alone in queued]}
+        said = types.SimpleNamespace(stdout=json.dumps(status))
+        run = subprocess.run
+        with mock.patch.object(subprocess, "run", lambda c, **k: said if c[0] == "potluck" else run(c, **k)):
+            return ask()
+
+    def test_the_first_with_room_takes_it(self):
+        self.assertEqual(self.place([99, 90, 0], [(1, 50, 5, False)]), ("n1", True))
+
+    def test_one_that_refused_is_left_out_where_there_is_another(self):
+        place = lambda *full: self.asked([0, 0, 0], [], lambda: land.place("linux", 8, self.main, full=full))[0]
+        self.assertEqual(place(["node=n0"]), ["node=n1"])
+        self.assertEqual(place(*([f"node=n{n}"] for n in range(3))), ["node=n0"])
+
+    def test_where_all_are_full_the_shortest_queue_takes_it(self):
+        # A lane's jobs, of a lower priority, start behind the landing's.
+        queued = [(n, ram, priority, False) for n, ram, priority in ((0, 18, 5), (1, 13, 5), (2, 6, 5), (2, 6, 5), (2, 90, 3))]
+        self.assertEqual(self.place([99, 99, 99], queued), ("n2", False))
+        self.assertEqual(self.place([99, 99, 99], []), ("n0", False))
+
+    def test_a_leg_queues_on_none_that_a_job_has_alone(self):
+        named = self.asked([99, 99, 99], [(1, 6, 5, True), (2, 6, 4, True)], lambda: land.machines_of("linux", self.main))
+        self.assertEqual(named, [["node=n0"], ["node=n2"]])
+
+    def test_one_that_a_job_waits_to_have_alone_is_left_to_it(self):
+        self.assertEqual(self.place([99, 99, 0], [(0, 60, 5, False), (1, 70, 5, False), (2, 1, 5, True)]), ("n0", False))
+        # But not to a lane's.
+        self.assertEqual(self.place([99, 99, 0], [(0, 60, 5, False), (2, 1, 4, True)]), ("n2", True))
+
+
+class WithTheSuite(unittest.TestCase):
+    """The video crate's tests on hardware run in the jobs of tests-gpus, on the card of their vendor."""
+
+    def test_the_video_legs_go_with_the_suite_that_builds_for_them(self):
+        both = ["lints", "tests-gpus", "video-amd", "video-nvidia", "conformance"]
+        self.assertEqual(land.with_the_suite(both), ["video-amd", "video-nvidia"])
+        self.assertEqual(land.with_the_suite(["video-amd"]), [], "alone, it builds for itself")
+        with mock.patch.object(land, "git",
+                               lambda *_, **__: types.SimpleNamespace(stdout="node=a gpu=1002:1900")), \
+                mock.patch.object(land, "place", lambda *_: (["node=a"], True)):
+            line, _ = land.archive_line(land.LEGS["tests-gpus"], None, folded=["video-amd", "video-nvidia"])
+        given = [line[n + 1].partition("=") for n, word in enumerate(line) if word == "--ignored"]
+        self.assertEqual([vendor for vendor, _, _ in given], ["1002", "10de"])
+        self.assertIn("test(/^vaapi::/)", given[0][2])
+        self.assertIn("test(/^nvidia::/)", given[1][2])
+
+
 class Here(unittest.TestCase):
     """A leg whose script runs beside land.py and sends its jobs itself."""
 
@@ -271,7 +720,7 @@ class Here(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def landing(self):
-        return land.Landing(self.root, self.root, types.SimpleNamespace(again=[]), "base")
+        return land.Landing(self.root, self.root, types.SimpleNamespace(again=[], priority=4), "base")
 
     def begin(self, landing, script, *mended):
         """LANDING's run of SCRIPT on a thread, and the list its exit code goes to."""
@@ -312,6 +761,19 @@ class Here(unittest.TestCase):
                 os.kill(int((self.root / "background").read_text()), 0)
                 time.sleep(0.05)
 
+    def test_every_job_of_a_landing_takes_its_priority(self):
+        landing = self.landing()
+        landing.options.card = []
+        landing.send = mock.Mock(side_effect=KeyboardInterrupt)  # what it was sent is all that is asked
+        landing.here = mock.Mock(return_value=(1, None))
+        with mock.patch.object(land, "git", lambda *_, **__: types.SimpleNamespace(stdout="")):
+            with self.assertRaises(KeyboardInterrupt):
+                landing.job("lints", 1, land.Leg("lints", []), land.Step("true", 1, 1), ["node=a"])
+            landing.archive("tests-gpus", land.LEGS["tests-gpus"])
+        line = landing.send.call_args.args[0]
+        self.assertEqual(line[line.index("--priority") + 1], "4")
+        self.assertIn("PRIORITY=4", landing.here.call_args.args[1])
+
     def test_a_second_call_waits_for_the_first_ones_cards_and_runs_none(self):
         script = f"echo ran >> '{self.root}/runs'; until [ -e '{self.root}/go' ]; do sleep 0.05; done"
         first, first_codes = self.begin(self.landing(), script)
@@ -325,6 +787,102 @@ class Here(unittest.TestCase):
         self.assertEqual((first_codes, second_codes), ([0], [0]))
         self.assertEqual((self.root / "runs").read_text(), "ran\n")
 
+    def test_a_test_that_a_signal_ended_is_not_run_alone(self):
+        landing, log = self.landing(), self.root / "card.log"
+        landing.job = mock.Mock(return_value=(0, log, None))
+        late = "        FAIL [   1.204s] (  7/900) reims-vgpu graphics::tests::late\n"
+        died = "     SIGSEGV [   0.004s] (  8/900) reims-vgpu-c::c_harness a_refused_create_leaves_no_gpu_device_live\n"
+
+        def alone():
+            return landing.alone("cards", land.Leg("linux", []), [], "w1", log, str)
+
+        log.write_text(late)
+        self.assertTrue(alone())
+        log.write_text(late + died + "test-archive: kernel: c_harness[7]: segfault at 0\n")
+        said = []
+        with mock.patch.object(land, "say", said.append):
+            self.assertFalse(alone())
+        self.assertEqual(landing.job.call_count, 1)
+        self.assertIn("a_refused_create_leaves_no_gpu_device_live by SIGSEGV\n    kernel: c_harness[7]: segfault at 0", said[0])
+
+    def test_a_green_leg_does_not_wait_for_its_workspaces_removal(self):
+        (self.root / "bin/potluck").write_text(f"#!/bin/sh\necho $$ > {self.root}/removes\nexec sleep 300\n")
+        landing = self.landing()
+        landing.job, landing.boots = mock.Mock(return_value=(0, self.root / "log", "w1")), {}
+        landing.record = lambda name: None
+        with mock.patch.object(land, "place", lambda *_: (["node=n0"], True)):
+            begun = time.monotonic()
+            self.assertEqual(landing.run_leg("ctl-lints"), ("ctl-lints", True))
+        self.assertLess(time.monotonic() - begun, 60)
+        self.until(self.root / "removes")
+        time.sleep(0.2)
+        os.kill(int((self.root / "removes").read_text()), 15)
+
+    def test_a_leg_that_waits_queues_on_every_machine_and_the_first_to_start_it_runs_it(self):
+        landing, sent, at = self.landing(), [], iter([["queued"] * 3, ["queued", "running", "queued"]])
+        states = {}
+
+        def send(line, answer):
+            sent.append(line)
+            return f"a-{len(sent)}", mock.Mock()
+
+        def state(job):
+            if not states:
+                states.update(zip(("a-1", "a-2", "a-3"), next(at)))
+            return states.pop(job)
+
+        landing.send, landing.state, landing.waits = send, state, lambda job: True
+        machines = [[f"node=n{n}"] for n in range(3)]
+        with mock.patch.object(land, "machines_of", lambda *_: machines), mock.patch.object(time, "sleep"), \
+                mock.patch.object(land, "git", lambda *_, **__: types.SimpleNamespace(stdout="")):
+            leg = land.LEGS["ctl-lints"]
+            self.assertEqual(landing.job("ctl-lints", 1, leg, leg.steps[0], ["node=n0"])[0], 0)
+        self.assertEqual([line[line.index("--on") + 1] for line in sent], ["node=n0", "node=n1", "node=n2"])
+        self.assertEqual(len({line[line.index("--key") + 1] for line in sent}), 3)  # potluck joins jobs of one key
+        said = (self.root / "potluck.said").read_text().splitlines()
+        self.assertEqual([s for s in said if "cancel" in s], ["cancel a-1", "cancel a-3"])
+        self.assertIn("wait -q --max-wait 30s a-2", said)
+        self.assertEqual((self.root / f"{'0' * 12}-ctl-lints.on").read_text(), "node=n1")
+
+    def one_job(self, *answers):
+        """What a leg on the Mac came to and said, with ANSWERS dispatch.sh's: whom it names, or None once it sends."""
+        landing, said, answers = self.landing(), [], list(answers)
+
+        def send(line, answer):
+            ahead = answers.pop(0)
+            answer.write_text("" if ahead is None else f"dispatch: refused: mac takes one job of ours at a time (land.onejob), "
+                              f"and {ahead} there. Send yours again once it ended.\n" if ahead else "dispatch: refused: other\n")
+            return (None, None) if ahead is not None else ("a-1", mock.Mock())
+
+        landing.send, landing.waits = send, lambda job: False
+        leg = land.LEGS["videotoolbox"]
+        for patch in (mock.patch.object(land, "ASKS_AGAIN", 0.01), mock.patch.object(land, "say", said.append),
+                      mock.patch.object(land, "git", lambda *_, **__: types.SimpleNamespace(stdout=""))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return landing, lambda: landing.job("videotoolbox", 1, leg, leg.steps[0], ["macos"])[0], said, answers
+
+    def test_a_leg_refused_there_goes_to_another_machine_of_its_kind(self):
+        landing, run, said, _ = self.one_job("a runs", None)
+        with mock.patch.object(land, "place", lambda *_, full: (["node=other"], False)):
+            self.assertEqual(run(), 0)
+        self.assertEqual(said, ["videotoolbox: goes to node=other: a runs there", "videotoolbox: job a-1 (node=other)"])
+        self.assertEqual((self.root / f"{'0' * 12}-videotoolbox.on").read_text(), "node=other")
+
+    def test_a_leg_waits_for_its_turn_on_a_machine_of_one_job(self):
+        _, run, said, left = self.one_job("a runs", "a runs", "b waits", None)
+        self.assertEqual(run(), 0)
+        self.assertEqual(said, ["videotoolbox: waits for its turn: a runs there", "videotoolbox: waits for its turn: b waits there",
+                                "videotoolbox: job a-1 (macos)"])
+        self.assertEqual(left, [])
+
+    def test_another_refusal_is_red_and_a_stop_ends_the_wait(self):
+        for answer, stops, code in (("", False, 2), ("a runs", True, 130)):
+            landing, run, _, _ = self.one_job(answer)
+            if stops:
+                landing.stopping.set()
+            self.assertEqual(run(), code)
+
     def test_a_red_that_passed_alone_is_green_for_a_second_call_too(self):
         script = f"echo ran >> '{self.root}/runs'; exit 1"
         first, first_codes = self.begin(self.landing(), script, lambda log: True)
@@ -335,5 +893,22 @@ class Here(unittest.TestCase):
         self.assertEqual((self.root / "runs").read_text(), "ran\n")
 
 
+def side_by_side():
+    """The exit code of all tests, eight at a time, each in a process of its own: they wait more than they work, and
+    every landing's lints wait for them."""
+    tests = [test.id().removeprefix("__main__.") for group in unittest.defaultTestLoader.loadTestsFromModule(
+        sys.modules["__main__"]) for test in group]
+
+    def run(test):
+        return test, subprocess.run([sys.executable, __file__, test], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+    with ThreadPoolExecutor(8) as pool:
+        failed = [(test, r) for test, r in pool.map(run, tests) if r.returncode]
+    for test, r in failed:
+        print(f"{test}: exit {r.returncode}\n{r.stdout}{r.stderr}")
+    print(f"{len(tests)} tests, {len(failed)} failed")
+    return 1 if failed or not tests else 0
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(side_by_side() if len(sys.argv) == 1 else unittest.main())

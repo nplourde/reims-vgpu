@@ -40,9 +40,12 @@ mod hevc;
 mod host_memory;
 mod image;
 mod import_check;
+mod learned;
 mod libva;
 #[cfg(any(windows, test))]
 mod lifecycle;
+mod losses;
+mod main10_check;
 mod readback;
 #[cfg(windows)]
 mod removed;
@@ -70,13 +73,13 @@ pub use caps::{
 #[cfg(windows)]
 pub use d3d11::{DrawError, PlaneDraw, PlaneTargets, Waited, WaitedOn};
 #[cfg(windows)]
-pub use d3d12::SharedTexture;
+pub use d3d12::{SharedTexture, adapter_driver};
 #[cfg(windows)]
 pub use display::DecoderCache;
 pub use display::{Display, Error};
 pub use encoder::{
-    EncoderCapabilities, EncoderSupport, Feature, HevcBlockSizes, HevcFeatures, InputLayout,
-    QualityLevel, VideoEncoder, encoder_support,
+    EncoderCapabilities, EncoderSupport, Feature, HEVC_TRIAL, HevcBlockSizes, HevcFeatures,
+    InputLayout, QualityLevel, VideoEncoder, encoder_support, hevc_to_try, hevc_trial,
 };
 pub use frame::{Frame, FrameHold, GuestWrites, PlaneRows, ReadBack};
 pub use h264::{H264_MAX_MACROBLOCKS, H264Decoder, decoder_profiles as h264_decoder_profiles};

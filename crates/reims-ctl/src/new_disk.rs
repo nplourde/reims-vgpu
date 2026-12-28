@@ -9,8 +9,8 @@
 
 use crate::outbox::fat;
 use anyhow::{Context, Result};
+use reims_restore::sys::{steps, synced};
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -23,6 +23,10 @@ const REFCOUNTS: usize = CLUSTER / 2;
 const ENTRIES: usize = CLUSTER / 8;
 /// An L1 or L2 entry's flag: what it points to is the image's alone.
 const COPIED: u64 = 1 << 63;
+
+/// The largest disk QEMU opens an image of such clusters of, 2 PiB: its L1 table has at most 32 MiB
+/// (QEMU's block/qcow2.h, QCOW_MAX_L1_SIZE).
+pub const LARGEST: u64 = (32 << 20) / 8 * (CLUSTER * ENTRIES) as u64;
 
 /// Makes the new file `path`, a qcow2 image of a disk of `size` bytes, ready for a macOS
 /// installer, or empty where it is of no size it can be made ready in
@@ -39,9 +43,9 @@ pub fn make(path: &Path, size: u64) -> Result<()> {
         }
     }
     let write = || -> std::io::Result<()> {
-        let mut f = File::create_new(path)?;
+        let mut f = steps::create_new(path)?;
         f.write_all(&qcow2(&disk.clusters, size))?;
-        f.sync_all()
+        synced(&f)
     };
     write().with_context(|| format!("write {}", path.display()))
 }

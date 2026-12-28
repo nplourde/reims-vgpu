@@ -73,8 +73,10 @@
 //!   (`Limit::MeshThreadgroupThreads`, `rt-refused-limit`), which the state's
 //!   `maxTotalThreadsPerObjectThreadgroup` and `maxTotalThreadsPerMeshThreadgroup` answer; a draw
 //!   whose mesh function chooses its layer, in a pass of more layers than the device takes from one
-//!   (`Limit::MeshOutputLayers`, `rt-refused-limit`); and an indirect draw through a state with an
-//!   object function (`Gap::Draw`, `rt-refused-gap`). Each draws nothing. The buffers bound to the
+//!   (`Limit::MeshOutputLayers`, `rt-refused-limit`); and a draw whose object function's
+//!   threadgroup memory, of the lengths the encoder set (`setObjectThreadgroupMemoryLength:`),
+//!   passes the device's (`Limit::ThreadgroupMemory`, `rt-refused-limit`). Each draws nothing.
+//!   The buffers bound to the
 //!   two functions that lie over a copy (`super::copied`) are each written back after a mesh draw,
 //!   read or written, as rt does not say which it may write
 //!   (`RtRenderPipeline::writable_buffers`).
@@ -102,9 +104,8 @@
 //!   declares. On a device whose Shared type is host-coherent rt makes neither call.
 //! - **Nothing to record**: the store action options (the one option is custom sample positions,
 //!   which rt's pass keeps none of: `super::descriptor`); the tile function's buffers, textures and
-//!   samplers, and the tile and object threadgroup memory lengths (rt makes no state with a tile
-//!   function, or with an object function that takes threadgroup memory as an argument); and, at
-//!   Metal's default, one vertex amplification view.
+//!   samplers, and the tile threadgroup memory lengths (rt makes no state with a tile function);
+//!   and, at Metal's default, one vertex amplification view.
 //! - **The line width** (`setLineWidth:`) is rt's, which takes every width. Where the device has
 //!   Vulkan's `wideLines` (the `rt capabilities:` line at its open names it, `wide_lines`), rt draws
 //!   the encoder's later lines at the width Metal does, to a whole number of pixels by Vulkan's rule
@@ -160,15 +161,16 @@
 //! formats and raster sample count beside the pass's attachments' formats and sample counts; and a
 //! viewport rt refused where it is set (`Draw-Viewport`), its six values ([`DrawDetail`]). A draw
 //! rt refuses under a viewport depth range past `[0, 1]` (`Draw-Viewport` too, refused at the
-//! draw where its pass has a depth attachment or its fragment function may read `[[position]]`'s
-//! z or w) is named as a draw.
+//! draw: of a mesh state; of a vertex function that writes `[[viewport_array_index]]` over
+//! viewports of different ranges; and, under the `Clamp` depth clip mode, of a range all past
+//! `[0, 1]` whose fragment function may read `[[position]]`'s z or w) is named as a draw.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use metal2vulkan::metal::{
-    CullMode, DepthClipMode, IndexType, PrimitiveType, TriangleFillMode, Winding,
+    BarrierScope, CullMode, DepthClipMode, IndexType, PrimitiveType, TriangleFillMode, Winding,
 };
 use metal2vulkan_runtime as rt;
 
@@ -185,7 +187,7 @@ use crate::recorder::recorded;
 
 use super::blit::{Stop, report};
 use super::command::{Kept, OpenMark};
-use super::compute::{declared, resource_usage, size, slots, small};
+use super::compute::{declared, resource, resource_usage, size, slots, small};
 use super::copied::Used;
 use super::diag::{Point, Target, Use};
 use super::fault::{EncoderKind, EncoderNames, Naming};
@@ -705,9 +707,10 @@ impl RtRenderEncoder {
                     e.use_heap(heap.block_id())?;
                 }
             }
-            RenderCmd::EndEncoding
-            | RenderCmd::SetThreadgroupMemoryLength { .. }
-            | RenderCmd::SetObjectThreadgroupMemoryLength { .. } => {}
+            RenderCmd::SetObjectThreadgroupMemoryLength { length, index } => {
+                e.set_object_threadgroup_memory_length(small(length)?, small(index)?)?;
+            }
+            RenderCmd::EndEncoding | RenderCmd::SetThreadgroupMemoryLength { .. } => {}
             // The tile stage's binds are taken and do nothing.
             RenderCmd::SetBufferOffset { stage, .. }
             | RenderCmd::SetBuffers { stage, .. }
@@ -736,7 +739,18 @@ impl RtRenderEncoder {
                 let range = super::icb::commands(execution_range)?;
                 e.execute_commands_in_buffer(indirect_command_buffer.rt(), range)?;
             }
-            RenderCmd::MemoryBarrierWithScope { .. } => e.memory_barrier()?,
+            // rt takes no stages: each barrier orders every stage.
+            RenderCmd::MemoryBarrierWithScope { scope, .. } => {
+                match u32::try_from(scope).map(BarrierScope::try_from) {
+                    Ok(Ok(scope)) => e.memory_barrier_with_scope(scope)?,
+                    // A scope Metal has no name for: a barrier over everything.
+                    _ => e.memory_barrier()?,
+                }
+            }
+            RenderCmd::MemoryBarrierWithResources { resources, .. } => {
+                let resources: Vec<_> = resources.iter().flatten().map(resource).collect();
+                e.memory_barrier_with_resources(&resources)?;
+            }
             RenderCmd::SetBlendColorRed {
                 red,
                 green,
@@ -1682,12 +1696,13 @@ mod tests {
     use crate::core::platform::device::GpuDevice as _;
     use crate::core::platform::icb::{
         IcbRenderCmd, IndirectCommandBuffer as _, IndirectRenderCommand as _, KeptCommands,
+        LiveStates,
     };
     use crate::core::platform::resource::{
         Buffer as _, Heap as _, Library as _, RenderPipeline as _, Texture as _,
     };
     use crate::core::platform::types::{
-        ClearColor, CommandBufferStatus, MtlSamplePosition, MtlSize, NsRange,
+        ClearColor, CommandBufferStatus, MtlOrigin, MtlSamplePosition, MtlSize, NsRange,
         VertexAmplificationViewMapping,
     };
     use crate::core::platform::values::IcbDesc;
@@ -1698,6 +1713,7 @@ mod tests {
         TessellationDesc, TextureDesc, VertexDesc,
     };
     use crate::rt_platform::blit::REPORTED;
+    use crate::rt_platform::icb::NO_STATES;
     use crate::rt_platform::unbuilt::RtRefusal;
     use crate::rt_platform::{
         RtCommandBuffer, RtComputePipeline, RtDevice, RtFunction, RtIcb, RtTexture,
@@ -2307,6 +2323,114 @@ mod tests {
                 })
                 .count();
             assert_eq!(wrong, 0, "pixels of {samples} samples each");
+        }
+    }
+
+    /// On the GPU the test holds: new stencil textures that a pass clears to 0 read 0, where white
+    /// colour textures lay before them and other stencil textures before those, all released. An
+    /// NVIDIA card (Turing, driver 620.85.02) reads such a stencil as 128, 130 and 132 where a
+    /// stencil texture's memory held an opaque white texture after an earlier stencil texture, so
+    /// macOS 26's icons, drawn through stencils, lost blocks of their pictures. rt keeps the
+    /// memory of depth and stencil textures apart from that of the others.
+    #[test]
+    fn new_stencils_where_white_textures_lay_read_their_clear_on_vulkan() {
+        const SIDE: u64 = 256;
+        const BYTES: u64 = SIDE * SIDE;
+        const TEXTURES: usize = 8;
+        let platform = RtPlatform::new();
+        let device = platform.system_default_device().expect("a Vulkan device");
+        let queue = device.new_command_queue().expect("a command queue");
+        let color = function(&device, COLOR, "render_color");
+        let white = vdesc_state_with(&device, &color, 12, |desc| {
+            // `MTLPixelFormatR8Unorm`.
+            desc.colors[0].1.pixel_format = 10;
+        });
+        let triangle = shared(&device, &vertices(&[[255; 4]]));
+        // `TEXTURES` new Private ones, of `ShaderRead` and `RenderTarget`, and for a colour format
+        // `ShaderWrite` too.
+        let textures = |pixel_format, usage| -> Vec<RtObj<RtTexture>> {
+            let desc = platform.texture_descriptor(&TextureDesc {
+                pixel_format,
+                width: SIDE,
+                height: SIDE,
+                usage,
+                resource_options: Some(2 << 4),
+                ..TextureDesc::default()
+            });
+            let new = || device.new_texture(&desc).expect("a target");
+            (0..TEXTURES).map(|_| new()).collect()
+        };
+        let cleared = |stencils: &[RtObj<RtTexture>]| {
+            for stencil in stencils {
+                let made = queue.command_buffer().expect("a command buffer");
+                let pass = RenderPassDesc {
+                    // A `Clear` load to 0.
+                    stencil: Some(AttachmentDesc {
+                        store_action: 1,
+                        ..AttachmentDesc::stencil(stencil)
+                    }),
+                    ..RenderPassDesc::default()
+                };
+                assert_eq!(run(&made, &pass, vec![]), CommandBufferStatus::COMPLETED);
+            }
+        };
+        // `MTLPixelFormatStencil8` is 253.
+        for round in 0..4 {
+            cleared(&textures(253, 5));
+            for target in &textures(10, 7) {
+                let made = queue.command_buffer().expect("a command buffer");
+                let pass = RenderPassDesc::of_color(AttachmentDesc {
+                    load_action: 2,
+                    store_action: 1,
+                    ..AttachmentDesc::color(target)
+                });
+                let draw = vec![
+                    RenderCmd::SetRenderPipelineState {
+                        pipeline_state: Some(&white),
+                    },
+                    RenderCmd::SetVertexBuffer {
+                        buffer: Some(&triangle),
+                        offset: 0,
+                        index: 0,
+                    },
+                    RenderCmd::Draw(Draw {
+                        primitive_type: TRIANGLE,
+                        vertices: Vertices::Run { start: 0, count: 3 },
+                        instances: Instances::One,
+                    }),
+                ];
+                assert_eq!(run(&made, &pass, draw), CommandBufferStatus::COMPLETED);
+            }
+            let stencils = textures(253, 5);
+            cleared(&stencils);
+            for (nth, stencil) in stencils.iter().enumerate() {
+                let read = device.new_buffer_of_length(BYTES, 0).expect("a buffer");
+                let made = queue.command_buffer().expect("a command buffer");
+                let blit = made.blit_encoder().expect("a blit encoder");
+                let copy = BlitCmd::CopyTextureToBuffer {
+                    source_texture: Some(stencil),
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::new(0, 0, 0),
+                    source_size: MtlSize::new(SIDE, SIDE, 1),
+                    destination_buffer: Some(&read),
+                    destination_offset: 0,
+                    destination_bytes_per_row: SIDE,
+                    destination_bytes_per_image: BYTES,
+                    options: None,
+                };
+                assert_eq!(blit.encode(copy), Encoded::RECORDED);
+                assert_eq!(blit.encode(BlitCmd::EndEncoding), Encoded::RECORDED);
+                assert_eq!(made.commit(), Ok(()));
+                made.wait_until_completed();
+                assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
+                // SAFETY: a Shared buffer of `BYTES` bytes, read after the command buffer completed.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(read.contents().as_ptr::<u8>(), BYTES as usize)
+                };
+                let wrong = bytes.iter().filter(|&&byte| byte != 0).count();
+                assert_eq!(wrong, 0, "bytes of stencil {nth} of round {round}");
+            }
         }
     }
 
@@ -4948,12 +5072,180 @@ mod tests {
         assert!(refused.is_none(), "another size");
     }
 
+    /// A draw that reads the two-plane texture its own pass renders, behind each barrier an app puts
+    /// between it and the draw before it: what the pass renders reaches the planes only as it ends,
+    /// so the draw reads what they held before the pass, but where the barrier orders it after what
+    /// the pass rendered. Then it is refused, and counted as rt's gap: behind a barrier of a scope
+    /// with render targets, or over resources with the texture among them. A barrier of buffers, of
+    /// textures, or over another texture lets it draw. The first draw fills the target's top half,
+    /// and the second, over the other half, writes the colour it reads there.
+    #[test]
+    fn a_barrier_of_nothing_a_pass_renders_leaves_its_planes_readable_on_vulkan() {
+        use crate::core::platform::types::MtlScissorRect;
+        use crate::core::platform::values::{SurfaceFacts, SurfacePlane};
+        const VERTEX: &[u8] = include_bytes!("../../../../tests/shaders/vert.metallib");
+        const FILL: &[u8] = include_bytes!("../../../../tests/shaders/frag.metallib");
+        const READ: &[u8] = include_bytes!("../../../../tests/shaders/render_ftex.metallib");
+        /// `MTLPixelFormatRGB8_444_2P`, red its Cr code, green its Y and blue its Cb.
+        const FORMAT: u64 = 542;
+        const SIDE: u64 = 8;
+        const ROW: u64 = 256;
+        const CHROMA_AT: u64 = SIDE * ROW;
+        const GAP: &str = "Draw-AttachmentRead-StoredPlane";
+        // `MTLBarrierScopeBuffers`, `Textures` and `RenderTargets`.
+        const BUFFERS: u64 = 1;
+        const TEXTURES: u64 = 2;
+        const TARGETS: u64 = 4;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        let surface = shared(&device, &[0; 4096]);
+        let planar = platform.texture_descriptor(&TextureDesc {
+            pixel_format: FORMAT,
+            width: SIDE,
+            height: SIDE,
+            usage: 5,
+            ..TextureDesc::default()
+        });
+        let at = SurfacePlane {
+            plane: 0,
+            offset: 0,
+            bytes_per_row: ROW,
+            planar: true,
+            facts: Some(SurfaceFacts {
+                pixel_format: u32::from_be_bytes(*b"444v"),
+                plane_count: 2,
+                width: SIDE,
+                height: SIDE,
+                chroma_offset: CHROMA_AT,
+                chroma_bytes_per_row: ROW,
+                ycbcr_matrix: None,
+            }),
+        };
+        let Some(target) = surface.new_texture_over_surface_plane(&planar, at) else {
+            eprintln!("SKIPPED: the device holds no second-plane array");
+            return;
+        };
+        let other = device.new_texture(&platform.texture_descriptor(&TextureDesc {
+            width: SIDE,
+            height: SIDE,
+            usage: 1,
+            ..TextureDesc::default()
+        }));
+        let other = other.expect("a texture");
+        let vertex = function(&device, VERTEX, "tri_vert");
+        let state = |bytes, name| {
+            let fragment = function(&device, bytes, name);
+            let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
+            let color = ColorAttachmentDesc {
+                pixel_format: FORMAT,
+                ..ColorAttachmentDesc::default()
+            };
+            desc.fields.colors = vec![(0, color)];
+            let state = device.new_render_pipeline_state_full(&desc);
+            state.expect("a render state").expect("a render state")
+        };
+        let (fill, read) = (state(FILL, "tri_frag"), state(READ, "render_ftex"));
+        let sampler = device.new_sampler_state(&SamplerDesc::default());
+        let sampler = sampler.expect("a sampler state");
+
+        let (stage_fragment, stage_vertex) = (2, 1);
+        let scope = |scope| RenderCmd::MemoryBarrierWithScope {
+            scope,
+            after: stage_fragment,
+            before: stage_fragment,
+        };
+        let buffers = [Some(ResourceRef::Buffer(&surface))];
+        let others = [Some(ResourceRef::Texture(&other)), None];
+        let targets = [
+            Some(ResourceRef::Texture(&other)),
+            Some(ResourceRef::Texture(&target)),
+        ];
+        let over = |resources| RenderCmd::MemoryBarrierWithResources {
+            resources,
+            after: stage_fragment,
+            before: stage_vertex,
+        };
+        let cases = [
+            ("buffers", scope(BUFFERS), false),
+            ("buffers and textures", scope(BUFFERS | TEXTURES), false),
+            ("render targets", scope(BUFFERS | TARGETS), true),
+            ("a scope with no name", scope(BUFFERS | 8), true),
+            ("a buffer", over(&buffers), false),
+            ("another texture", over(&others), false),
+            ("the target", over(&targets), true),
+        ];
+        // Red 0.2, green 0.4, blue 0.8: the codes 51, 102 and 204.
+        let held = ClearColor {
+            red: 0.2,
+            green: 0.4,
+            blue: 0.8,
+            alpha: 1.0,
+        };
+        for (name, barrier, refused) in cases {
+            let made = || queue.command_buffer().expect("a command buffer");
+            let done = CommandBufferStatus::COMPLETED;
+            assert_eq!(run(&made(), &pass_cleared(&target, 2, held), vec![]), done);
+            let half = |y| RenderCmd::SetScissorRect {
+                rect: MtlScissorRect {
+                    x: 0,
+                    y,
+                    width: SIDE,
+                    height: SIDE / 2,
+                },
+            };
+            let draws = |state, y| {
+                let state = RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(state),
+                };
+                [state, half(y), RenderCmd::primitives(TRIANGLE, 0, 3)]
+            };
+            let binds = [
+                RenderCmd::SetFragmentTexture {
+                    texture: Some(&target),
+                    index: 0,
+                },
+                RenderCmd::SetSamplerStates {
+                    stage: RenderStage::Fragment,
+                    samplers: &[Some(&sampler)],
+                    range: NsRange::new(0, 1),
+                },
+            ];
+            let cmds = (draws(&fill, 0).into_iter())
+                .chain([barrier])
+                .chain(binds)
+                .chain(draws(&read, SIDE / 2))
+                .collect();
+            let before = crate::rt_platform::diag::gaps_named(GAP);
+            assert_eq!(run(&made(), &pass(&target, 1), cmds), done, "{name}");
+            let counted = crate::rt_platform::diag::gaps_named(GAP) - before;
+            assert_eq!(counted, u64::from(refused), "behind a barrier over {name}");
+            // SAFETY: a Shared buffer of 4096 bytes, which no command buffer uses now.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(surface.contents().as_ptr::<u8>(), 4096).to_vec()
+            };
+            let codes = |y: u64| {
+                let row = (y * ROW).to_usize();
+                let chroma = row + CHROMA_AT.to_usize();
+                [bytes[chroma + 1], bytes[row], bytes[chroma]]
+            };
+            // `tri_frag`'s 1, 0.5 and 0.25.
+            let near = codes(0)
+                .iter()
+                .zip([255u8, 128, 64])
+                .all(|(c, w)| c.abs_diff(w) <= 1);
+            assert!(near, "{name}: the first draw's half {:?}", codes(0));
+            assert_eq!(codes(SIDE - 1), [51, 102, 204], "{name}: the other half");
+        }
+    }
+
     /// A pass renders at the sample positions its descriptor sets: of four samples, a triangle whose
     /// left edge runs down the middle of the target's column 1 covers in that column no sample of
     /// four in the pixel's left half, each of four in its right half, and some of the default
-    /// ones, which the pixel's resolved colour tells. Counted nowhere. With a depth attachment, and
-    /// on a device that has no programmable positions, the pass renders at the default ones,
-    /// counted.
+    /// ones, which the pixel's resolved colour tells. Counted nowhere. On a device that has no
+    /// programmable positions, as one without unified image layouts, the pass renders at the
+    /// default ones, counted. A pass with a depth attachment does the same.
     #[test]
     fn a_pass_renders_at_its_sample_positions_on_vulkan() {
         let platform = RtPlatform::new();
@@ -5065,9 +5357,21 @@ mod tests {
             assert_eq!(refusals(), before + 1);
         }
         let (before, passes) = (refusals(), counted(Unbuilt::RenderPass.code()));
-        assert_eq!(drawn(&right, Some(&depth)), default);
-        assert_eq!(counted(Unbuilt::RenderPass.code()), passes + 1);
-        assert_eq!(refusals(), before + 1);
+        let beside_depth = drawn(&right, Some(&depth));
+        let unbuilt = counted(Unbuilt::RenderPass.code()) - passes;
+        assert_eq!(refusals(), before + unbuilt);
+        match unbuilt {
+            // rt names no unified layouts of the device's: its count of the pass tells them.
+            0 => {
+                assert!(device.facts().programmable_sample_positions);
+                assert_eq!(beside_depth, row(green));
+                assert_eq!(drawn(&left, Some(&depth)), row(red));
+                assert_eq!(drawn(&[], Some(&depth)), default);
+                assert_eq!(refusals(), before);
+            }
+            1 => assert_eq!(beside_depth, default),
+            more => panic!("one pass counted {more} times"),
+        }
     }
 
     /// A cut stores and loads each sample of a pass's attachments, and the texels of a packed depth
@@ -5701,12 +6005,6 @@ mod tests {
         device.facts().indirect_tokens
     }
 
-    /// Whether `device` runs an indirect command buffer's commands as indirect draws over their
-    /// records, which bound no tokens, and not as commands the device generates.
-    fn over_records(device: &RtObj<RtDevice>) -> bool {
-        tokens(device) == Some(u32::MAX)
-    }
-
     /// Whether rt makes an indirect command buffer on `device`; a line printed where it does not,
     /// for a test that then stops.
     fn makes_commands(device: &RtObj<RtDevice>) -> bool {
@@ -5854,9 +6152,9 @@ mod tests {
     /// range past the commands, a range buffer's offset off a multiple of 4 or without 8 bytes
     /// after it, and an execution with no pipeline state set or in a compute encoder are Metal's
     /// refusals; a state made without `supportIndirectCommandBuffers` and a buffer of draws and
-    /// dispatches together, of 32 vertex buffers or of no commands are rt's gaps; a buffer of a
-    /// resource index is unbuilt; each is counted and draws or makes nothing. Where rt runs no
-    /// commands on the device the make answers nil, rt's gap, which the test prints and stops at.
+    /// dispatches together or of 32 vertex buffers are rt's gaps; a buffer of a resource index is
+    /// unbuilt; each is counted and draws or makes nothing. Where rt runs no commands on the device
+    /// the make answers nil, rt's gap, which the test prints and stops at.
     #[test]
     fn indirect_command_buffers_on_vulkan() {
         let platform = RtPlatform::new();
@@ -5885,8 +6183,8 @@ mod tests {
         assert!(other.unique_identifier() > icb.unique_identifier());
 
         // Plain draws alone are made, and so are plain and indexed draws together, and commands
-        // that set their own pipeline state. Plain draws and dispatches together, 32 vertex buffers
-        // and no commands: rt's gaps. A resource index: unbuilt.
+        // that set their own pipeline state. Dispatches beside plain draws and 32 vertex buffers:
+        // rt's gaps, nil. A resource index: unbuilt.
         let plain = IcbDesc {
             command_types: 1,
             ..icb_desc(1)
@@ -5898,8 +6196,9 @@ mod tests {
         };
         let both = make(&both, 2).expect("a buffer of plain and indexed draws");
         assert_eq!(both.size(), 2);
-        let drawing = IcbDesc {
-            command_types: 1 | CONCURRENT_DISPATCH,
+        let dispatching = |command_types| IcbDesc {
+            command_types,
+            max_kernel_buffer_bind_count: 1,
             ..icb_desc(1)
         };
         let own_states = IcbDesc {
@@ -5911,12 +6210,18 @@ mod tests {
             ..icb_desc(1)
         };
         assert_eq!(make(&own_states, 2).expect("their own states").size(), 2);
-        for (desc, count) in [(&drawing, 2), (&icb_desc(32), 2)] {
-            assert!(make(desc, count).is_none());
+        let dispatches = make(&dispatching(CONCURRENT_DISPATCH), 2);
+        let dispatches = dispatches.expect("a buffer of dispatches");
+        for desc in [dispatching(1 | CONCURRENT_DISPATCH), icb_desc(32)] {
+            assert!(make(&desc, 2).is_none(), "{desc:?}");
+            assert_eq!(
+                super::super::icb::length(&device, &desc, 2),
+                None,
+                "{desc:?}"
+            );
         }
-        assert!(make(&icb_desc(1), 0).is_none());
         assert!(make(&indexed, 2).is_none());
-        assert_eq!(counted(gap), before.1 + 3);
+        assert_eq!(counted(gap), before.1 + 2);
         assert_eq!(counted(unbuilt), before.2 + 1);
 
         let target = device.new_texture(&platform.texture_descriptor(&TextureDesc {
@@ -5964,7 +6269,7 @@ mod tests {
         assert_eq!(drawn(ranged(4)), every(green));
         assert_eq!(drawn(ranged(12)), every(blue));
         assert_eq!(counted(metal), before.0);
-        assert_eq!(counted(gap), before.1 + 3);
+        assert_eq!(counted(gap), before.1 + 2);
 
         // Metal's refusals: a range past the commands and one past 32 bits, a range buffer's
         // offset off a multiple of 4 and one 4 bytes before its end, no pipeline state set.
@@ -5978,7 +6283,7 @@ mod tests {
         // rt's gap: a state made without `supportIndirectCommandBuffers`.
         let unflagged = &icb_state(&device, "icb_vertex", false);
         assert_eq!(drawn(executed(unflagged, &icb, (0, 2))), every(red));
-        assert_eq!(counted(gap), before.1 + 4);
+        assert_eq!(counted(gap), before.1 + 3);
 
         // A blit's reset of command 1, an optimize and a synchronize: command 0 draws alone.
         let blit = |cmds: Vec<BlitCmd<'_, RtPlatform>>| {
@@ -6034,7 +6339,10 @@ mod tests {
         scene.encode((&device, &made()), &kernel, &icb, 2);
         assert_eq!(drawn(executed(state, &icb, (0, 2))), every(blue));
 
-        // An execution in a compute encoder: Metal's refusal.
+        // An execution of draws in a compute encoder, and of dispatches in this one: Metal's
+        // refusals.
+        assert_eq!(drawn(executed(state, &dispatches, (0, 1))), every(red));
+        assert_eq!(counted(metal), before.0 + 7);
         let commands = made();
         let encoder = commands.compute_encoder();
         let encoder = encoder.expect("a compute encoder");
@@ -6053,8 +6361,8 @@ mod tests {
         assert_eq!(commands.commit(), Ok(()));
         commands.wait_until_completed();
         assert_eq!(commands.status(), done);
-        assert_eq!(counted(metal), before.0 + 7);
-        assert_eq!(counted(gap), before.1 + 4);
+        assert_eq!(counted(metal), before.0 + 8);
+        assert_eq!(counted(gap), before.1 + 3);
     }
 
     /// A blit's copy of commands from one indirect command buffer to another is rt's
@@ -6284,25 +6592,19 @@ mod tests {
         assert_eq!([0, 149, 298].map(|at| draws(&into, at)), [green; 3]);
     }
 
-    /// The most vertex buffer slots of a command that rt's push range holds: a 25th vertex slot
-    /// falls past the state's 256 push bytes into its parameter block. The bound is on the vertex
-    /// slots, not on a total: measured on an RTX 3090 and a Radeon RX 7900 XTX with a fragment
-    /// function reading one slot more, and on the 3090 a state reading 25 vertex slots below the
-    /// buffer's bind count is refused with a fragment bind count of 0 as of 1.
+    /// The most slot words of a vertex function of many slots that rt's push range holds: it reads
+    /// the slots past them from its command's record.
     const PUSHED_VERTEX_SLOTS: u32 = 24;
 
-    /// An execution carries each buffer slot its state's functions read below the buffer's bind
-    /// counts as a slot word of rt's push range, and takes a token of the device's for each and
-    /// three more: one of a state of more slots than the push range holds is rt's gap
-    /// (`IndirectCommandBuffers` of `DrawInput`), and one of more than the device's
-    /// `maxIndirectCommandsTokenCount` leaves is too (of `Tokens`); each draws nothing and is
-    /// counted. Commands of 24 to 30 slots (`icb_vertex_23` to `icb_vertex_29`, and the fragment
-    /// function's one), each executed on its own: those whose vertex function reads at most
-    /// [`PUSHED_VERTEX_SLOTS`] draw where the device's tokens take them. A device that runs the
-    /// commands as indirect draws over their records ([`over_records`]) reads the slots from the
-    /// records, so it has neither bound and all of them draw.
+    /// Commands of 24 to 30 buffer slots (`icb_vertex_23` to `icb_vertex_29`, and the fragment
+    /// function's one), each executed on its own, draw, those of more slots than rt's push range
+    /// holds ([`PUSHED_VERTEX_SLOTS`]) too. A slot word the range holds takes a token of the
+    /// device's, and an execution three more: where they pass the device's
+    /// `maxIndirectCommandsTokenCount` it is rt's gap (`IndirectCommandBuffers` of `Tokens`),
+    /// which draws nothing and is counted. A device that runs the commands as indirect draws over
+    /// their records takes no tokens, and all of them draw.
     #[test]
-    fn an_execution_of_more_slots_than_rt_carries_draws_nothing_on_vulkan() {
+    fn an_execution_of_every_slot_draws_where_the_device_has_the_tokens_on_vulkan() {
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let queue = device.new_command_queue().expect("a command queue");
@@ -6345,11 +6647,9 @@ mod tests {
             let red = texels.chunks(4).all(|texel| texel == [255, 0, 0, 255]);
             let kinds = [after[0] - before.1[0], after[1] - before.1[1]];
             seen.push((slots, drawn, red, counted(gap) - before.0, kinds));
-            let pushed = vertex <= PUSHED_VERTEX_SLOTS || over_records(&device);
-            let taken = slots + 3 <= tokens;
-            let kinds = [u64::from(!pushed), u64::from(pushed && !taken)];
-            let fits = pushed && taken;
-            wanted.push((slots, fits, !fits, u64::from(!fits), kinds));
+            let words = vertex.min(PUSHED_VERTEX_SLOTS) + 1;
+            let fits = words + 3 <= tokens;
+            wanted.push((slots, fits, !fits, u64::from(!fits), [0, u64::from(!fits)]));
         }
         // Each: slots, drawn, nothing drawn, gaps, and gaps of DrawInput and of Tokens.
         println!("{tokens} tokens: {seen:?}");
@@ -6677,8 +6977,8 @@ mod tests {
     /// A command of a buffer made with `supportDynamicAttributeStride` draws a state whose vertex
     /// layout's stride is set per bind (`MTLBufferLayoutStrideDynamic`) at the stride the CPU binds
     /// its vertex buffer with, and at a stride of 0 after a plain bind, where the triangle covers
-    /// no pixel. No record holds a stride: a save reads it of the command, and it is set again on a
-    /// buffer made again. Where rt makes no indirect command buffer on the device, the test prints
+    /// no pixel. A save reads the stride of the command, and a load sets it again on a buffer
+    /// made again. Where rt makes no indirect command buffer on the device, the test prints
     /// so and stops.
     #[test]
     fn an_indirect_draw_fetches_at_the_stride_of_its_bind_on_vulkan() {
@@ -6758,15 +7058,70 @@ mod tests {
             draw: None,
             strides: vec![12],
             barrier: false,
+            compute: None,
         }];
-        let read = |icb| device.kept_commands(icb, &|_| None).expect("read");
+        let read = |icb| device.kept_commands(icb, &NO_STATES).expect("read");
         assert_eq!(read(icb), kept);
         let again = device.new_indirect_command_buffer(&desc, 1, 0);
         let again = &again.expect("a buffer of strides");
         assert!(read(again).is_empty());
-        let set = device.keep_commands_again(again, &kept, &|_| None);
+        let set = device.keep_commands_again(again, &kept, &NO_STATES);
         assert_eq!(set, Ok(()));
         assert_eq!(read(again), kept);
+        assert_eq!(refusals(), before, "nothing refused");
+    }
+
+    /// An indirect command buffer of no commands is made, as Metal makes one: its size is 0, its
+    /// executions over no commands and over a range a buffer holds, which names commands it has
+    /// not, draw nothing, and the save of a VM reads that nothing was set of its commands, which a
+    /// load sets again. Nothing is refused. Where rt makes no indirect command buffer on the
+    /// device, the test prints so and stops.
+    #[test]
+    fn an_indirect_command_buffer_of_no_commands_draws_nothing_and_is_kept_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let queue = device.new_command_queue().expect("a command queue");
+        if !makes_commands(&device) {
+            return;
+        }
+        let target = device.new_texture(&platform.texture_descriptor(&TextureDesc {
+            width: 4,
+            height: 4,
+            usage: 5,
+            ..TextureDesc::default()
+        }));
+        let target = target.expect("a render target");
+        let state = &icb_state(&device, "icb_vertex", true);
+        let range = &shared(&device, &words(&[0, 2]));
+        let before = refusals();
+        for inherit_pipeline_state in [true, false] {
+            let desc = IcbDesc {
+                inherit_pipeline_state,
+                ..icb_desc(1)
+            };
+            assert!(device.indirect_command_buffer_length(&desc, 0).is_some());
+            let icb = device.new_indirect_command_buffer(&desc, 0, 0);
+            let icb = icb.expect("a buffer of no commands");
+            assert_eq!(icb.size(), 0);
+            assert_ne!(icb.gpu_resource_id(), 0);
+            let mut cmds = executed(state, &icb, (0, 0));
+            cmds.push(RenderCmd::ExecuteCommandsIndirect {
+                indirect_commandbuffer: &icb,
+                indirect_range_buffer: range,
+                indirect_buffer_offset: 0,
+            });
+            let made = queue.command_buffer().expect("a command buffer");
+            assert_eq!(
+                run(&made, &pass(&target, 2), cmds),
+                CommandBufferStatus::COMPLETED
+            );
+            let mut texels = [0u8; 64];
+            target.read_pixels(&mut texels, 16);
+            assert!(texels.chunks(4).all(|texel| texel == [255, 0, 0, 255]));
+            let kept = device.kept_commands(&icb, &NO_STATES).expect("read");
+            assert!(kept.is_empty());
+            assert_eq!(device.keep_commands_again(&icb, &kept, &NO_STATES), Ok(()));
+        }
         assert_eq!(refusals(), before, "nothing refused");
     }
 
@@ -7038,10 +7393,15 @@ mod tests {
             for &(id, state) in states {
                 crate::rt_platform::fault::name_render_pipeline(state, id);
             }
-            device.kept_commands(icb, &|id| {
+            let render = |id| {
                 let state = states.iter().find(|&&(live, _)| live == id);
                 state.map(|(_, state)| state.clone_ref())
-            })
+            };
+            let live = LiveStates {
+                render: &render,
+                ..NO_STATES
+            };
+            device.kept_commands(icb, &live)
         };
         let of_state = |first, pipeline| KeptCommands {
             first,
@@ -7050,6 +7410,7 @@ mod tests {
             draw: None,
             strides: Vec::new(),
             barrier: false,
+            compute: None,
         };
         let both = live(&[(7, every), (8, blues)]);
         assert_eq!(both, Ok(vec![of_state(0, 8), of_state(1, 7)]));
@@ -7069,7 +7430,11 @@ mod tests {
                 crate::rt_platform::fault::name_render_pipeline(state, 9);
             }
             let holding = |held: &RtObj<RtRenderPipeline>| {
-                device.kept_commands(one, &|id| (id == 9).then(|| held.clone_ref()))
+                let live = LiveStates {
+                    render: &|id| (id == 9).then(|| held.clone_ref()),
+                    ..NO_STATES
+                };
+                device.kept_commands(one, &live)
             };
             assert_eq!(holding(drawn_with), Ok(vec![of_state(0, 9)]));
             assert!(holding(other).is_err(), "the other state of the id");
@@ -7572,6 +7937,7 @@ mod tests {
                 threads_per_mesh_threadgroup: row(4),
             },
             threads(8, 4, 4),
+            indirect(4),
         ] {
             for set in [
                 RenderCmd::SetSamplerStates {
@@ -7617,6 +7983,56 @@ mod tests {
                 assert_eq!(drawn(cmds), wanted);
             }
         }
+
+        // An object function's colour through its threadgroup memory, of the length the encoder
+        // sets, before the state and after it: green, and its threadgroup's four threads in alpha.
+        let through = mesh_state(&device, Some("o_fn"), "m_payload");
+        let length = RenderCmd::SetObjectThreadgroupMemoryLength {
+            length: 16,
+            index: 0,
+        };
+        let object = RenderCmd::SetBuffers {
+            stage: RenderStage::Object,
+            buffers: &bound,
+            offsets: &[256],
+            range,
+        };
+        for cmds in [
+            vec![length, state(&through), object, threads(4, 4, 4)],
+            vec![state(&through), length, object, threads(4, 4, 4)],
+        ] {
+            assert_eq!(drawn(cmds), [[0, 255, 0, 4]; 4]);
+        }
+        // A pass cut after the length was set holds it still, before its first draw and after one,
+        // which another in blue covers.
+        for draws_first in [false, true] {
+            let mut made = queue.command_buffer().expect("a command buffer");
+            let encoder = made.render_encoder(&pass(&target, 2));
+            let encoder = encoder.expect("a render encoder");
+            let encode = |cmd| assert_eq!(encoder.encode(cmd), Encoded::RECORDED);
+            [state(&through), length, object]
+                .into_iter()
+                .for_each(encode);
+            if draws_first {
+                encode(threads(4, 4, 4));
+            }
+            made = made.split_pass(&encoder).unwrap().expect("a cut");
+            let colour = RenderCmd::SetBufferOffset {
+                stage: RenderStage::Object,
+                offset: 0,
+                index: 0,
+            };
+            [colour, threads(4, 4, 4), RenderCmd::EndEncoding]
+                .into_iter()
+                .for_each(encode);
+            assert_eq!(made.commit(), Ok(()));
+            made.wait_until_completed();
+            assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
+            let mut texels = [0u8; 64];
+            target.read_pixels(&mut texels, 16);
+            let texels = texels.as_chunks::<4>().0;
+            assert_eq!(texels, [[0, 0, 255, 4]; 16], "drawn first: {draws_first}");
+        }
         assert_eq!(refusals(), before, "nothing refused");
     }
 
@@ -7625,7 +8041,7 @@ mod tests {
     /// buffer's offset off a multiple of 4 are Metal's; a mesh draw with a vertex function's state
     /// and a draw of primitives with a mesh state are rt's; a mesh threadgroup within Metal's
     /// 1024 threads and past the state's maximum is the device's limit, and draws where the
-    /// maximum is Metal's; and an indirect draw with an object function is rt's gap.
+    /// maximum is Metal's.
     #[test]
     fn refused_mesh_draws_are_counted_on_vulkan() {
         let platform = RtPlatform::new();
@@ -7647,7 +8063,6 @@ mod tests {
         let vertices = triangle(&device);
         let counts = shared(&device, &words(&[1, 1, 1, 1]));
         let plain = mesh_state(&device, None, "m_plain");
-        let cells = mesh_state(&device, Some("o_cells"), "m_cells");
         let vertex = vdesc_state(&device, &function(&device, COLOR, "render_color"));
         // The texel of a pass cleared to red after `draw` with `state`, and how much `code`'s
         // count rose.
@@ -7691,14 +8106,13 @@ mod tests {
         };
         let primitives = RenderCmd::primitives(TRIANGLE, 0, 3);
         let (metal, ours) = (RtRefusal::Refused.code(), RtRefusal::Ours.code());
-        let (limit, gap) = (RtRefusal::Limit.code(), RtRefusal::Gap.code());
+        let limit = RtRefusal::Limit.code();
         assert_eq!(drawn(None, groups(4), metal), (red, 1));
         assert_eq!(drawn(Some(&plain), groups(0), metal), (red, 1));
         assert_eq!(drawn(Some(&plain), groups(1025), metal), (red, 1));
         assert_eq!(drawn(Some(&plain), indirect(2), metal), (red, 1));
         assert_eq!(drawn(Some(&vertex), groups(4), ours), (red, 1));
         assert_eq!(drawn(Some(&plain), primitives, ours), (red, 1));
-        assert_eq!(drawn(Some(&cells), indirect(0), gap), (red, 1));
         let most = plain.max_total_threads_per_mesh_threadgroup();
         println!("mesh draws: the device's most threads of a mesh threadgroup: {most}");
         assert_eq!(drawn(Some(&plain), groups(most), limit), (blue, 0));

@@ -4,9 +4,12 @@ use anyhow::{Context, Result};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::ptr::NonNull;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 
+mod link;
 mod socket;
+pub use link::{shortcut_target, write_shortcut};
 pub use reims_apfs::file_at::FileAt as FileExt;
 pub use socket::UnixListener;
 pub use socket::UnixStream;
@@ -21,14 +24,30 @@ pub fn set_mode(_p: &Path, _mode: u32) -> io::Result<()> {
 
 /// The person's desktop, as the shell names it: a person, or OneDrive, can have moved it.
 pub fn desktop_dir() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Desktop)
+}
+
+/// The folder for downloads, as the shell names it: a person can have moved it. None where it is
+/// not there.
+pub fn downloads_dir() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads)
+}
+
+/// The Start menu's Programs, the person's own, as the shell names it: an administrator can have
+/// moved it. None where it is not there.
+pub fn programs_dir() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Programs)
+}
+
+/// The folder that the shell knows as `id`.
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     use windows_sys::Win32::Foundation::S_OK;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath};
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
     let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
     // SAFETY: the folder of the process's own user (no token, no flags), into a live out-parameter
     // the call sets to a string it allocates, freed below whatever the call returned.
-    let result =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, 0, std::ptr::null_mut(), &mut path) };
+    let result = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut path) };
     let folder = (result == S_OK && !path.is_null()).then(|| {
         // SAFETY: a NUL-terminated wide string the call allocated.
         let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
@@ -175,10 +194,10 @@ pub fn memory_mib() -> Option<u64> {
     memory_status().map(|m| m.ullTotalPhys / (1024 * 1024))
 }
 
-/// Whether the computer has no network at all: not asked on Windows, where Hyper-V's own switch is
-/// an interface that is up with no network too.
+/// Whether the computer has no network at all: no route leads out of it. Its interfaces say nothing
+/// of that on Windows, where Hyper-V's own switch is one that is up with no network too.
 pub fn no_network() -> bool {
-    false
+    reims_restore::net::no_route()
 }
 
 /// The memory a new process can commit now, in MiB, where the host says: what is left of
@@ -219,6 +238,7 @@ pub fn private_dir(d: &Path) -> Result<()> {
 /// Makes the directory `d`, which must not exist; in the user's own temporary directory, it
 /// takes that directory's access list.
 pub fn create_private_dir(d: &Path) -> io::Result<()> {
+    reims_restore::sys::steps::step("create_private_dir", d)?;
     std::fs::create_dir(d)
 }
 
@@ -315,7 +335,7 @@ pub fn may_read_write(p: &Path) -> bool {
 }
 
 /// A process, open for what it was opened for until it drops.
-struct Process(windows_sys::Win32::Foundation::HANDLE);
+struct Process(NonNull<std::ffi::c_void>);
 
 impl Process {
     fn open(pid: i32, access: u32) -> io::Result<Process> {
@@ -325,11 +345,9 @@ impl Process {
         }
         // SAFETY: OpenProcess has no preconditions; a null handle is its failure.
         let h = unsafe { OpenProcess(access, 0, pid as u32) };
-        if h.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Process(h))
-        }
+        NonNull::new(h)
+            .map(Process)
+            .ok_or_else(io::Error::last_os_error)
     }
 
     /// Whether it has ended, for a process opened with `PROCESS_SYNCHRONIZE`.
@@ -337,14 +355,14 @@ impl Process {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         // SAFETY: the handle is open; a wait of 0 ms only reads its state.
-        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.0.as_ptr(), 0) == WAIT_OBJECT_0 }
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
         // SAFETY: the handle is this Process's own, closed once.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0.as_ptr()) };
     }
 }
 
@@ -424,7 +442,7 @@ pub fn cmdline(pid: i32) -> Option<Vec<u8>> {
     // SAFETY: a query into no buffer, which writes only `len`.
     unsafe {
         NtQueryInformationProcess(
-            p.0,
+            p.0.as_ptr(),
             ProcessCommandLineInformation,
             std::ptr::null_mut(),
             0,
@@ -438,7 +456,7 @@ pub fn cmdline(pid: i32) -> Option<Vec<u8>> {
     // SAFETY: buf holds `len` bytes or more, aligned for a UNICODE_STRING.
     let status = unsafe {
         NtQueryInformationProcess(
-            p.0,
+            p.0.as_ptr(),
             ProcessCommandLineInformation,
             buf.as_mut_ptr().cast(),
             (buf.len() * 8) as u32,
@@ -490,8 +508,10 @@ pub fn may_be_qemu(pid: i32) -> bool {
     let mut buf = vec![0u16; 32_768];
     let mut size = buf.len() as u32;
     // SAFETY: buf holds `size` UTF-16 units, which the call sets to the path's length.
-    if unsafe { QueryFullProcessImageNameW(p.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size) }
-        == 0
+    let process = p.0.as_ptr();
+    if unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size)
+    } == 0
     {
         return false;
     }
@@ -573,7 +593,7 @@ impl Detached {
     /// Whether `pid` may be its pid: it is, or Windows does not tell its own.
     pub fn may_be(&self, pid: i32) -> bool {
         // SAFETY: the handle is open.
-        let own = unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.0.0) };
+        let own = unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.0.0.as_ptr()) };
         own == 0 || own == pid as u32
     }
 }
@@ -667,7 +687,9 @@ fn create_process(
     unsafe { CloseHandle(pi.hThread) };
     drop(list);
     // Its process handle, with every access, closed once where the Process drops.
-    Ok(Process(pi.hProcess))
+    NonNull::new(pi.hProcess)
+        .map(Process)
+        .ok_or_else(|| io::Error::other("CreateProcessW gave no process"))
 }
 
 /// `cmd`'s program and arguments as a command line, NUL-terminated, written as std's `Command`
@@ -793,9 +815,57 @@ pub const ENDS: &[super::End] = &[super::End {
 
 fn terminate(p: &Held) {
     use windows_sys::Win32::System::Threading::TerminateProcess;
-    if let Some(p) = &p.process {
+    if let Some(process) = &p.process {
+        // Its pid is no other process's while it is held.
+        raise_low_threads(p.pid as u32);
         // SAFETY: the handle is open with PROCESS_TERMINATE.
-        unsafe { TerminateProcess(p.0, 1) };
+        unsafe { TerminateProcess(process.0.as_ptr(), 1) };
+    }
+}
+
+/// Gives process `pid`'s threads of a priority below the normal one the normal one, so that it
+/// ends soon: it ends as its last thread does, which gives its memory back at its own priority, and
+/// Direct3D keeps threads of the idle priority in a QEMU. **Measured** on Windows 11 with every
+/// processor busy, 2026-12-25: a QEMU of an 8 GiB VM ended by TerminateProcess took 28.1 s to go,
+/// where a stop waits 5 s.
+fn raise_low_threads(pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessIdOfThread, GetThreadPriority, OpenThread, SetThreadPriority,
+        THREAD_PRIORITY_NORMAL, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
+    let access = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION;
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: entry has its size set, and each handle is open while it is used and closed once.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if all == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut more = Thread32First(all, &mut entry);
+        while more != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(access, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    // A thread that ended since the list was made can have left its number to
+                    // another process's. The error GetThreadPriority returns is above them all.
+                    if GetProcessIdOfThread(thread) == pid
+                        && GetThreadPriority(thread) < THREAD_PRIORITY_NORMAL
+                    {
+                        SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+                    }
+                    CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(all, &mut entry);
+        }
+        CloseHandle(all);
     }
 }
 
@@ -1127,6 +1197,7 @@ pub fn run_in_terminal(mut cmd: Command) -> io::Result<ExitStatus> {
     // SAFETY: handled is a function for the process's life, removed again below.
     unsafe { SetConsoleCtrlHandler(Some(handled), 1) };
     let modes = keep_console_modes();
+    #[expect(clippy::disallowed_methods, reason = "a person ends it")]
     let status = cmd.status();
     drop(modes);
     // SAFETY: as above.
@@ -1163,7 +1234,7 @@ pub fn desktop_shown() -> bool {
 }
 
 /// A registry key, open to read until it drops.
-struct Key(windows_sys::Win32::System::Registry::HKEY);
+struct Key(NonNull<std::ffi::c_void>);
 
 impl Key {
     /// `path` under `HKEY_LOCAL_MACHINE`.
@@ -1188,7 +1259,7 @@ impl Key {
         let mut key = std::ptr::null_mut();
         // SAFETY: path is NUL-terminated, and the call fills `key`.
         let r = unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ, &mut key) };
-        (r == 0).then_some(Key(key))
+        NonNull::new(key).filter(|_| r == 0).map(Key)
     }
 
     /// The names of its subkeys.
@@ -1201,7 +1272,7 @@ impl Key {
             // SAFETY: name holds `len` UTF-16 units; the rest is left out.
             let r = unsafe {
                 RegEnumKeyExW(
-                    self.0,
+                    self.0.as_ptr(),
                     i,
                     name.as_mut_ptr(),
                     &mut len,
@@ -1230,7 +1301,7 @@ impl Key {
         // SAFETY: sub and value are NUL-terminated; data holds `size` bytes.
         let r = unsafe {
             RegGetValueW(
-                self.0,
+                self.0.as_ptr(),
                 sub.as_ptr(),
                 value.as_ptr(),
                 RRF_RT_REG_SZ | RRF_RT_REG_MULTI_SZ,
@@ -1260,7 +1331,7 @@ impl Key {
             // SAFETY: name holds `len` UTF-16 units and data `size` bytes.
             let r = unsafe {
                 RegEnumValueW(
-                    self.0,
+                    self.0.as_ptr(),
                     i,
                     name.as_mut_ptr(),
                     &mut len,
@@ -1288,7 +1359,7 @@ impl Key {
 impl Drop for Key {
     fn drop(&mut self) {
         // SAFETY: the key is this Key's own, closed once.
-        unsafe { windows_sys::Win32::System::Registry::RegCloseKey(self.0) };
+        unsafe { windows_sys::Win32::System::Registry::RegCloseKey(self.0.as_ptr()) };
     }
 }
 
@@ -1468,23 +1539,17 @@ pub fn link_dir(to: &Path, link: &Path) -> io::Result<()> {
         // The junction alone, not what it leads to.
         std::fs::remove_dir(link)?;
     }
-    let made = Command::new("cmd")
-        .raw_arg(format!(
-            "/d /c mklink /J \"{}\" \"{}\"",
-            link.display(),
-            to.display()
-        ))
-        .output()?;
+    let mut cmd = Command::new("cmd");
+    cmd.raw_arg(format!(
+        "/d /c mklink /J \"{}\" \"{}\"",
+        link.display(),
+        to.display()
+    ));
+    let made = crate::ask::ask(&mut cmd)?;
     if !made.status.success() {
         let why = String::from_utf8_lossy(&made.stderr);
         return Err(io::Error::other(why.trim().to_owned()));
     }
-    Ok(())
-}
-
-/// Nothing: Windows syncs no directory as a file, and a rename (`MoveFileExW`) is a change of
-/// the volume's own metadata.
-pub fn sync_dir(_d: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -1667,6 +1732,45 @@ mod tests {
             "Wi-Fi adapters {adapters:?}, location {:?}",
             wifi_location()
         );
+    }
+
+    /// A process's threads below the normal priority get it before it is ended, and its others keep
+    /// theirs: its last thread gives its memory back at its own priority.
+    #[test]
+    fn a_process_s_low_threads_are_raised_and_no_others() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
+        };
+        let before = [
+            THREAD_PRIORITY_IDLE,
+            THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+            THREAD_PRIORITY_ABOVE_NORMAL,
+        ];
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let ended = std::sync::Arc::new(std::sync::Mutex::new(ended));
+        let threads = before.map(|priority| {
+            let ended = ended.clone();
+            let thread = std::thread::spawn(move || ended.lock().unwrap().recv().is_err());
+            // SAFETY: the thread's handle is open while its JoinHandle lives.
+            assert_ne!(
+                unsafe { SetThreadPriority(thread.as_raw_handle(), priority) },
+                0
+            );
+            thread
+        });
+        raise_low_threads(std::process::id());
+        // SAFETY: as above.
+        let after = threads
+            .each_ref()
+            .map(|t| unsafe { GetThreadPriority(t.as_raw_handle()) });
+        drop(end);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(after, before.map(|p| p.max(THREAD_PRIORITY_NORMAL)));
     }
 
     /// The null device, as a detached process's log.

@@ -1,14 +1,18 @@
 //! A VM's settings: the ones most people change, and every other one below, by what it is about.
 
-use super::{E, button, error, fields, heading, progress, quiet, title};
+use super::{E, button, error, fields, grey, progress, small, title_of};
 use crate::app::{App, Filling, Message};
 use crate::widget::Look;
-use iced::widget::{column, row};
+use iced::Fill;
+use iced::widget::{column, container, row, space};
 use reims_ctl::desktop::{Ask, Board};
+
+/// The height that a note between a form's buttons has, which is less than theirs.
+const BUTTON: f32 = 36.0;
 
 /// The settings most people change.
 const MAIN: &[&str] = &[
-    "cpus",
+    "cores",
     "memory",
     "resolution",
     "displays",
@@ -23,6 +27,7 @@ const MAIN: &[&str] = &[
 /// The others, by what they are about. One of the form's that no list names shows under Other, so
 /// an option reims-ctl gets shows before this file knows it.
 const MORE: &[(&str, &[&str])] = &[
+    ("Processor", &["threads_per_core"]),
     (
         "Display",
         &["graphics", "gpu", "borderless", "refresh_rate"],
@@ -37,8 +42,10 @@ const MORE: &[(&str, &[&str])] = &[
             "stop_timeout",
         ],
     ),
-    ("Logs", &["logs", "log_level"]),
-    ("QEMU", &["serial", "extra_args", "extra_env"]),
+    (
+        "QEMU and logs",
+        &["logs", "log_level", "serial", "extra_args", "extra_env"],
+    ),
 ];
 
 /// The form's fields that neither [`MAIN`] nor [`MORE`] names.
@@ -51,21 +58,23 @@ fn other(f: &Filling) -> Vec<&'static str> {
 }
 
 pub fn view<'a>(app: &'a App, f: &'a Filling) -> E<'a> {
-    let mut all = column![]
-        .spacing(14)
-        .push(fields::group(f, MAIN, &app.explained));
-    all = all.push(fields::every(app.every, "All settings"));
+    let mut all = column![].spacing(14).push(fields::group(app, f, MAIN));
+    all = all.push(fields::more(
+        app.every,
+        "All settings",
+        Message::Every(!app.every),
+    ));
     if !app.every {
         let others = MORE.iter().flat_map(|(_, keys)| *keys).copied();
         let wrong = fields::wrong(f, others.chain(other(f)));
-        all = all.push(fields::group(f, &wrong, &app.explained));
+        all = all.push(fields::group(app, f, &wrong));
     } else {
         let other = other(f);
         let groups = (MORE.iter().map(|(name, keys)| (*name, keys.to_vec())))
             .chain(std::iter::once(("Other", other)));
         for (name, keys) in groups {
-            if let Some(g) = fields::group(f, &keys, &app.explained) {
-                all = all.push(column![heading(name), g].spacing(10));
+            if let Some(g) = fields::group(app, f, &keys) {
+                all = all.push(super::group(name, g));
             }
         }
     }
@@ -80,42 +89,42 @@ pub fn page<'a>(
     wrong: Option<&'a str>,
 ) -> E<'a> {
     let running = (board.vms.iter()).any(|v| v.running && Some(&v.name) == board.selected.as_ref());
-    let note = if running {
-        "It's running: what you change applies when it next starts."
-    } else {
-        "What you change applies when it next starts."
-    };
+    let note = running.then(|| small("What you change applies when it next starts."));
     let name = match &f.purpose {
         reims_ctl::desktop::Purpose::Edit(vm) => vm.as_str(),
         _ => "",
     };
-    let mut body = column![].spacing(14);
-    if let Some(e) = wrong {
-        body = body.push(error(e));
-    }
-    body = body.push(view(app, f));
-    let foot: E = match busy {
-        Some(step) => row![
-            iced::widget::container(progress(step)).width(iced::Fill),
-            button(Look::Plain, None, "Close").on(Message::Ask(Ask::Close)),
-        ]
-        .spacing(20)
-        .align_y(iced::Center)
-        .into(),
-        None => row![
-            button(Look::Plain, None, "Cancel").on(Message::Ask(Ask::Close)),
-            iced::widget::space().width(iced::Fill),
-            button(Look::Main, None, "Save")
-                .on_maybe((!f.form.any_wrong()).then_some(Message::Submit)),
-        ]
-        .into(),
+    // What comes and goes stands in the foot, between its two buttons, so no setting moves.
+    let (way, said, save) = match busy {
+        Some(step) => (
+            "Close",
+            Some(E::from(container(progress(step)).width(Fill))),
+            grey(button(Look::Main, None, "Save"), None, Some(step)),
+        ),
+        None => (
+            "Cancel",
+            // No higher than the buttons, in however many lines a font has it.
+            note.map(|n| container(n).center_x(Fill).center_y(BUTTON).into()),
+            fields::go(f, fields::all(f), "Save", Message::Submit),
+        ),
     };
+    let foot = row![
+        button(Look::Plain, None, way).on(Message::Ask(Ask::Close)),
+        said.unwrap_or_else(|| space().width(Fill).into()),
+        save,
+    ]
+    .spacing(20)
+    .align_y(iced::Center);
     super::page(
-        column![title(format!("{name}: settings")), quiet(note)]
-            .spacing(4)
-            .into(),
-        body.into(),
-        Some(foot),
+        title_of(app, name, "settings", 0.0),
+        view(app, f),
+        Some(
+            column![]
+                .push(wrong.map(error))
+                .push(foot)
+                .spacing(14)
+                .into(),
+        ),
     )
 }
 

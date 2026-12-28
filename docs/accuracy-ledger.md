@@ -41,6 +41,7 @@ code.
 | The device's sampler (filter, footprint, level, anisotropy, sRGB, comparisons) | linear filter 1 code, sRGB 1.83; the rest unmeasured |
 | The device's conversion of a texel's codes | 1 f32 ulp (8/16-bit), 0.18 code (5/6-bit packed) |
 | The device's fixed-function conversion of a normalized vertex attribute's codes (`UCharNormalized` through `Short4Normalized`, `UChar4Normalized_BGRA`, `Int1010102Normalized`, `UInt1010102Normalized`) | 1 f32 ulp at some codes on a driver whose conversion multiplies by the reciprocal; Metal's and Vulkan's rule is the correctly rounded quotient |
+| A `float` or `half` vertex attribute of a 32-bit integer format (`Int` to `Int4`, `UInt` to `UInt4`) | each component's integer value, rounded by the device where a float does not hold it. Apple's documentation allows the cast and does not say what it reads; Metal on an Apple M3 Max (macOS 27.0.1) makes no pipeline state of it, so there is no answer of Metal's to compare with (metal2vulkan's `docs/API.md`, section 10) |
 | Device maths library, division, fma | Vulkan's precision table (e.g. Atan 4096 ulp) against Metal's 4-6 |
 | Device NaN bits; device min/max/clamp | NaN bits, ±0 and denormal picks; on ANV and RADV a `half` read from its bits widens by the device's conversion, every value but a NaN exact, a NaN's bits the device's (ANV quiets a signalling one) |
 | Device `dot`, `mix`, `fast::sqrt` | dot (3n−1)·2^-24·Σ, mix 2^-21, sqrt 4.5 ulp |
@@ -56,8 +57,10 @@ code.
 | The device's `AVERAGE` resolve of a multisampled colour attachment whose format has Metal's resolve rule | at 2 and 4 samples a unorm, snorm or packed 16-bit channel within one code of Metal's and an sRGB one within two (NVIDIA at 4 samples; one elsewhere) on RADV, ANV, NVIDIA and lavapipe, each rounding an 8-bit tie down; a float channel in its last bits, unbounded; wholly at a NaN or infinite sample |
 | A render pass whose `visibilityResultType` is `Accumulate` | each `Counting` mode's result is added into the low 32 bits of the word at its offset, its high 32 bits kept, and each `Boolean` one ORed into its word, as Metal on an Apple M3 Max (macOS 27.0.1) does; Metal on a Radeon Pro 5300M and a UHD Graphics 630 (macOS 26.7.1) writes each result in place of the word, as a `Reset` pass writes it (rt's measurement, its `VisibilityResultType` docs). So an x86 guest whose device presents as a discrete GPU reads the sum where that GPU's own Metal writes in place |
 | A fragment function's read of its own colour attachment (`[[color(n)]]`) on a device whose attachment feedback loop and coherent tile-image colour reads rt takes (`VK_EXT_shader_tile_image`; the `rt capabilities:` line at the device's open names it, `tile_image_color_read`), which reads the attachment's tile image in place, with no barrier, rt's static note `PrecisionNote::UndefinedFetchInHelpers` (`metal2vulkan-degrade-undefined-fetch-in-helpers`) | in a helper invocation the value read is undefined where the device's `shaderTileImageReadFromHelperInvocation` is false, so a derivative of a value computed from it can differ from Metal's at a primitive's edge, where Metal's helper threads read the attachment's value; elsewhere the value is Metal's. Not measured on rt. A device without the form reads through the feedback loop or its input attachments, defined in a helper, under rt's `UnorderedFetchWithinDraw` note instead (metal2vulkan's `docs/API.md`, read) |
+| A fragment function's read of its own colour attachment past the device's input attachments, on a device without the attachment feedback loop that takes fewer than 8 (`[[color(7)]]` where they take 7, as Intel's Windows driver reports) | reads a copy of the attachment made before the draw, so where triangles of one draw overlap it reads what the attachment held before the draw, and Metal what the triangle under it left. A device with the loop, or with 8, has none of it (metal2vulkan's runtime README, read) |
 | The device's copy of 32-bit float depth values into a `Depth32Float` texture or `Depth32Float_Stencil8`'s depth (`replaceRegion:`, a Managed texture's upload, a blit copy from a buffer), rt's static note `PrecisionNote::RestrictedDepthUpload` | within [0, 1] exact, but a device may store a denormal or -0.0 as +0.0; outside [0, 1] the device's: RADV and ANV (Mesa 26.2.6, the 780M and Iris Xe) clamp to [0, 1] and store a NaN as +0.0, NVIDIA (620.70.06, the RTX 3090) keeps every bit, and a comparison reads what was stored; Metal keeps all 16 probe values bit for bit and compares them unclamped (M3 Max, Radeon Pro 5300M, UHD 630); measured on rt by metal2vulkan at 64be1d50ae |
 | The device's copy between a buffer and a 16-bit float colour texture the driver keeps compressed (a blit copy) | RADV copies an image it compresses (DCC, from a size on) as values of its format, not as bits (read in Mesa 26.3.2's source by metal2vulkan), so a signalling NaN of an `RGBA16Float` texture comes back as 0xfe00 after a copy in and a copy out, and every other value bit for bit (measured on the 780M: at 1920 x 1080 and 3840 x 2160; 500 x 301 keeps every bit, as does the RTX 2080 at 3840 x 2160); Metal's copy keeps every bit (not measured) |
+| A value a kernel computes just before it leaves a loop, where Mesa's Intel driver keeps the value in scratch memory, as it does in a kernel whose values fill the registers | the thread can go on with what the scratch memory held before: on an Iris Xe (Mesa 26.1.8 to 26.3.2) two kernels written to do this gave wrong words in 1 to 7 of 262,144 threads in most runs (metal2vulkan's measurement, in its runtime's README). A fault of the driver's compiler: rt makes and runs such a kernel, and no Vulkan query tells of it |
 
 ## What the platform has not built, and what rt refuses
 
@@ -71,13 +74,13 @@ many times. The pieces, by code:
 | Code | What is not built |
 |---|---|
 | `rt-unbuilt-buffer` | a buffer made with contents the device copies (`newBufferWithDescriptor:` with bytes, not no-copy), which nothing asks for: the guest's bundle writes such bytes itself: nil |
-| `rt-unbuilt-iosurface-texture` | a texture over a plane of an IOSurface of a format that reads beside its plane (a two-plane YCbCr or XR10 format over a surface of two planes or more): nil. Built over plane 0, rt's texture over both planes: `RGB8_420_2P` (540), `RGB8_444_2P` (542) and `RGB10_420_2P` (543) over a surface of any OSType, `YCBCR8_420_2P` (500) over a `'420v'` or `'420f'` surface, `YCBCR8_444_2P` (503) over a `'444v'` or `'444f'` surface and `YCBCR10_420_2P` (505) over an `'x420'` or `'xf20'` surface, each with no YCbCr matrix (read as BT.601) or BT.601, BT.709, SMPTE 240M (read as BT.709, as Metal reads it) or BT.2020, and their sRGB twins `YCBCR8_420_2P_sRGB` (520), `YCBCR8_444_2P_sRGB` (523) and `YCBCR10_420_2P_sRGB` (525) over the same surfaces, whose texels rt decodes by the curve Metal's read does (metal2vulkan e01468efe1); a linear sample of one filters each plane where Metal filters its converted texels (rt's `PlaneSampleConversion` note), and a nearest sample, a read and a pixel fetch are Metal's texel exactly. A texture of 542 made with `RenderTarget` usage, or Metal's unknown usage, renders through an `RGBA16Float` image of rt's in its place, 8 bytes a texel, made at its first pass and freed with it, which holds the pass's values as `half`s, as Metal's tile does, each the device's rounding of the `float` written there, where Metal rounds to nearest even; a draw loads it from the planes as a pass that loads it begins and stores it back into them as a pass that stores it ends, each channel's `half` the device's conversion to its 8-bit code (rt's `DeviceColorConversion` note), where Metal rounds to nearest and stores 0.5, the one tie among the `half`s, as 128: an RTX 3090 (NVIDIA 620.70.06) stores it as 127, and a device may store a code one apart from Metal's (measured by metal2vulkan on an Apple M3 Max under macOS 27.0.1 and on the RTX 3090, recorded in its `PrecisionNote::DeviceColorConversion` at be289d6d80). These are draws and an image Metal does not make, counted `rt-ycbcr-load-draws` and `rt-ycbcr-store-draws`, with the images at their highest, `rt-ycbcr-float-images-most` and `rt-ycbcr-float-image-bytes-most` (`rt_platform/device.rs`). The pinned runtime at 3c27e3cca5 refuses a pass into a texture of 543 (its README names the gap), and refuses to make one of an odd width or height with `RenderTarget` usage or Metal's unknown usage, as Metal does. The runtime at 1d75f200c1 also renders 540, 500, 503 and 505 through a float image (`Buffer::new_ycbcr_texture`), as its code and its own tests at that commit say (`src/tests/ycbcr_render.rs` for 540, `ycbcr_converted.rs` for 500, 503 and 505); no test of this repository's renders into any of those four. Of 500, this repository's tests hold that it is made over a `'420v'` or `'420f'` surface with its range and matrix (`rt_platform/buffer.rs`, `eight_bit_4_2_0_surfaces_map_to_ycbcr8_420_2p` and, on the GPU, `ycbcr_textures_over_a_surface_s_luma_plane_on_vulkan`). For 540 a draw stores each plane. For 500, 503 and 505 a dispatch stores both planes, requiring storage on each plane and, for 4:2:0, even dimensions. On a device whose linear tiling of a plane's format lacks the storage that store asks of it, a texture made with `RenderTarget` usage stores that plane through an optimal image of rt's and copies it back, counted (`rt-over-copies`; since metal2vulkan fc02896392, where its pass was refused before), and one of Metal's unknown usage is made with no storage on its planes. A pass without render usage, into such a texture of unknown usage, or into a texture whose index a later one took is refused as rt's `YCbCrPlanes` gap (`RenderTarget`, `LinearStorage` or `Displaced`). Metal's unknown usage includes render usage. A kernel's write at a slot of a 4:2:0 one (500, 505, 540 and 543) changes none of its texels and its command buffer completes, as Metal's (measured by metal2vulkan on an Apple M3 Max under macOS 27.0.1); of a 4:4:4 one (503 and 542), both of whose planes Metal writes, it is rt's `StorageElement` gap, and so are an `access::read_write` slot of any of the six and a write of one that `useResource:usage:` declares. For 505 metal2vulkan's docs record two bounds of that note: full range and BT.601, taken on an `'xf20'` surface with no matrix attached, up to 0.2735 over noise codes (0.2732 on lavapipe) and 0.0211 over a gradient; video range and BT.2020, taken on an `'x420'` surface whose `IOSurfaceYCbCrMatrix` is `ITU_R_2020`, up to 0.3320 over noise and 0.0248 over a gradient. The other four pairs (video range with BT.601 or BT.709, full range with BT.709 or BT.2020) are not recorded; and `RGB10A8_2P_XR10` (550) over a surface of any OSType, its colour words over plane 0 and its alpha bytes over plane 1, each in place where the device's linear image lies there and otherwise copied, counted (`rt-over-copies` and its cause's code), with shader-write usage, Metal's unknown usage among it, refused as rt's gap (`rt-refused-gap`, `TextureOverBuffer`). Still nil: those formats over plane 1, the other two-plane YCbCr formats, 550's sRGB twin (551), which rt makes no texture of, and 500, 503, 505 or a twin of theirs over a surface of another OSType or matrix (`crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs`, `ycbcr_conversion`) |
+| `rt-unbuilt-iosurface-texture` | a texture over a plane of an IOSurface of a format that reads beside its plane (a two-plane YCbCr or XR10 format over a surface of two planes or more): nil. Built over plane 0, rt's texture over both planes: `RGB8_420_2P` (540), `RGB8_444_2P` (542) and `RGB10_420_2P` (543) over a surface of any OSType, `YCBCR8_420_2P` (500) over a `'420v'` or `'420f'` surface, `YCBCR8_444_2P` (503) over a `'444v'` or `'444f'` surface and `YCBCR10_420_2P` (505) over an `'x420'` or `'xf20'` surface, each with no YCbCr matrix (read as BT.601) or BT.601, BT.709, SMPTE 240M (read as BT.709, as Metal reads it) or BT.2020, and their sRGB twins `YCBCR8_420_2P_sRGB` (520), `YCBCR8_444_2P_sRGB` (523) and `YCBCR10_420_2P_sRGB` (525) over the same surfaces, whose texels rt decodes by the curve Metal's read does (metal2vulkan e01468efe1); a linear sample of one filters each plane where Metal filters its converted texels (rt's `PlaneSampleConversion` note), and a nearest sample, a read and a pixel fetch are Metal's texel exactly. A texture of 542 made with `RenderTarget` usage, or Metal's unknown usage, renders through an `RGBA16Float` image of rt's in its place, 8 bytes a texel, made at its first pass and freed with it, which holds the pass's values as `half`s, as Metal's tile does, each the device's rounding of the `float` written there, where Metal rounds to nearest even; a draw loads it from the planes as a pass that loads it begins and stores it back into them as a pass that stores it ends, each channel's `half` the device's conversion to its 8-bit code (rt's `DeviceColorConversion` note), where Metal rounds to nearest and stores 0.5, the one tie among the `half`s, as 128: an RTX 3090 (NVIDIA 620.70.06) stores it as 127, and a device may store a code one apart from Metal's (measured by metal2vulkan on an Apple M3 Max under macOS 27.0.1 and on the RTX 3090, recorded in its `PrecisionNote::DeviceColorConversion` at be289d6d80). These are draws and an image Metal does not make, counted `rt-ycbcr-load-draws` and `rt-ycbcr-store-draws`, with the images at their highest, `rt-ycbcr-float-images-most` and `rt-ycbcr-float-image-bytes-most` (`rt_platform/device.rs`). The pinned runtime at 3c27e3cca5 refuses a pass into a texture of 543 (its README names the gap), and refuses to make one of an odd width or height with `RenderTarget` usage or Metal's unknown usage, as Metal does. The runtime at 1d75f200c1 also renders 540, 500, 503 and 505 through a float image (`Buffer::new_ycbcr_texture`), as its code and its own tests at that commit say (`src/tests/ycbcr_render.rs` for 540, `ycbcr_converted.rs` for 500, 503 and 505); no test of this repository's renders into any of those four. Of 500, this repository's tests hold that it is made over a `'420v'` or `'420f'` surface with its range and matrix (`rt_platform/buffer.rs`, `eight_bit_4_2_0_surfaces_map_to_ycbcr8_420_2p` and, on the GPU, `ycbcr_textures_over_a_surface_s_luma_plane_on_vulkan`). For 540 a draw stores each plane. For 500, 503 and 505 a dispatch stores both planes, requiring storage on each plane and, for 4:2:0, even dimensions. On a device whose linear tiling of a plane's format lacks the storage that store asks of it, a texture made with `RenderTarget` usage stores that plane through an optimal image of rt's and copies it back, counted (`rt-over-copies`; since metal2vulkan fc02896392, where its pass was refused before), and one of Metal's unknown usage is made with no storage on its planes. A pass without render usage, into such a texture of unknown usage, or into a texture whose index a later one took is refused as rt's `YCbCrPlanes` gap (`RenderTarget`, `LinearStorage` or `Displaced`). Metal's unknown usage includes render usage. A kernel's write at a slot of a 4:2:0 one (500, 505, 540 and 543) changes none of its texels and its command buffer completes, as Metal's (measured by metal2vulkan on an Apple M3 Max under macOS 27.0.1); of a 4:4:4 one (503 and 542), both of whose planes Metal writes, it is rt's `StorageElement` gap, and so are an `access::read_write` slot of any of the six and a write of one that `useResource:usage:` declares. For 505 metal2vulkan's docs record two bounds of that note: full range and BT.601, taken on an `'xf20'` surface with no matrix attached, up to 0.2735 over noise codes (0.2732 on lavapipe) and 0.0211 over a gradient; video range and BT.2020, taken on an `'x420'` surface whose `IOSurfaceYCbCrMatrix` is `ITU_R_2020`, up to 0.3320 over noise and 0.0248 over a gradient. Of a third pair, video range and BT.601 over an `'x420'` surface with no matrix attached, they record up to 0.3867 over noise codes and 0.4053 over a band of them. The other three pairs (video range with BT.709, full range with BT.709 or BT.2020) are not recorded; and `RGB10A8_2P_XR10` (550) over a surface of any OSType, its colour words over plane 0 and its alpha bytes over plane 1, each in place where the device's linear image lies there and otherwise copied, counted (`rt-over-copies` and its cause's code), with shader-write usage, Metal's unknown usage among it, refused as rt's gap (`rt-refused-gap`, `TextureOverBuffer`). A blit between two textures over two planes of a YCbCr format copies both planes since metal2vulkan cfa519aa9f, each chroma pair with the texels it colours, where Metal moves the chroma plane by the luma region's own bytes and rows, so that of some regions it leaves pairs or takes other texels' (measured by metal2vulkan on an Apple M3 Max under macOS 27.0.1); one of a region that covers a part of a chroma pair's texels is rt's `TextureBytes` gap, and its command buffer fails. Still nil: those formats over plane 1, the other two-plane YCbCr formats, 550's sRGB twin (551), which rt makes no texture of, and 500, 503, 505 or a twin of theirs over a surface of another OSType or matrix (`crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs`, `ycbcr_conversion`) |
 | `rt-unbuilt-heap` | sparse heaps: nil |
 | `rt-unbuilt-render-command` | tile dispatches, and private settings other than Metal's default (a provoking vertex mode past 1, vertex amplification): nothing encoded |
 | `rt-unbuilt-blit` | copies between a buffer and a texture with blit options other than one plane of depth and stencil: nothing encoded |
-| `rt-unbuilt-render-pass` | imageblock and threadgroup memory lengths and tile sizes of a render pass, and its sample positions where rt takes none: the pass renders without them. rt's pass renders at the positions the guest's sets, each coordinate taken to Metal's sixteenth of a pixel (rt's `RenderPassDescriptor::sample_positions`), but for a set other than the default one in a pass with a depth attachment, which Vulkan takes only into a depth image made for it, on a device without programmable positions, which answers the guest so, or of more positions than the pass's samples, Metal's refusal: such a pass renders at the default positions and is counted, the process's first line of the code naming the set's count and each position (`rt_platform/descriptor.rs`). A draw into a pass of other positions whose fragment function interpolates at a sample (`interpolate_at_sample`, or a sample-qualified input read for each covered sample) is rt's gap (`Draw-SamplePositions`, `rt-refused-gap`): nothing drawn, where Metal draws it. A fragment function's `get_sample_position()` answers the positions its pass renders at. The one option of a store action, `MTLStoreActionOptionCustomSamplePositions`, is dropped and counts nothing: the bundle sends it in a pass's descriptor alone, not from the encoder's setters, and rt's passes take no options. It asks for a store that a pass of other positions can load, which nothing here needs: a stored image's contents depend on the positions it was rendered at in a depth attachment alone, and a pass with one renders at the default positions |
+| `rt-unbuilt-render-pass` | imageblock and threadgroup memory lengths and tile sizes of a render pass, and its sample positions where rt takes none: the pass renders without them. rt's pass renders at the positions the guest's sets, each coordinate taken to Metal's sixteenth of a pixel (rt's `RenderPassDescriptor::sample_positions`), but for a set other than the default one in a pass that resolves its depth attachment, on a device without programmable positions, which answers the guest so (one without unified image layouts, `unifiedImageLayouts`, is such a device: a depth image's move to another layout there loses its contents unless it names the positions they were rendered at), or of more positions than the pass's samples, Metal's refusal: such a pass renders at the default positions and is counted, the process's first line of the code naming the set's count and each position (`rt_platform/descriptor.rs`). A draw into a pass of other positions whose fragment function interpolates at a sample (`interpolate_at_sample`, or a sample-qualified input read for each covered sample) is rt's gap (`Draw-SamplePositions`, `rt-refused-gap`): nothing drawn, where Metal draws it. A fragment function's `get_sample_position()` answers the positions its pass renders at. The one option of a store action, `MTLStoreActionOptionCustomSamplePositions`, is dropped and counts nothing: the bundle sends it in a pass's descriptor alone, not from the encoder's setters, and rt's passes take no options. It asks for a store that a pass of other positions can load, which nothing here needs: a stored image's contents depend on the positions it was rendered at in a depth attachment alone, and one that rt renders at other positions stays in one layout, its samples kept as they were stored |
 | `rt-unbuilt-rate-map` | rasterization rate maps: a layer's creation answers nil. The device answers no layer count on rt and offers no `RATE_MAPS` (`rt_platform::answers`, `device_info::makes_rate_maps`), so a guest's map is nil in the guest and reaches no create |
-| `rt-unbuilt-icb` | what of indirect command buffers is not built (`rt_platform/icb.rs`): a command's private getters, 0 or nil; a descriptor of a resource index, nil; and the reservation of their resource indices (type 5), nothing reserved. The buffers themselves, their commands the GPU or the CPU encodes, the pipeline states the CPU sets on commands that inherit none, the barriers and attribute strides it sets on any, executions, resets and blit copies are rt's. Of a command that sets its own state, a stride or a barrier, two are rt's gaps (`rt-refused-gap`): another for it while a command buffer that executes or copies it isn't committed yet, where Metal draws with what it has as the GPU reaches it (`IndirectCommandBuffers-StateAfterExecution`), and a draw or dispatch of a function that copies render commands while a buffer of such commands lives (`IndirectCommandBuffers-CommandCopies`). So is, as rt's translator refuses it, a pipeline state made for such buffers whose post-tessellation vertex function states no count of control points (`[[patch(quad)]]`; `UncountedPatch`), as no command's record holds the count: nil, with an error, where Metal makes it. No record holds the state or a stride, so a VM isn't suspended while its guest holds a buffer of commands that set their own state or may bind a stride; nor does one hold a barrier, which a suspend loses |
+| `rt-unbuilt-icb` | what of indirect command buffers is not built (`rt_platform/icb.rs`): a command's private getters, 0 or nil; a descriptor of a resource index, nil; and the reservation of their resource indices (type 5), nothing reserved. The buffers themselves, their commands the GPU or the CPU encodes, the pipeline states the CPU sets on commands that inherit none, the barriers and attribute strides it sets on any, executions, resets and blit copies are rt's. Of a command that sets its own state, a barrier or a primitive type other than triangles, two are rt's gaps (`rt-refused-gap`): another for it while a command buffer that executes or copies it isn't committed yet, where Metal draws with what it has as the GPU reaches it (`IndirectCommandBuffers-StateAfterExecution`; of a dispatch, its threadgroup's size, its lengths and its strides too, but where the execution's range held a command with no dispatch yet: rt then records it at the commit, with what its commands hold there, as Metal runs them), and an execution of commands a function copied where they may be of several pipeline states, or one draws an indexed strip (`IndirectCommandBuffers-CommandCopies`). Of what a function encodes, these are: copies of such commands, dispatches, or draws of another type than triangles, into a buffer its encoder declares no write of, one a residency set alone holds among them (`IndirectCommandBuffers-UndeclaredCommands`), an indexed draw of a strip or of a type the function finds as it runs, whose state is nil with an error, and a threadgroup size it finds as it runs, for a kernel that observes its threadgroups (`IndirectCommandBuffers-EncodedSizes`). So is, as rt's translator refuses it, a pipeline state made for such buffers whose post-tessellation vertex function states no count of control points (`[[patch(quad)]]`; `UncountedPatch`), as no command's record holds the count: nil, with an error, where Metal makes it. A suspend keeps what no record of a draw or dispatch holds, its state, its strides and its barrier among it (`rt_platform/icb.rs`, `kept`); a VM isn't suspended while its guest holds dispatches whose threadgroup memory's length a kernel found as it ran (`IndirectCommandBuffers-EncodedSizes`) |
 | `rt-unbuilt-dynamic-library` | dynamic libraries (`newDynamicLibrary:error:`): nil |
 | `rt-unbuilt-resource-type` | a reservation of resource indices of a type other than 0, 1 and 5: nothing reserved |
 
@@ -119,17 +122,20 @@ type): it is made over a buffer of the heap's bytes at its offset, of the same b
 the heap's modes, and `heapTextureSizeAndAlignWithDescriptor:` answers those bytes at a heap
 buffer's alignment, 256, or the texture-buffer alignment, the larger
 (`rt_platform/heap.rs`, `new_texture_buffer`). Among rt's gaps (`rt-refused-gap`),
-nothing encoded: a blit copy to or from a texture buffer (`Gap::TextureCopy`), and a copy
-between regions of two textures over one buffer whose bytes meet where rt cannot cut the copy
-into ordered slabs, or between two textures whose memory meets where one is placed in a heap
-(`Gap::OverlappingCopy`). So is a copy between two buffers over the same memory, or of an indirect
+nothing encoded: a blit copy to or from a texture buffer (`Gap::TextureCopy`); on Windows, under
+Intel's driver from version 101.2140, a blit copy between two multisampled textures of which one
+is a view in another format than the other's (the same gap), as that driver loses the device at
+such a copy. So is a copy between two buffers over the same memory, or of an indirect
 command buffer's commands onto its own, whose ranges lie so few bytes apart that rt would record
 more than 65,536 copies for it (`Limit::OverlappingCopy`, `rt-refused-limit`): a Mac makes it. A
 guest's blit or compute command refused so, for any reason that is not Metal's (`Error::basis`),
 fails its command buffer with `MTLCommandBufferErrorInternal`, but
 for one that names what is not there: a buffer offset set on an empty slot, a copy past a
 texture's levels, slices or bounds, an indirect dispatch whose arguments run past their buffer
-(`rt_platform/blit.rs`, `Stop::answer`). rt makes no texture over a buffer but a 2D texture of one
+(`rt_platform/blit.rs`, `Stop::answer`). A copy between regions of two textures over one buffer
+whose bytes meet where rt cannot cut the copy into ordered slabs, and one of whole levels between
+two textures of one heap whose memory meets, go through memory of rt's own, one copy more of their
+bytes than a Mac makes. rt makes no texture over a buffer but a 2D texture of one
 level, sample and slice, or a texture buffer (`Gap::TextureOverBuffer`), so a linear texture
 (`newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`) of any other shape, a 2D
 array among them, answers nil without asking rt, counted nowhere (`rt_platform/buffer.rs`,
@@ -145,7 +151,8 @@ nil at any level count, as Metal's validation ends the make (rt's `Refusal::Buff
 counted `rt-refused-metal` and by its class (`rt-tiled-refused-compressed`,
 `rt-tiled-refused-depth`, `rt-tiled-refused-stencil`). A format whose levels rt's blits do not make
 on the device (`Gap::MipmapFilter`: an integer format whose blits the device does not take, a float
-one it does not filter, or one held through a conversion that is not linear, as `BGR10_XR_sRGB`), or
+one it does not filter, or one held through a conversion that is not linear, as `BGR10_XR_sRGB` or
+`BGRA10_XR_sRGB`), or
 a shape rt makes none over a buffer of (`Gap::TextureOverBuffer`), is the platform's own take of
 level 0 alone (`rt_platform/tiled.rs`), its later levels not made, where both x86 Macs make every
 level, counted `rt-tiled-levels-gap` (`rt_platform/buffer.rs`, "Tiled textures"). Since metal2vulkan
@@ -168,16 +175,16 @@ metal2vulkan's reading). Drawing in groups of 8 layers would lift it; no app we 
 state whose mesh function's outputs pass the device's output memory (32,768 bytes and more) is the
 translator's refusal (`Translation-MeshShading`). A Mac makes and draws both (read from code).
 Among rt's gaps
-(`rt-refused-gap`), where a Mac makes and draws them: an indirect mesh draw through a state with an
-object function (`Gap::Draw`), which draws nothing, and a state whose object or mesh function takes
-threadgroup memory as an argument (`setObjectThreadgroupMemoryLength:atIndex:`), an `NSError`. So
-is one whose `maxVertexAmplificationCount` is above 1, the translator's refusal.
-One form of a kernel's `[[stage_in]]` is a gap too, named by
-its form in the boot diagnostics' gaps line (`reims-vgpu: rt-diag gaps:`, written beside every
-counts line) and in its first refusal's line: a stage-in region read from a buffer
-(`setStageInRegionWithIndirectBuffer:indirectBufferOffset:`, `StageIn-IndirectRegion`), which
-encodes nothing and leaves the encoder's region the one set before it, or none
-(`rt_platform/compute.rs`, `rt_platform/diag.rs`, `refusal_name`). A `[[stage_in]]` attribute
+(`rt-refused-gap`), where a Mac makes it: a state whose mesh function takes threadgroup memory as
+an argument, an `NSError`. So is one whose `maxVertexAmplificationCount` is above 1, the
+translator's refusal.
+Mesh draws in an indirect command buffer, which rt runs since metal2vulkan afff7da761, are answered
+no, as on the AMD and Intel Macs: they are Apple9's (`IndirectMeshDraws`, `device_info.rs`), and need
+the guest's yes, the bundle's setters and draws, their wire records and decoding, and rt's calls.
+A dispatch whose stage-in region is read from a buffer
+(`setStageInRegionWithIndirectBuffer:indirectBufferOffset:`) reads it as its threads run, where
+Metal reads it before the first one does: only a kernel that writes the region its own dispatch
+reads sees the difference (read from the runtime's code). A `[[stage_in]]` attribute
 the kernel reads by thread position through a layout of `MTLBufferLayoutStrideDynamic` is
 fetched at the stride its buffer's bind gives; a bind without a stride binds rt's stride of 0,
 as an M3 Max read it (measured: metal2vulkan's probe `dynamic_stride_plain_binds`), where Metal
@@ -187,7 +194,10 @@ A draw through a viewport of a negative width, or one larger or further off than
 twin of its state whose vertex function maps the position into a viewport Vulkan takes, so a
 vertex can land in the last bit off Metal's place (rt's `VIEWPORT_NOTE`); under a mesh state, or a
 vertex function that writes `[[viewport_array_index]]` while the viewports need different maps, it
-is a gap (`Draw-Viewport`).
+is a gap (`Draw-Viewport`). So is one through a depth range past `[0, 1]` under those two, and under
+the `Clamp` depth clip mode where the whole range lies past it and the fragment function may read
+`[[position]]`'s z or w; every other runs such a twin (rt's
+`RenderCommandEncoder::DEPTH_RANGE_NOTE`).
 A render pipeline of a maximum vertex amplification count above one
 is a gap too: nil and an `NSError`. The device answers `maxVertexAmplificationCount` 1
 (`rt_platform::answers::VERTEX_AMPLIFICATION_COUNT`; Metal answers 2 on the M3 Max), so
@@ -200,8 +210,8 @@ the call (measured by metal2vulkan on the M3 Max), and what Metal runs after one
 validation layer is not measured (`rt_platform/compute.rs`). A render pass that resolves into a texture made without
 `RenderTarget` usage that rt can resolve into neither in place nor through a resolve image is
 refused (`Gap::RenderPass`, `ResolveUsage`) and skipped whole (below), where Metal resolves into a
-texture of any usage: a colour texture of a type other than 2D, 2D
-array, cube and cube array or of a format the device's optimal image does not render, a texture
+texture of any usage: a colour texture of a format the device's optimal image does not render, a
+3D texture of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`, a texture
 in place over a dma-buf's import, and a view of another pixel format of a texture in place over a
 buffer whose linear image takes no attachment usage. A resolve into a texture in place over a
 buffer whose linear image takes no attachment usage (every format on the RTX 3090 and on the
@@ -299,20 +309,23 @@ over its covered samples, and a read at a run-time sample index of an interpolan
 whole variable. The render pipeline state's creator answers their `NSError`. The same reads in the
 first block, before any discard, are made where they stand.
 
-Among them too, a render pipeline state that fetches a colour attachment of `BGRA10_XR_sRGB` or
-`RGB10A8_2P_XR10_sRGB`, two of the `_sRGB` twins of Apple's extended-range formats, or blends onto
+Among them too, a render pipeline state that fetches a colour attachment of
+`RGB10A8_2P_XR10_sRGB`, one of the `_sRGB` twins of Apple's extended-range formats, or blends onto
 one, is refused on every device, where Metal makes it (`Translation-Format`): Metal's tile holds
 such an attachment as `half` through the pass, so a fetch, and a blend after an earlier draw of
 the pass wrote it, read that draw's `half`, which the device's attachment, holding the format's
 codes raw, does not keep. A write with blending off is made. Since metal2vulkan 01eca0e4ce, one
-with a `BGR10_XR_sRGB` attachment is made with its fetch and its blend, as for `BGR10_XR` below:
+with a `BGR10_XR_sRGB` attachment is made with its fetch and its blend, as for `BGR10_XR` below, and
+since metal2vulkan 1c5575f35c so is one with a `BGRA10_XR_sRGB` attachment, whose alpha is linear:
 the fetch decodes the attachment's signed sRGB codes, and the function blends in linear light, a
 blend whose colour term needs the blend colour or a second source refused (`Translation-Format`);
 since metal2vulkan f3f9a26e03 that
 blend first clamps its source and the attachment's colour to `[-0.7529, 1.2510]`, as Metal does,
 and rounds at each draw's store, where Metal keeps `half` through the pass. A pass that resolves
-into a texture of it is refused (`RenderPassKind::Resolve`) and skipped whole (above), where Metal
-resolves it (read from code). Of
+into a texture of either averages the linear values, by a draw of rt's behind the pass, within 3
+codes of Metal's (metal2vulkan's measurement against an M3 Max); on a device whose tables have no
+room for the draw's texture it is refused (`RenderPassKind::Resolve`) and skipped whole (above).
+Its mipmaps are rt's draws too, of the linear values. Of
 `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10`, whose attachments hold the UNORM codes of their
 bits, the fetch and the blend are made, each with a precision note (metal2vulkan 37c2dccc50, read
 from code). A fetch decodes the codes and rounds the value to `half` at each draw, where Metal
@@ -339,18 +352,19 @@ between draws alone; a device with neither the loop nor ordered attachment reads
 Every other render pipeline state that needs a second output is refused on such a device
 (`Feature::DualSourceBlending`), where Metal makes it: one whose function writes `index(1)`, one
 with a `Source1` factor, and a source-over blend onto `ARGB8Unorm` or `BGRA10_XR` (read from code).
-rt makes textures of four of the six formats, each the UNORM codes of its bits, which a
+rt makes textures of five of the six formats, each the UNORM codes of its bits, which a
 function maps to Metal's values: `BGR10_XR` and, since metal2vulkan 7fcd1dd00c, `BGR10_XR_sRGB` as
 `A2B10G10R10_UNORM` with red and blue exchanged in
 its views, the same bits as Metal's (since metal2vulkan 01eca0e4ce, where it was
-`A2R10G10B10_UNORM`), `BGRA10_XR` as `R16G16B16A16_UNORM`, and `RGB10A8_2P_XR10` as
+`A2R10G10B10_UNORM`), `BGRA10_XR` and, since metal2vulkan 1c5575f35c, `BGRA10_XR_sRGB` as
+`R16G16B16A16_UNORM`, and `RGB10A8_2P_XR10` as
 `A2R10G10B10_UNORM` of its colour words, with its alpha plane in an `R8_UNORM` image of its own
-(metal2vulkan's `metal::format`, `second_plane`). It makes no texture of the other two `_sRGB`
-twins, `BGRA10_XR_sRGB` and `RGB10A8_2P_XR10_sRGB`, which it holds raw
+(metal2vulkan's `metal::format`, `second_plane`). It makes no texture of the third `_sRGB`
+twin, `RGB10A8_2P_XR10_sRGB`, which it holds raw
 (`metal::format::ExtendedRange::of`), a form its texture make leaves unmade: nil, counted as
-`rt-refused-texture-format-553` and `-551` (rt's `TextureFormat` gap of cause `Conversion`; read
+`rt-refused-texture-format-551` (rt's `TextureFormat` gap of cause `Conversion`; read
 from code, `texture.rs`'s `form`), so no pass renders one, whatever pipeline state the guest made
-for it. A function that reads a `BGR10_XR_sRGB` texture is lowered again for it at the first draw
+for it. A function that reads a `BGR10_XR_sRGB` or `BGRA10_XR_sRGB` texture is lowered again for it at the first draw
 or dispatch that binds one, or that may reach one through a handle while one lives, and takes the
 sRGB transfer. Three things differ from Metal (metal2vulkan's
 measurements and its runtime's known gaps; read from code). Metal's linear sample filters the
@@ -390,11 +404,13 @@ surface's two planes as its colour attachment (`[[color(n)]]`) draws, on a devic
 attachment feedback loop, since metal2vulkan 89fcf9de58, for up to 256 such textures at once; past
 them it is rt's `Draw` gap of `FetchedAttachment` (`rt-refused-gap`), nothing encoded. On a
 device without the loop, since metal2vulkan cd956baac4, the function's state is made, reading the
-alpha plane through a second input attachment where the pass takes both planes as inputs below
-index 4, and a draw of it in a pass that takes none is rt's `Draw` gap of `FetchedAttachment`
+alpha plane through a second input attachment where the pass takes both planes among the colours
+the device reads in place (the least of its input attachment limits and 8), and a draw of it in a
+pass that takes none is rt's `Draw` gap of `FetchedAttachment`
 (read from code; before, the state was refused at its make). Since metal2vulkan
 799414a307, a wide-colour texture made with `RenderTarget` usage alone (`BGR10_XR`,
-`BGR10_XR_sRGB`, `BGRA10_XR` or `RGB10A8_2P_XR10`) is read as Metal reads it, its colour and its
+`BGR10_XR_sRGB`, `BGRA10_XR`, `BGRA10_XR_sRGB` or `RGB10A8_2P_XR10`) is read as Metal reads it, its
+colour and its
 alpha both, at a texture slot, and through an argument buffer or a resource ID whose read the
 encoder declares (`useResource:usage:`); a colour texture of one sample that the device holds in
 its own format is since metal2vulkan a92ac70442 (metal2vulkan's measurements against an M3 Max).
@@ -437,10 +453,16 @@ too the platform answers the encode as one it refuses.
 Work of a command buffer that rt refuses for want of the device's or the host's memory (an encoder,
 a draw, a dispatch, a copy) is dropped, the rest of the command buffer runs, and it ends with
 `MTLCommandBufferErrorOutOfMemory` (8), as Metal ends one it has no memory for
-(`crates/reims-vgpu-vulkan/src/rt_platform/command.rs`, `Kept::refused`); work refused for anything
-else is dropped and counted alone. A command buffer whose commit rt refuses, which is where a driver
-reports a recording that ran out of memory, runs none of its work: a stand-in signals its events,
-and it ends with 8 where the refusal was for want of memory, as Metal's, else with
+(`crates/reims-vgpu-vulkan/src/rt_platform/command.rs`, `Kept::refused`). A blit or compute command
+refused for a reason that is not Metal's is dropped too, and the command buffer ends with
+`MTLCommandBufferErrorInternal` (1) once the rest ran (`rt_platform/blit.rs`, `Stop::answer`), and
+so does one with an execution of an indirect command buffer's dispatches refused so as it is
+recorded at the commit (`command.rs`, `refused_at_commit`). That is not Metal's answer, which runs
+the command and completes: the guest is told because an app that waits for the command buffer would
+take what the command was to write for written. Work refused for anything else is dropped and
+counted alone, Metal's own refusals among it. A command buffer whose commit rt refuses, which is
+where a driver reports a recording that ran out of memory, runs none of its work: a stand-in signals
+its events, and it ends with 8 where the refusal was for want of memory, as Metal's, else with
 `MTLCommandBufferErrorInternal` (1).
 
 A create the guest's bundle answers before the host makes it (a buffer, heap, texture, view,

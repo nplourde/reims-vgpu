@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::core::runtime::StdRuntime;
+use crate::core::runtime::virtual_time::VirtualRuntime;
 
 /// A link that keeps what the host sent on it.
 #[derive(Default)]
@@ -31,6 +32,23 @@ impl LentSurface for Surface {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn saved(&self) -> Vec<u8> {
+        self.0.to_le_bytes().to_vec()
+    }
+}
+
+/// A kind that says nothing of its messages but that they wait as most do.
+struct Unlisted;
+
+impl Arrivals for Unlisted {
+    fn waits(&self, _: &Message<'_>) -> asks::Waits {
+        asks::Waits::MOST
+    }
+
+    fn patience(&self) -> asks::Patience {
+        asks::Patience::Short
+    }
 }
 
 /// The `rels` boxes `sent` carried.
@@ -50,8 +68,10 @@ fn a_ring_reaches_the_threads_queue_and_keeps_no_session() {
     let runtime = StdRuntime::shared();
     let session = Session::start(
         GuestUuid([1; 16]),
-        "a test's session",
-        &*runtime,
+        SessionKind::Decoder,
+        Begin::default(),
+        &runtime,
+        Arc::new(Unlisted),
         None,
         move |shared, jobs| {
             said.send(Some(shared.ready())).unwrap();
@@ -94,6 +114,36 @@ fn a_reply_that_comes_as_its_wait_ends_gives_back_what_it_lent_once() {
     );
     assert_eq!(answered.err(), Some(status::PARAMETER));
     assert_eq!(releases(&sent), [surface_release(&[7])]);
+}
+
+/// Once the guest may have given up waiting for the end of its session, a decoder's or an
+/// encoder's, nothing of the host's own goes to it, and a reply it waits for still does.
+#[test]
+fn nothing_goes_to_a_session_whose_end_the_guest_gave_up() {
+    for end in [*b"dinv", *b"einv"] {
+        let time = Arc::<VirtualRuntime>::default();
+        let sent = Arc::new(Sent::default());
+        let link: Arc<dyn Link> = Arc::clone(&sent) as Arc<dyn Link>;
+        let mut shared = Shared::new(GuestUuid([1; 16]), Some(link));
+        shared.asks = Asks::new(Arc::<VirtualRuntime>::clone(&time), false);
+        let header = MessageHeader {
+            message_type: FourCc::new(end),
+            flags: MessageFlags::GUEST_EXPECTS_REPLY,
+            guest_uuid: shared.uuid,
+            reply_id: 7,
+        };
+        (shared.asks).note(&header, asks::Waits::MOST, Duration::ZERO);
+        let (id, message) = shared.request_message(FourCc::new(*b"Demt"), |_| {});
+        let message = message.finish();
+        assert!(shared.send(&message));
+        time.advance(Duration::from_millis(701));
+        assert!(!shared.send(&message));
+        let wait = Duration::from_secs(10);
+        let answered = shared.request(&*time, id, &[], &message, wait);
+        assert_eq!(answered.err(), Some(status::PARAMETER));
+        shared.post_reply(&[1]);
+        assert_eq!(*sent.0.lock(), [message, vec![1]]);
+    }
 }
 
 /// A reply past its request's wait gives back what it lent, once.
@@ -140,7 +190,7 @@ fn a_reply_that_comes_as_its_wait_ends_gets_what_its_request_left() {
         Duration::from_millis(1),
         Some(then),
     );
-    assert_eq!(answered.err(), Some(status::PARAMETER));
+    assert_eq!(answered.err(), Some(NoReply::InTime));
     let sent = sent.0.lock();
     let after_request = &sent[1..];
     assert_eq!(after_request, [b"then".to_vec(), surface_release(&[9])]);
@@ -157,6 +207,10 @@ impl LentSurface for Noted {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn saved(&self) -> Vec<u8> {
+        self.id().to_le_bytes().to_vec()
     }
 
     fn letting_go(&self) {
@@ -180,4 +234,45 @@ fn a_surface_let_go_is_told_so_sent_or_not() {
     let unsent = Arc::new(Noted::default());
     unlinked.let_go(&[Arc::clone(&unsent) as Arc<dyn LentSurface>]);
     assert!(unsent.0.load(Ordering::SeqCst), "with no link to send on");
+}
+
+/// A session that stands still waits for no reply, neither of a request already waiting nor of one
+/// it sends from then on, and what each left for its late reply is kept for the reply the guest
+/// gives once it goes on.
+#[test]
+fn a_session_that_stands_waits_for_no_reply_and_takes_each_late() {
+    let sent = Arc::new(Sent::default());
+    let link: Arc<dyn Link> = Arc::clone(&sent) as Arc<dyn Link>;
+    let shared = Shared::new(GuestUuid([1; 16]), Some(link));
+    let runtime = StdRuntime::shared();
+    let asked = |kind: &[u8; 4]| {
+        let (id, message) = shared.request_message(FourCc::new(*kind), |_| {});
+        let then: Late = Box::new(|shared: &Shared, reply: &GuestReply| {
+            shared.send(&reply.bytes);
+        });
+        let no_hang = Duration::from_secs(60);
+        let message = message.finish();
+        let answered = shared.request_then(&*runtime, id, &[], &message, no_hang, Some(then));
+        assert_eq!(answered.err(), Some(NoReply::Standing));
+        id
+    };
+    let waiting = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| asked(b"Dbuf"));
+        while shared.waiting.lock().is_empty() {
+            std::thread::yield_now();
+        }
+        shared.standing.store(true, Ordering::SeqCst);
+        shared.end_waits();
+        waiting.join().unwrap()
+    });
+    let sent_since = asked(b"Dbuf");
+    shared.standing.store(false, Ordering::SeqCst);
+    for (id, lend) in [(waiting, 7), (sent_since, 8)] {
+        shared.deliver_reply(id, b"late", vec![Arc::new(Surface(lend))]);
+        let sent = sent.0.lock();
+        assert_eq!(
+            sent[sent.len() - 2..],
+            [b"late".to_vec(), surface_release(&[lend])]
+        );
+    }
 }

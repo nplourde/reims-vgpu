@@ -17,7 +17,10 @@
 //! CARD OTHER-CARD [CHANNEL]`, as root, has a guest on the first card and on the second a node that
 //! says it is on channel 149 in more slots than on 6, as a Mac may be, or on CHANNEL, that of the
 //! host's connection, in all but one: the guest's radio goes there while data flows between the two,
-//! and comes back. `beside SOCKET OTHER-SOCKET HOST-ADDRESS PEER-ADDRESS` has the host use its own
+//! waits there for the answer to an offer, and comes back. `looks SOCKET OTHER-CARD [44|149]`, as root,
+//! has a guest whose link starts on 149, beside the computer's connection there, and on the other card a
+//! node that meets on 6 and 44, or on 149, or none: the radio looks on 6 where it hears nobody, once,
+//! and goes by what it hears. `beside SOCKET OTHER-SOCKET HOST-ADDRESS PEER-ADDRESS` has the host use its own
 //! connection, on which it has the first address, with a download, an upload and a call: with no
 //! guest on the card, with one that sends nothing, and with one that sends all it can to a second on
 //! the other card. It ends with 75, and no verdict, where the connection isn't well with no guest:
@@ -130,7 +133,10 @@ mod reach {
     }
 
     pub fn run(socket: &str, card: u32, other: u32, address: Ipv4Addr) -> u32 {
-        let mut said = Said { red: 0 };
+        let mut said = Said {
+            red: 0,
+            none: false,
+        };
         let mut guest = Guest::at(socket);
         let Some(Report::Joined(served)) = guest.join(ONE) else {
             said.is(false, "the guest has the radio");
@@ -153,7 +159,8 @@ mod reach {
         } else {
             5000 + 5 * u32::from(served.channel)
         };
-        wifi.group_owner(other, TWO, served.channel, mhz).unwrap();
+        wifi.group_owner(other, TWO, served.channel, mhz, || false)
+            .unwrap();
         let listener = wifi.listener(other, TWO).unwrap();
         let packets = Packets::new().unwrap();
         packets.bind(listener).unwrap();
@@ -286,21 +293,24 @@ mod moves {
         others: u64,
         moved: Option<u8>,
         after: Duration,
+        /// How long the guest heard nothing of the node's at most, to the end too.
+        still: Duration,
     }
 
     /// Both are there for `lasts`, or until the guest's radio moves where `until_moved`, and
     /// exchange data where they `talk`, each frame with the next `number`. `presence` is as the
-    /// listener takes it.
+    /// listener takes it. The node `follows` the guest's radio where that goes.
     fn go(
         guest: &mut Guest,
         packets: &Packets,
         presence: &[u8],
         number: &mut u64,
         talk: bool,
-        lasts: Duration,
-        until_moved: bool,
+        (lasts, until_moved): (Duration, bool),
+        mut follows: impl FnMut(u8),
     ) -> Came {
         let (start, mut came) = (Instant::now(), Came::default());
+        let mut last = start;
         for turn in 0.. {
             if start.elapsed() >= lasts {
                 break;
@@ -322,8 +332,17 @@ mod moves {
             for report in all(guest, Duration::from_millis(10)) {
                 match report {
                     Report::Sent { heard: true, .. } => came.heard += 1,
-                    Report::Heard { bytes, .. } if bytes[4..10] == ONE.0 => came.others += 1,
-                    Report::Moved(served) => came.moved = Some(served.channel),
+                    Report::Heard { bytes, .. } if bytes[4..10] == ONE.0 => {
+                        (came.others, came.still) =
+                            (came.others + 1, came.still.max(last.elapsed()));
+                        last = Instant::now();
+                    }
+                    // On no slot it is off the card for a moment.
+                    Report::Moved(served) if served.slots == Slots::default() => {}
+                    Report::Moved(served) => {
+                        came.moved = Some(served.channel);
+                        follows(served.channel);
+                    }
                     _ => {}
                 }
             }
@@ -331,7 +350,7 @@ mod moves {
                 break;
             }
         }
-        came.after = start.elapsed();
+        (came.after, came.still) = (start.elapsed(), came.still.max(last.elapsed()));
         came
     }
 
@@ -339,7 +358,10 @@ mod moves {
         let to = home.unwrap_or(149);
         let mhz = 5000 + 5 * u32::from(to);
         let presence = radiotap::for_all(&presence(home), 0, mhz);
-        let mut said = Said { red: 0 };
+        let mut said = Said {
+            red: 0,
+            none: false,
+        };
         let mut guest = Guest::at(socket);
         let joined = guest.join_and_move(ONE);
         said.is(
@@ -347,29 +369,30 @@ mod moves {
             &format!("it starts on channel 6: {joined:?}"),
         );
         let mut wifi = Wifi::new().unwrap();
-        let owner = wifi.group_owner(other, TWO, 6, 2437).unwrap();
+        let owner = wifi.group_owner(other, TWO, 6, 2437, || false);
+        let owner = owner.unwrap().unwrap();
         let listener = wifi.listener(other, TWO).unwrap();
         let packets = Packets::new().unwrap();
         packets.bind(listener).unwrap();
         let mut number = 0;
-        let mut lasts = |talk, seconds, until_moved| {
-            let lasts = Duration::from_secs(seconds);
+        let secs = Duration::from_secs;
+        let mut lasts = |talk, lasts, until_moved| {
             go(
                 &mut guest,
                 &packets,
                 &presence,
                 &mut number,
                 talk,
-                lasts,
-                until_moved,
+                (lasts, until_moved),
+                |_| (),
             )
         };
-        let came = lasts(false, 3, false);
+        let came = lasts(false, secs(3), false);
         said.is(
             came.moved.is_none(),
             &format!("it stays with no data: {came:?}"),
         );
-        let came = lasts(true, 10, true);
+        let came = lasts(true, secs(10), true);
         said.is(
             came.moved == Some(to) && came.after < Duration::from_secs(3),
             &format!("it goes to channel {to} with data: {came:?}"),
@@ -383,12 +406,12 @@ mod moves {
         said.is(is == [mhz], &format!("the kernel has it there: {is:?}"));
         wifi.stop(owner).unwrap();
         wifi.begin(owner, TWO, to, mhz).unwrap();
-        let came = lasts(true, 5, false);
+        let came = lasts(true, secs(5), false);
         said.is(
             came.heard * 10 >= came.sent * 9 && came.others * 10 >= came.sent * 9,
             &format!("frames go both ways there: {came:?}"),
         );
-        let came = lasts(false, 20, true);
+        let came = lasts(false, secs(20), true);
         said.is(
             came.moved == Some(6) && came.after > Duration::from_secs(3),
             &format!("it comes back once no data flows: {came:?}"),
@@ -397,11 +420,141 @@ mod moves {
         said.is(is == [2437], &format!("the kernel has it there: {is:?}"));
         wifi.stop(owner).unwrap();
         wifi.begin(owner, TWO, 6, 2437).unwrap();
+        // An offer: as many frames as move it, and while the person thinks one now and then, by which
+        // the two keep their connection.
+        let came = lasts(true, secs(10), true);
+        said.is(
+            came.moved == Some(to),
+            &format!("an offer moves it: {came:?}"),
+        );
+        wifi.stop(owner).unwrap();
+        wifi.begin(owner, TWO, to, mhz).unwrap();
+        let mut gone = None;
+        for _ in 0..8 {
+            gone = gone.or(lasts(false, secs(2), true).moved);
+            gone = gone.or(lasts(true, Duration::from_millis(5), false).moved);
+        }
+        said.is(
+            gone.is_none(),
+            &format!("it waits there for the answer, 16 s: {gone:?}"),
+        );
+        let came = lasts(false, secs(20), true);
+        said.is(
+            came.moved == Some(6) && came.after > Duration::from_secs(3),
+            &format!("it comes back once the two say nothing more: {came:?}"),
+        );
+        wifi.stop(owner).unwrap();
+        wifi.begin(owner, TWO, 6, 2437).unwrap();
         // Less than what moves it.
-        let came = lasts(true, 1, true);
+        let came = lasts(true, secs(1), true);
         said.is(
             came.others > 0 && came.heard > 0,
             &format!("and frames go both ways again: {came:?}"),
+        );
+        said.red
+    }
+
+    /// The link starts on 149, beside the computer's connection there, with a node whose channels are
+    /// `node`'s ([`presence`]), by its card's channel: on 44 where nodes meet on 6 and 44, a Mac's on
+    /// 149, or none at all.
+    pub fn looks(socket: &str, other: u32, node: Option<u8>) -> u32 {
+        let mut said = Said {
+            red: 0,
+            none: false,
+        };
+        let mhz = |channel: u8| match channel {
+            6 => 2437,
+            c => 5000 + 5 * u32::from(c),
+        };
+        let mut wifi = Wifi::new().unwrap();
+        let packets = Packets::new().unwrap();
+        let at = if node == Some(149) { 149 } else { 6 };
+        let owner = wifi.group_owner(other, TWO, at, mhz(at), || false);
+        let owner = owner.unwrap().unwrap();
+        packets.bind(wifi.listener(other, TWO).unwrap()).unwrap();
+        let its = if node == Some(149) { None } else { node };
+        let presence = radiotap::for_all(&presence(its), 0, 5000);
+        // Without a node the card says nothing.
+        let presence = if node.is_some() { &presence[..] } else { &[] };
+        let mut number = 0;
+        let join = || loop {
+            // The card may just be tried, or the last guest just gone.
+            let mut guest = Guest::at(socket);
+            match guest.join_and_move(ONE) {
+                Some(Report::Joined(served)) => break (guest, served.channel),
+                other => println!("TRY not yet: {other:?}"),
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        let mut lasts = |guest: &mut Guest, talk, seconds, until_moved| {
+            let lasts = (Duration::from_secs(seconds), until_moved);
+            go(guest, &packets, presence, &mut number, talk, lasts, |to| {
+                // A node that listens on several channels in turn is soon on the guest's.
+                if node == Some(44) && to == 44 {
+                    wifi.stop(owner).unwrap();
+                    wifi.begin(owner, TWO, to, mhz(to)).unwrap();
+                }
+            })
+        };
+        let (mut guest, starts) = join();
+        said.is(starts == 149, &format!("it starts on channel {starts}"));
+        if node == Some(149) {
+            let came = lasts(&mut guest, false, 10, true);
+            // Without a word of the node's it would look on 6 after 3 s.
+            said.is(
+                came.moved.is_none(),
+                &format!("it stays with a node that meets there: {came:?}"),
+            );
+            return said.red;
+        }
+        let came = lasts(&mut guest, false, 10, true);
+        said.is(
+            came.moved == Some(6) && came.after > Duration::from_secs(2),
+            &format!("it looks on channel 6 where it heard none: {came:?}"),
+        );
+        let came = lasts(&mut guest, false, 25, true);
+        if node.is_none() {
+            said.is(
+                came.moved == Some(149) && came.after > Duration::from_secs(15),
+                &format!("it goes back where it heard none there either: {came:?}"),
+            );
+            let came = lasts(&mut guest, false, 10, true);
+            said.is(came.moved.is_none(), &format!("and stays: {came:?}"));
+            drop(guest);
+            let (mut guest, starts) = join();
+            let came = lasts(&mut guest, false, 10, true);
+            said.is(
+                starts == 149 && came.moved.is_none(),
+                &format!("the next link starts on channel {starts} and looks no more: {came:?}"),
+            );
+            return said.red;
+        }
+        // Without a word of the node's it would go back after 20 s.
+        said.is(
+            came.moved.is_none(),
+            &format!("it stays on 6 with a node that is never on 149: {came:?}"),
+        );
+        let came = lasts(&mut guest, true, 10, true);
+        said.is(
+            came.moved == Some(44),
+            &format!("data takes it to 44: {came:?}"),
+        );
+        let came = lasts(&mut guest, true, 5, false);
+        said.is(
+            came.heard * 10 >= came.sent * 9 && came.others * 10 >= came.sent * 9,
+            &format!("frames go both ways there: {came:?}"),
+        );
+        let came = lasts(&mut guest, false, 20, true);
+        said.is(
+            came.moved == Some(6),
+            &format!("and it goes home to 6 after them: {came:?}"),
+        );
+        drop(guest);
+        let (mut guest, starts) = join();
+        let came = lasts(&mut guest, false, 2, true);
+        said.is(
+            starts == 149 && came.moved == Some(6) && came.after < Duration::from_secs(1),
+            &format!("the next link starts on channel {starts} and goes at once: {came:?}"),
         );
         said.red
     }
@@ -410,15 +563,20 @@ mod moves {
     pub fn file(socket: &str, other: u32, home: u8, seconds: u64) -> u32 {
         let mhz = 5000 + 5 * u32::from(home);
         let presence = radiotap::for_all(&presence(Some(home)), 0, mhz);
-        let mut said = Said { red: 0 };
+        let mut said = Said {
+            red: 0,
+            none: false,
+        };
         let mut guest = Guest::at(socket);
         println!("TRY joined: {:?}", guest.join_and_move(ONE));
         let mut wifi = Wifi::new().unwrap();
-        let owner = wifi.group_owner(other, TWO, 6, 2437).unwrap();
+        let owner = wifi.group_owner(other, TWO, 6, 2437, || false);
+        let owner = owner.unwrap().unwrap();
         let listener = wifi.listener(other, TWO).unwrap();
         let packets = Packets::new().unwrap();
         packets.bind(listener).unwrap();
         let mut number = 0;
+        let mut at = 6;
         for (lasts, until_moved) in [(10, true), (seconds, false)] {
             let lasts = Duration::from_secs(lasts);
             let came = go(
@@ -427,17 +585,28 @@ mod moves {
                 &presence,
                 &mut number,
                 true,
-                lasts,
-                until_moved,
+                (lasts, until_moved),
+                // A node that listens on several channels in turn is soon on the guest's.
+                |to| {
+                    if to != at {
+                        let mhz = if to == 6 {
+                            2437
+                        } else {
+                            5000 + 5 * u32::from(to)
+                        };
+                        wifi.stop(owner).unwrap();
+                        wifi.begin(owner, TWO, to, mhz).unwrap();
+                        at = to;
+                    }
+                },
             );
             said.is(
                 came.others > 0 && (!until_moved || came.moved == Some(home)),
-                &format!("a file goes: {came:?}"),
+                &format!(
+                    "a file goes: {came:?}, still: {} ms",
+                    came.still.as_millis()
+                ),
             );
-            if until_moved {
-                wifi.stop(owner).unwrap();
-                wifi.begin(owner, TWO, home, mhz).unwrap();
-            }
         }
         said.red
     }
@@ -455,7 +624,7 @@ mod beside {
     use reims_vgpu_awdl::frame::write_data;
     use reims_vgpu_awdl::service::{Order, Report};
 
-    use crate::unix::{Guest, ONE, Said, TWO};
+    use crate::unix::{Guest, NO_VERDICT, ONE, Said, TWO};
 
     /// How long the host uses its connection each time.
     const LASTS: Duration = Duration::from_secs(5);
@@ -470,8 +639,6 @@ mod beside {
     const STILL: Duration = Duration::from_secs(10);
     /// How much longer than with no guest beside it nothing may come at most.
     const STANDS: Duration = Duration::from_millis(100);
-    /// The program's end where it can't tell.
-    const NO_VERDICT: u32 = 75;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Load {
@@ -714,11 +881,16 @@ mod beside {
         guests.floods.store(false, Ordering::Relaxed);
         // The card has time to say of the last.
         std::thread::sleep(ms(1500));
-        let alone = guests.rate(began.checked_sub(ms(2000)).unwrap(), ms(2000));
+        // A machine that is busy for a moment slows a rate and never raises it, so the higher of the
+        // two is what the guest has alone.
+        let alone = [began.checked_sub(ms(2000)).unwrap(), ended + ms(2000)];
+        let [before, after] = alone.map(|from| guests.rate(from, ms(2000)));
+        let alone = before.max(after);
         let of = |from: Instant, lasts| guests.rate(from, lasts) / alone;
         let steps = (0..10).map(|n| (of(began + ms(100) * n, ms(100)) * 100.0).round());
         println!(
-            "TRY {load:?}: {alone:.0} frames a second alone, then in each 100 ms, in % of it: {:?}",
+            "TRY {load:?}: {before:.0} frames a second alone before it and {after:.0} after it, and in \
+             each 100 ms of it, in % of the more: {:?}",
             steps.collect::<Vec<_>>()
         );
         let after = (0..45).map(|n| (of(ended + ms(100) * n, ms(100)) * 100.0).round());
@@ -844,7 +1016,10 @@ mod beside {
 
     /// What is red, or [`NO_VERDICT`] where the machine is too busy for one.
     pub fn run(sockets: [&str; 2], own: IpAddr, peer: IpAddr) -> u32 {
-        let mut said = Said { red: 0 };
+        let mut said = Said {
+            red: 0,
+            none: false,
+        };
         let loads = [Load::Download, Load::Upload, Load::Call];
         if !loads.into_iter().all(|load| is_well(load, own, peer)) {
             println!("TRY no verdict: this machine is too busy for the made-up air");
@@ -906,6 +1081,8 @@ mod unix {
     use reims_vgpu_awdl::service::{Channels, Inbox, Order, Report};
     use reims_vgpu_awdl::station::Station;
 
+    /// The program's end where it can't tell.
+    pub const NO_VERDICT: u32 = 75;
     pub const ONE: Address = Address([2, 0x52, 0x56, 0x47, 0, 1]);
     pub const TWO: Address = Address([2, 0x52, 0x56, 0x47, 0, 2]);
     pub const NOBODY: Address = Address([2, 0x52, 0x56, 0x47, 0, 9]);
@@ -982,6 +1159,8 @@ mod unix {
 
     pub struct Said {
         pub red: u32,
+        /// Whether something was not measured, as the machine was too busy for it.
+        pub none: bool,
     }
 
     impl Said {
@@ -1006,10 +1185,24 @@ mod unix {
                 Some(Report::Joined(served)) => {
                     println!("TRY on {} on channel {}", at().as_millis(), served.channel);
                     noes = 0;
-                    while let Ok(Some(
-                        Report::Heard { .. } | Report::Moved(_) | Report::Sent { .. },
-                    )) = guest.hear(left())
-                    {}
+                    let mut away = false;
+                    while let Ok(Some(report)) = guest.hear(left()) {
+                        match report {
+                            Report::Heard { .. } | Report::Sent { .. } => {}
+                            // On no slot, as the host joins a network.
+                            Report::Moved(served) if served.slots.none() => {
+                                println!("TRY away {}", at().as_millis());
+                                away = true;
+                            }
+                            Report::Moved(served) => {
+                                let what = if away { "back" } else { "moved" };
+                                let channel = served.channel;
+                                println!("TRY {what} {} on channel {channel}", at().as_millis());
+                                away = false;
+                            }
+                            _ => break,
+                        }
+                    }
                     println!("TRY off {}", at().as_millis());
                 }
                 other => println!("TRY no {} {other:?}", at().as_millis()),
@@ -1056,7 +1249,10 @@ mod unix {
     }
 
     fn talk(sockets: &[String]) -> u32 {
-        let mut said = Said { red: 0 };
+        let mut said = Said {
+            red: 0,
+            none: false,
+        };
         let [a, b] = sockets else {
             panic!("two sockets")
         };
@@ -1290,12 +1486,18 @@ mod unix {
         drop((one, two));
         std::thread::sleep(Duration::from_secs(1));
         nodes(a, b, &mut said);
+        if said.red == 0 && said.none {
+            return NO_VERDICT;
+        }
         said.red
     }
 
     /// A guest that takes the place of the access point at `address`, and one that writes to it.
     fn as_another(socket: &str, address: &str) -> u32 {
-        let mut said = Said { red: 0 };
+        let mut said = Said {
+            red: 0,
+            none: false,
+        };
         let bytes = address.split(':').map(|b| u8::from_str_radix(b, 16));
         let bytes: Vec<u8> = bytes.collect::<Result<_, _>>().expect("an address");
         let address = Address(bytes.try_into().expect("an address"));
@@ -1327,7 +1529,10 @@ mod unix {
 
     /// A guest that sends all it can.
     fn flood(sockets: &[String]) -> u32 {
-        let mut said = Said { red: 0 };
+        let mut said = Said {
+            red: 0,
+            none: false,
+        };
         let [a, b] = sockets else {
             panic!("two sockets")
         };
@@ -1393,6 +1598,74 @@ mod unix {
         said.red
     }
 
+    /// How long each of a node's action frames took from its writing, by the program's one clock, until
+    /// the other node's radio had it. A node sets its clock by that as if it were next to none, as the
+    /// frames of both say when they were written alone.
+    #[derive(Default)]
+    struct Ways {
+        written: std::collections::VecDeque<(Vec<u8>, u64)>,
+        /// Those of the last frames, the newest last.
+        last: std::collections::VecDeque<u64>,
+    }
+
+    impl Ways {
+        /// A node's clock goes a quarter of the way with each frame: eight take it from 3 ms to 0.3.
+        const FRAMES: usize = 8;
+        const SHORT: u64 = 1_000;
+
+        fn wrote(&mut self, frame: &[u8], now: u64) {
+            self.written.push_back((frame[24..].to_vec(), now));
+            if self.written.len() > 400 {
+                self.written.pop_front();
+            }
+        }
+
+        fn heard(&mut self, frame: &[u8], at: u64) {
+            let its = |(body, _): &(Vec<u8>, u64)| frame.get(24..) == Some(body);
+            if let Some((_, written)) = self.written.iter().find(|w| its(w)) {
+                self.last.push_back(at.saturating_sub(*written));
+                if self.last.len() > Ways::FRAMES {
+                    self.last.pop_front();
+                }
+            }
+        }
+
+        fn longest(&self) -> u64 {
+            self.last.iter().copied().max().unwrap_or(0)
+        }
+
+        fn short(&self) -> bool {
+            self.last.len() == Ways::FRAMES && self.longest() < Ways::SHORT
+        }
+    }
+
+    /// How far apart the slots of two nodes may be, in microseconds.
+    const CLOSE: i64 = 3_000;
+
+    /// How long two nodes' slots were further apart than nodes allow, by the two nodes' own clocks, and
+    /// what was lost meanwhile.
+    #[derive(Default)]
+    struct Off {
+        since: Option<u64>,
+        all: u64,
+        longest: u64,
+        most: i64,
+        unheard: u32,
+    }
+
+    impl Off {
+        fn add(&mut self, apart: i64, now: u64, unheard: u32) {
+            if apart >= CLOSE {
+                let since = *self.since.get_or_insert(now);
+                self.longest = self.longest.max(now - since);
+                self.most = self.most.max(apart);
+                self.unheard += unheard;
+            } else if let Some(since) = self.since.take() {
+                self.all += now - since;
+            }
+        }
+    }
+
     /// Two whole nodes, each a guest with its end of the link.
     fn nodes(a: &str, b: &str, said: &mut Said) {
         let start = Instant::now();
@@ -1416,7 +1689,23 @@ mod unix {
         let (mut packets, mut given, mut unheard, mut late) = ([0; 2], 0, 0, 0);
         let until = Station::AGREED + 6_000_000;
         let mut next = Station::AGREED + 1_000_000;
-        while now() < until {
+        // The first follows the second, whose metric is higher. On a busy machine that one's frames may
+        // be late, and the first's clock with them: it is looked at once they are not.
+        let (mut ways, mut then) = (Ways::default(), None);
+        let apart = |both: &[(Guest, Station)]| {
+            let of = |n: usize| both[n].1.end.time(now()).start;
+            let apart = (of(0) - of(1)).abs() % 65_536;
+            apart.min(65_536 - apart)
+        };
+        let (mut off, mut told) = (Off::default(), 0);
+        while now() < until || !ways.short() && now() < until + 30_000_000 {
+            if now() >= Station::AGREED + 1_000_000 {
+                off.add(apart(&both), now(), unheard - told);
+            }
+            told = unheard;
+            if now() >= until && then.is_none() {
+                then = Some((apart(&both), ways.longest()));
+            }
             for (n, (guest, node)) in both.iter_mut().enumerate() {
                 while let Ok(Some(report)) = guest.hear(Duration::ZERO) {
                     match report {
@@ -1428,6 +1717,9 @@ mod unix {
                         } => {
                             late = late.max(ago);
                             let at = now().saturating_sub(ago.into());
+                            if n == 0 {
+                                ways.heard(&bytes, at);
+                            }
                             node.end.heard(&bytes, at, exact, signal);
                         }
                         Report::Sent { number, heard } => {
@@ -1439,6 +1731,9 @@ mod unix {
                 }
                 packets[n] += node.turn(now()).len();
                 while let Some(send) = node.end.next_frame(now()) {
+                    if n == 1 {
+                        ways.wrote(&send.bytes, now());
+                    }
                     guest.say(&Order::Send {
                         number: send.number,
                         one: send.one.is_some(),
@@ -1466,6 +1761,7 @@ mod unix {
                         bytes,
                     } => {
                         let at = now().saturating_sub(ago.into());
+                        ways.heard(&bytes, at);
                         both[0].1.end.heard(&bytes, at, exact, signal);
                     }
                     Report::Sent { number, heard } => both[0].1.end.sent(number, heard, now()),
@@ -1474,17 +1770,36 @@ mod unix {
             }
         }
         let masters: Vec<_> = both.iter().map(|(_, n)| n.end.time(now()).master).collect();
-        let starts: Vec<_> = both.iter().map(|(_, n)| n.end.time(now())).collect();
-        let apart = (starts[0].start - starts[1].start).abs() % 65_536;
-        let apart = apart.min(65_536 - apart);
+        let apart = apart(&both);
         said.is(
             masters == [TWO, TWO],
             &format!("the nodes agree on the master: {masters:?}"),
         );
-        said.is(
-            apart < 3_000,
-            &format!("their slots start {apart} us apart"),
+        let mut what = format!(
+            "their slots start {apart} us apart, where the last frames were heard {} us after they were \
+             written at most",
+            ways.longest()
         );
+        if let Some((apart, way)) = then {
+            let ago = now().saturating_sub(until) / 1000;
+            what = format!("{what}; {ago} ms before that, {apart} us apart, where it was {way}");
+        }
+        off.add(0, now(), 0);
+        println!(
+            "TRY {CLOSE} us or more apart for {} ms of {}, for {} at once at most, and by {} us; {} frames \
+             not heard meanwhile",
+            off.all / 1000,
+            (now() - Station::AGREED) / 1000 - 1000,
+            off.longest / 1000,
+            off.most,
+            off.unheard
+        );
+        if ways.short() {
+            said.is(apart < CLOSE, &what);
+        } else {
+            println!("TRY not measured, as this machine is too busy: {what}");
+            said.none = true;
+        }
         said.is(
             packets.iter().all(|p| *p >= 195),
             &format!(
@@ -1536,7 +1851,10 @@ mod unix {
 
     /// One whole node, whose other is on another computer. Nodes of strangers may be near.
     fn node(socket: &str, is_one: bool, seconds: u64) -> u32 {
-        let mut said = Said { red: 0 };
+        let mut said = Said {
+            red: 0,
+            none: false,
+        };
         let start = Instant::now();
         let now = || u64::try_from(start.elapsed().as_micros()).unwrap();
         let (me, other) = if is_one { (ONE, TWO) } else { (TWO, ONE) };
@@ -1681,6 +1999,178 @@ mod unix {
         said.red
     }
 
+    /// One of the two in [`asks`].
+    #[cfg(target_os = "linux")]
+    struct Asker {
+        guest: Guest,
+        node: Station,
+        /// The channel its radio is on, and what came to it: each packet's kind and number.
+        channel: u8,
+        came: Vec<(u8, u16)>,
+        unheard: u32,
+        gone: bool,
+    }
+
+    /// The kinds of packets in [`asks`], in their second byte.
+    #[cfg(target_os = "linux")]
+    const OFFERS: u8 = 1;
+    #[cfg(target_os = "linux")]
+    const ASKED: u8 = 2;
+    #[cfg(target_os = "linux")]
+    const ANSWERED: u8 = 3;
+
+    #[cfg(target_os = "linux")]
+    impl Asker {
+        fn turn(&mut self, now: &impl Fn() -> u64) {
+            while let Ok(report) = self.guest.hear(Duration::from_micros(200)) {
+                match report {
+                    Some(Report::Heard {
+                        ago,
+                        exact,
+                        signal,
+                        bytes,
+                    }) => {
+                        let at = now().saturating_sub(ago.into());
+                        self.node.end.heard(&bytes, at, exact, signal);
+                    }
+                    Some(Report::Sent { number, heard }) => {
+                        self.unheard += u32::from(!heard);
+                        self.node.end.sent(number, heard, now());
+                    }
+                    Some(Report::Moved(served)) => {
+                        self.channel = served.channel;
+                        self.node.end.serve(served);
+                    }
+                    Some(_) => self.gone = true,
+                    None => break,
+                }
+            }
+            for (_, packet) in self.node.turn(now()) {
+                self.came
+                    .push((packet[1], u16::from_le_bytes([packet[2], packet[3]])));
+            }
+            while let Some(send) = self.node.end.next_frame(now()) {
+                self.guest.say(&Order::Send {
+                    number: send.number,
+                    one: send.one.is_some(),
+                    bytes: send.bytes,
+                });
+            }
+        }
+    }
+
+    /// Two guests whose macOS offers a file, thinks for a while, and answers: an offer of 40 packets each
+    /// way in half a second, nothing for each of the waits, and then one packet that is sent again as
+    /// QUIC does, after 0.8 s and twice as long each time, until its answer is there. Every other round the
+    /// question begins as the offer does, with nothing before it for the wait.
+    #[cfg(target_os = "linux")]
+    fn asks(sockets: [&str; 2], seconds: u64, waits: &[u64]) -> u32 {
+        let start = Instant::now();
+        let now = || u64::try_from(start.elapsed().as_micros()).unwrap();
+        let wall = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let mut both = [(ONE, 500, sockets[0]), (TWO, 600, sockets[1])].map(|(a, metric, at)| {
+            let mut guest = Guest::at(at);
+            let mut joined = guest.join_and_move(a);
+            // The card may just be tried, or the way to it may open a while after the connection is there.
+            while !matches!(joined, Some(Report::Joined(_))) && now() < 90_000_000 {
+                std::thread::sleep(Duration::from_secs(1));
+                guest = Guest::at(at);
+                joined = guest.join_and_move(a);
+            }
+            println!("TRY joined: {joined:?}");
+            let Some(Report::Joined(served)) = joined else {
+                panic!("no radio")
+            };
+            Asker {
+                guest,
+                node: Station::new(a, "node", metric, served, now()),
+                channel: served.channel,
+                came: Vec::new(),
+                unheard: 0,
+                gone: false,
+            }
+        });
+        let to = [TWO, ONE];
+        let turn = |both: &mut [Asker; 2], until: u64| {
+            while now() < until {
+                both.iter_mut().for_each(|b| b.turn(&now));
+            }
+        };
+        let until = now() + Station::AGREED + 2_000_000;
+        turn(&mut both, until);
+        let (mut slow, mut number) = (0, 0_u16);
+        for (round, wait) in waits.iter().cycle().enumerate() {
+            if now() > seconds * 1_000_000 || both.iter().any(|b| b.gone) {
+                break;
+            }
+            let asks = round / waits.len() % 2;
+            let began = wall().as_secs_f64();
+            for k in 0..20 {
+                for n in 0..2 {
+                    let took = both[n]
+                        .node
+                        .end
+                        .packet(to[n], &numbered(OFFERS, k, 300), now());
+                    assert!(took.is_ok());
+                }
+                let until = now() + 25_000;
+                turn(&mut both, until);
+            }
+            let offers = both.each_ref().map(|b| b.came.len());
+            both.iter_mut().for_each(|b| b.came.clear());
+            let until = now() + wait * 1_000_000;
+            turn(&mut both, until);
+            let before = both.each_ref().map(|b| (b.channel, b.unheard));
+            number += 1;
+            let (asked, mut tries, mut next, mut got) = (now(), 0, 0, None);
+            let at = wall().as_secs_f64();
+            let mut answered = 0;
+            while now() < asked + 30_000_000 && got.is_none() {
+                if now() >= asked + next {
+                    let _ =
+                        both[asks]
+                            .node
+                            .end
+                            .packet(to[asks], &numbered(ASKED, number, 600), now());
+                    tries += 1;
+                    next = next * 2 + 800_000;
+                }
+                both.iter_mut().for_each(|b| b.turn(&now));
+                let questions = both[1 - asks]
+                    .came
+                    .iter()
+                    .filter(|c| **c == (ASKED, number));
+                while answered < questions.clone().count() {
+                    answered += 1;
+                    let _ = both[1 - asks].node.end.packet(
+                        to[1 - asks],
+                        &numbered(ANSWERED, number, 600),
+                        now(),
+                    );
+                }
+                if both[asks].came.contains(&(ANSWERED, number)) {
+                    got = Some((now() - asked) / 1000);
+                }
+            }
+            let after = both.each_ref().map(|b| (b.channel, b.unheard));
+            slow += u32::from(got.is_none_or(|ms| ms > 1500));
+            println!(
+                "TRY round {round}: offer at {began:.3}, of 20 came {offers:?}, {wait} s of nothing, {} asks at {at:.3}: answered after \
+                 {got:?} ms, {tries} times asked, {answered} came; channels and frames not heard before \
+                 {before:?} and after {after:?}; left out {:?}",
+                ["one", "two"][asks],
+                both.each_ref().map(|b| (
+                    b.node.end.counts().late,
+                    b.node.end.counts().unheard,
+                    b.node.end.counts().strangers,
+                    b.node.end.counts().time
+                )),
+            );
+        }
+        println!("TRY slower than 1.5 s: {slow}");
+        slow
+    }
+
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let red = match args.first().map(String::as_str) {
@@ -1707,6 +2197,12 @@ mod unix {
                 args.get(4).map(|c| c.parse().expect("a channel")),
             ),
             #[cfg(target_os = "linux")]
+            Some("looks") if matches!(args.len(), 3 | 4) => crate::moves::looks(
+                &args[1],
+                args[2].parse().expect("a card"),
+                args.get(3).map(|c| c.parse().expect("a channel")),
+            ),
+            #[cfg(target_os = "linux")]
             Some("file") if args.len() == 5 => crate::moves::file(
                 &args[1],
                 args[2].parse().expect("a card"),
@@ -1719,6 +2215,11 @@ mod unix {
                 args[3].parse().expect("an address"),
                 args[4].parse().expect("an address"),
             ),
+            #[cfg(target_os = "linux")]
+            Some("asks") if args.len() >= 5 => {
+                let waits: Vec<u64> = args[4..].iter().map(|w| w.parse().unwrap()).collect();
+                asks([&args[1], &args[2]], args[3].parse().unwrap(), &waits)
+            }
             Some("hold") => {
                 let mut guest = Guest::at(&args[1]);
                 let mut ask = || match args.get(2).map(String::as_str) {
@@ -1727,10 +2228,10 @@ mod unix {
                     Some("moves") => guest.join_on(ONE, Channels::ALL.and_moves()),
                     Some(_) => guest.join_on(ONE, Channels::C44),
                 };
-                // The card may just be asked whether it still works.
+                // The card may just be tried, which it is again after a fault.
                 let start = Instant::now();
                 let mut answer = ask();
-                while answer == Some(Report::Busy) && start.elapsed() < Duration::from_secs(8) {
+                while answer == Some(Report::Busy) && start.elapsed() < Duration::from_secs(12) {
                     std::thread::sleep(Duration::from_millis(200));
                     answer = ask();
                 }
@@ -1769,6 +2270,7 @@ mod unix {
                      flood SOCKET SOCKET | as SOCKET ADDRESS | \
                      reach SOCKET CARD OTHER-CARD HOST-ADDRESS | \
                      moves SOCKET CARD OTHER-CARD [CHANNEL] | \
+                     looks SOCKET OTHER-CARD [44|149] | \
                      file SOCKET OTHER-CARD CHANNEL SECONDS | \
                      beside SOCKET OTHER-SOCKET HOST-ADDRESS PEER-ADDRESS"
                 );

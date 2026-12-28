@@ -30,6 +30,7 @@ Intel runs were made on the Iris Xe of an i9-13900H on iHD. Paths are
 | The HEVC accelerator and `HevcDecoder` | `src/vaapi/va/hevc.rs` |
 | The AV1 accelerator and `Av1Decoder`, for VideoToolbox's decoders alone ([devices.md](devices.md), "AV1 on arm64 guests") | `src/vaapi/va/av1.rs`, its binding `src/vaapi/va/ffi/av1.rs` |
 | NV12 and P010 surface pools, a frame on one, and the ways back into caller planes | `src/vaapi/va/surface.rs`, `src/vaapi/va/frame.rs`, `src/vaapi/va/readback.rs`, `src/vaapi/va/host_memory.rs` |
+| Whether the driver decodes HEVC Main 10 right at every size, checked on it | `src/vaapi/va/main10_check.rs` |
 | What the driver's video processing writes into an imported surface, tried at each display's open ("The import check") | `src/vaapi/va/import_check.rs` |
 | A frame written in place into a caller's pages ("Zero copy"), and the wait for a run's writes outside the driver's lock | `src/vaapi/va/zero_copy.rs`, `src/vaapi/va/fence.rs` |
 | The bounded waits ("Waiting for the GPU"), and their tests on a held GPU | `src/vaapi/va/wait.rs`, `src/vaapi/va/wait/`, `src/vaapi/va/spin.rs` |
@@ -512,8 +513,8 @@ answers for the device (`rt_platform::HostGpu`). The arm
      decodes into targets passed a codec, or the import check a format) and
      this picture was not decoded there: its codec and format failed the
      check, as HEVC Main 10 into P010 does on an RX 550's radeonsi (the
-     check's stream decodes wrong there from its second picture, into the
-     driver's own surfaces too), and every kind does on iHD, whose decodes
+     driver decodes Main 10 of the check's size wrong, and the decoder
+     refuses it: [bugs.md](bugs.md), U45), and every kind does on iHD, whose decodes
      write their render target Y-tiled ([bugs.md](bugs.md), U30), or its planes do not lie as a target's
      must. iHD's run writes a cache's surface, whose luma plane lies at its
      memory's first byte and its chroma plane whole rows after it, a
@@ -618,8 +619,8 @@ answers for the device (`rt_platform::HostGpu`). The arm
   ([bugs.md](bugs.md), D38).
 - **Surfaces.** A picture holds its decode surface until it lands, and
   the session holds no more pictures unlanded than the decoder's spare
-  frames (`SPARE_FRAMES`, 30: half a second at 60 a second), nor than
-  384 MiB of them past two. The pictures past the first wait so only while
+  frames (`SPARE_FRAMES`, 96: 1.6 s at 60 a second), nor than 384 MiB of
+  them past two (32 of 4K at 8 bits). The pictures past the first wait so only while
   the GPU is busy with other work, as their copies into their caches are
   the GPU's. The decoder's pool makes a surface only for
   a picture decoded into one of its own ("Surfaces and readback"): a
@@ -807,11 +808,14 @@ one queue 25.4 to 27.4 pictures a second alone, 53.2 to 56.1 in all two
 at once and 113.6 to 116.0 four at once, against 22.9 to 26.9, 49.7 to
 52.2 and 101.8 to 111.9 with a queue each, 2 runs of each, alternated.
 
-**On Windows a teardown waits for the display's other contexts**
+**On Windows a teardown waits for the process's other contexts**
 (`Display::release_teardown`): the destroy of a context, of a config or
-of a pool's surfaces, asked for while a context lives on the display (for
-a context's, another context), is held, and made once the last live
-context's end is asked for, in the order asked. **Measured** on the UHD
+of a pool's surfaces, and a display's `vaTerminate`, asked for while a
+context lives on any display of the process (for a context's, another
+context), is held, and made once the last live context's end is asked
+for, in the order asked. The displays count together because Direct3D 12
+makes one device a process and adapter, so they share one instance of its
+video driver. **Measured** on the UHD
 Graphics 630 (vaon12 of Mesa 26.2.7 over Intel's Direct3D 12 video
 driver, 2026-11-17), two threads each decoding a 4K H.264 stream of 240
 pictures on one display, their decoders let go round after round or kept
@@ -847,6 +851,34 @@ with every destroy held (jobs 61878 and 61926). The full-pace test of
 `src/vaapi/va/teardown.rs` runs that shape. A destroy held keeps its
 memory until it is made, which the next paragraph bounds; the log says
 once a process that one was held.
+
+**One order for the process, on Windows** (`src/driver_order.rs`): the
+displays also take turns, with each other and with the encoders of
+sessions. A display's open and its
+`vaTerminate`, the making and the ending of a context with what is its
+own, a context's first picture (at which the driver makes the decoder or
+the encoder), the whole check of HEVC Main 10, and the making and the
+ending of an H.264 encoder through Media Foundation each hold the
+process's one turn; the other pictures hold none. A context's making
+also waits for the teardowns of other displays that were asked for
+before it was counted. A turn is waited for 10 s at most, as a call may
+hang in the driver: the log then names what holds it, a session goes on
+without its turn, and the check declines the sizes it is for. That wait
+is none of a frame's 5 s ("Past the deadline", below): neither on the
+frame's own thread, nor where the frame's calls wait on the display's
+call thread behind a teardown that waits for its turn there
+(`Calls::due`). The trials
+of the driver's encoders are in processes of their own and take no turn
+here ([devices.md](devices.md), "H.264 through Media Foundation").
+**Measured** on the UHD Graphics 630 (`igd12dxva64.dll` 31.0.101.2145,
+Mesa 26.3.2, 2026-12-26): without the order, 2 processes that made
+device after device ended in an access violation in that driver as a
+later device's open made the context it asks the driver's filters
+through, one beside other tests, the other 1 of 11 processes of 12 opens
+each. None of 28 processes of one open did. With it, an open took as
+long as before (a median of 388 ms for 392), an encoder's making held
+the turn 143 ms at the mean and 0.9 s at most beside other jobs, and no
+call waited over 0.21 s for its turn.
 
 **A decoder's context is kept for a decoder of its shape**
 (`Context::new_decoder`, `Display::context_let_go`): on Windows a
@@ -890,22 +922,37 @@ no context is kept.
 as long as its VA-API video lives (`Display::cache_decoders`): while it
 does, the contexts kept when no context lives stay too, an idle epoch, for
 the next session of their shape, so that sessions one after another, as a
-guest's thumbnails and probes come, make no context, config or surfaces
-each. An epoch holds at most 16 contexts and at most 64 MiB of their
-charge (`src/vaapi/va/held.rs`, `idle_charge`): each context's pool's
-surfaces at their format's bits a pixel, and the context's own
-allocations at 34,905,201 bytes for 3840x2160 coded pixels, the growth of
-DXGI's local count measured above for each context kept with its surfaces
-and config destroyed, scaled by its coded pixels. The charge is an
-estimate of what the driver holds, not a bound of the GPU's memory. A
-teardown held has no charge, so an epoch that holds one is made as soon
-as no context lives. Past either bound, or once the last cache goes with
-no context living, the whole epoch is made at once in the order it was
-let go: making part of it would destroy a context while others are kept,
-which the rule above keeps whole. The cache drops before the device's
-display, so the configs and pools kept let go of the display with it, and
-no thread of its own keeps anything. A session that takes a context back
-counts it, and the cache's end logs the count.
+guest's videos, thumbnails and probes come, make no context, config or
+surfaces each. That saves memory too: vaon12 leaves the heap of every
+decoder it makes until the process ends ([bugs.md](bugs.md), U31), and a
+decoder taken back makes none. The whole epoch is made at once, in the
+order it was let go (`src/vaapi/va/held.rs`, `lifecycle.rs`):
+- once it is 10 s old, counted from the last context let go, or within a
+  second of Windows saying that little memory is left
+  (`LowMemoryResourceNotification`), by a thread of the cache's;
+- past 320 MiB of its contexts' charge (`idle_charge`): each context's
+  pool's surfaces at their format's bits a pixel, and the context's own
+  allocations at 34,905,201 bytes for 3840x2160 coded pixels, the growth
+  of DXGI's local count measured above for each context kept with its
+  surfaces and config destroyed, scaled by its coded pixels. A 4K
+  decoder of ten bits fits with 12 surfaces of its own, where a guest's
+  videos had decoders of 5 to 7. The charge is an estimate of
+  what the driver holds, not a bound of the GPU's memory;
+- before a context of another shape is made, where it holds more than
+  128 MiB of charge: beside a live context nothing may be destroyed, so
+  what is kept then stays for as long as the new video plays;
+- once it holds a teardown, which has no charge;
+- once a display's last cache goes and a context of the display's is kept.
+
+Making part of it would destroy a context while others are kept, which
+the rule above keeps whole. The cache drops before the device's display,
+so the configs and pools kept let go of the display with it. A session
+that takes a context back counts it, and the cache's end logs the count.
+**Measured** on the UHD Graphics 630 (2026-12-28), 100 videos in a guest's
+Safari, 60 in one size and 40 each in a size of its own, half H.264 and
+half HEVC Main 10, with at most 64 MiB kept beside a video of another
+size, half of the bound there is now: 203 sessions made 53 decoders and
+took one back 150 times.
 
 Each context is counted live before the driver is asked to make it, and
 the count is taken back where the driver fails (`src/vaapi/va/lifecycle.rs`).
@@ -917,7 +964,8 @@ neither held, so no context is being made while an epoch, found with none
 living, is made; and the releases queued on the call thread before it are
 made before `Display::call` enters `vaCreateContext`. The teardowns made
 under the lifecycle gate are queued on the call thread or made inline,
-neither waiting for the display's gate (`Display::release`), and the
+neither waiting for the display's gate nor for a turn
+(`Calls::release_in_turn`), and the
 configs and pools they drop ask their own teardowns under the same
 lifecycle gate on the same thread. The call thread may take the lifecycle
 gate inside the display's gate, where a late answer it holds is the last
@@ -965,6 +1013,20 @@ pool's work, the decoder makes another context and pool at the stream's
 next picture that may start afresh, as NVDEC's does ([nvidia.md](nvidia.md),
 "Waiting for the GPU"), and an encoder another session at its next frame,
 which is an IDR picture (`Accelerator::renew`, `src/codec/encode/encoder.rs`).
+
+**A reset of the GPU** ends a process that decodes on radeonsi up to Mesa
+26.3. From 27.0 on the driver is to answer it, by what its development branch
+does (read from code on 2026-12-27, not measured): the picture whose
+`vaEndPicture` meets the reset fails with `VA_STATUS_ERROR_INVALID_CONTEXT`,
+and so does each later call on any context the display had. Those are lost
+together, whichever session met the reset (`src/vaapi/va/losses.rs`): each
+picture of theirs not yet read fails, as `vaSyncSurface2` answers success for
+one the driver never decoded, and each session opens anew at its next picture
+that may start afresh, or an encoder at its next frame. Where the driver makes
+no new context either, that picture fails as it does on a host whose driver
+makes none, and the pictures after it try again. A picture waited for between
+the reset and the `vaEndPicture` that finds it can't be told from a decoded
+one.
 
 **What the waits answer**, measured on the RX 7900 XTX and the Radeon 780M
 (radeonsi, Mesa 26.2.4, libva 2.24.1, 2026-10-25), the questions asked
@@ -1066,10 +1128,14 @@ by radeonsi; a driver that reads them is their hardware test.
   to be decoded into one of its own and none is free, and lends the one
   freed last first. So it holds as many surfaces as were in use at once:
   the DPB's references, the picture being decoded and the frames the
-  caller holds. A session whose every picture is decoded into a target
-  makes none.
+  caller holds. Where more than 16 are free it lets one go at each picture
+  (`KEPT_FREE`), so those a busy GPU held are given back while the stream
+  plays on; a steady stream, whose key frames free 16 references at most,
+  makes and destroys none. On Windows a pool keeps every surface it made
+  until its session ends. A session whose every picture is decoded into a
+  target makes none.
 - A `Frame` holds its surface until it is dropped. A caller that holds
-  frames makes the pool grow, up to 48 surfaces, then `OutOfSurfaces`.
+  frames makes the pool grow, up to 114 surfaces, then `OutOfSurfaces`.
 - Surfaces made after the context are decoded into fine: main-720p
   matched with the caller holding 24 frames. **Read from code** (Mesa
   26.2.4, `frontends/va/context.c`): `vlVaCreateContext` reads no render
@@ -1345,6 +1411,11 @@ anything reaches the GPU:
 - luma and chroma of different depths, and the screen content extensions
   (`sps_scc_extension_flag` and the PPS's).
 
+With `Error::Unsupported`, as the SPS is taken: a Main 10 stream whose width
+and height, each rounded up to 16, are both odd multiples of 16, on a driver
+that a check at the display's first ask found to decode such a stream wrong
+(`src/vaapi/va/main10_check.rs`; radeonsi's on UVD, [bugs.md](bugs.md), U45).
+
 The codec module decodes the range extensions' streams it takes with their tools: the
 SPS's nine range extension flags and the PPS's transform skip size,
 cross-component prediction, chroma QP offset lists and SAO offset scales,
@@ -1514,6 +1585,8 @@ is the `vaapi` module's.
 | libva's encode binding, checked against the headers | `src/vaapi/va/ffi/encode.rs` |
 | The driver's encoder attributes | `src/vaapi/va/encoder/caps.rs` |
 | The VA accelerator: config, context, surfaces, buffers, coded buffer | `src/vaapi/va/encoder/accelerator.rs`, `params.rs`, `surfaces.rs` |
+| Whose QP the driver codes an HEVC P picture at, checked on it | `src/vaapi/va/encoder/picture_qp.rs` |
+| What a check of the driver answered, kept for its display | `src/vaapi/va/learned.rs` |
 | `VideoEncoder` | `src/vaapi/va/encoder.rs` |
 | The checks' tool | `examples/vaapi-encode/` |
 
@@ -1613,6 +1686,11 @@ picture: the first sample carries the record it belongs with, and
   buffer of one second at the peak. The bitrate, the frame rate and the
   key-frame interval change mid-stream from the next picture; the mode
   does not.
+- **An HEVC P picture's own QP** reaches radeonsi's encoder on UVD, which codes
+  each picture at the last key frame's, only where the picture is rendered as
+  an I picture first (bugs.md, U44). Whether a driver needs that is checked on
+  it, once a display, as its first HEVC encoder is made
+  (`src/vaapi/va/encoder/picture_qp.rs`).
 - **The quality level**, 1 the best of the range `VAConfigAttribEncQualityRange`
   lists where that is VA's scale of up to 7, as iHD's is (**measured**, Iris Xe,
   iHD 26.3.5, 2026-12-24), and one of radeonsi's 32, which are in no order

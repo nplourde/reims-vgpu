@@ -85,6 +85,8 @@ pub(crate) use super::ui::no_screens;
 use crate::beyond::Hold;
 use crate::close::{self, Answer};
 use crate::geometry::{Lead, Rect, Shape};
+#[cfg(target_os = "windows")]
+use crate::grab::ProgramKey;
 use crate::grab::{self, KeyboardChange};
 use crate::handle::Window;
 use crate::screens;
@@ -161,11 +163,83 @@ pub(crate) struct State {
 /// while a close's question shows, which lifted them as it opened.
 #[cfg(target_os = "windows")]
 pub(crate) fn modal_loop_started(hwnd: *mut std::ffi::c_void) {
+    with_window(hwnd, |shell| shell.input.modal_loop_started());
+}
+
+/// Does `f` with the open window whose handle is `hwnd`, and sends what its input then has for the
+/// host: `None` where there is none, or the windows are in use on this thread.
+#[cfg(target_os = "windows")]
+fn with_window<R>(hwnd: *mut std::ffi::c_void, mut f: impl FnMut(&mut Shell) -> R) -> Option<R> {
+    let mut done = None;
     shell::try_each_open_mut(|shell| {
         // SAFETY: SDL's window, open, on the UI thread, which made it.
         if !shell.closed && unsafe { super::super::windows::handle_of(shell.sdl) } == hwnd {
-            shell.input.modal_loop_started();
+            done = Some(f(shell));
             shell.flush();
+        }
+    });
+    done
+}
+
+/// A gesture begins on the host's touchpad with the pointer at `point` of the window whose handle is
+/// `hwnd` (`super::super::windows::touchpad`): whether the window takes it
+/// ([`input::Input::gesture_begins`]). The guest then has its pointer there first.
+#[cfg(target_os = "windows")]
+pub(crate) fn gesture_begins(hwnd: *mut std::ffi::c_void, point: (f32, f32)) -> bool {
+    with_window(hwnd, |shell| {
+        let at = at(shell, point);
+        shell.input.gesture_begins(&at)
+    })
+    .unwrap_or(false)
+}
+
+/// A gesture of the shell's begins for that window: whether it takes it
+/// ([`input::Input::shell_gesture_begins`]).
+#[cfg(target_os = "windows")]
+pub(crate) fn shell_gesture_begins(hwnd: *mut std::ffi::c_void) -> bool {
+    with_window(hwnd, |shell| shell.input.shell_gesture_begins()).unwrap_or(false)
+}
+
+/// The fingers of the gesture that window took are at `fingers` ([`input::Input::fingers`]): how long
+/// the guest coasts on where they lifted, in ms.
+#[cfg(target_os = "windows")]
+pub(crate) fn fingers(
+    hwnd: *mut std::ffi::c_void,
+    fingers: &[crate::touch::Finger],
+    pad: (i32, i32),
+    time_us: u32,
+) -> Option<u32> {
+    with_window(hwnd, |shell| shell.input.fingers(fingers, pad, time_us)).flatten()
+}
+
+/// A finger touched the host's touchpad as the guest coasted from a gesture that window took (`on`),
+/// or lifts from the guest's again ([`input::Input::rests`]).
+#[cfg(target_os = "windows")]
+pub(crate) fn rests(hwnd: *mut std::ffi::c_void, on: bool) {
+    with_window(hwnd, |shell| shell.input.rests(on));
+}
+
+/// The gesture that window took is Windows' no more, before its fingers lifted.
+#[cfg(target_os = "windows")]
+pub(crate) fn gesture_ends(hwnd: *mut std::ffi::c_void) {
+    with_window(hwnd, |shell| shell.input.lift_fingers());
+}
+
+/// A key a program made this way came for the window whose handle is `hwnd`
+/// (`super::super::windows`, "Which window gets a key"): logged at info the first time since the
+/// window gained the keyboard, naming no key (`crate::grab::keyboard_line`).
+#[cfg(target_os = "windows")]
+pub(crate) fn program_key(hwnd: *mut std::ffi::c_void, key: ProgramKey) {
+    shell::try_each_open_mut(|shell| {
+        // SAFETY: SDL's window, open, on the UI thread, which made it.
+        let its = !shell.closed && unsafe { super::super::windows::handle_of(shell.sdl) } == hwnd;
+        if its && shell.input.program_key(key) {
+            let (id, title) = (shell.window.id(), shell.window.title());
+            let change = KeyboardChange::Program(key);
+            log::info!(
+                "{}",
+                grab::keyboard_line(id, title, crate::native::now(), change)
+            );
         }
     });
 }
@@ -219,7 +293,7 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, taken: &[Frame]) -> O
 
 /// [`open`], the window made for what `surface` says its surface is: Vulkan's, or in a test that
 /// draws nothing none.
-pub(super) fn open_for(
+pub(in crate::native) fn open_for(
     window: &Arc<Window>,
     borderless: bool,
     taken: &[Frame],
@@ -293,16 +367,19 @@ pub(super) fn open_for(
     window.surface().set_visible(true);
     log::debug!("window {:?} on screen {}", window.title(), display.0);
     let callbacks = window.callbacks();
+    let input = Input::with_links(
+        callbacks
+            .as_ref()
+            .and_then(|callbacks| callbacks.beyond.clone()),
+        callbacks.and_then(|callbacks| callbacks.motion),
+    )
+    .staying_away_after_drops(!warps);
+    #[cfg(target_os = "windows")]
+    let input = input.with_touchpad(super::super::windows::touchpad_is_there());
     Some(Opened {
         sdl,
         asked: size,
-        input: Input::with_links(
-            callbacks
-                .as_ref()
-                .and_then(|callbacks| callbacks.beyond.clone()),
-            callbacks.and_then(|callbacks| callbacks.motion),
-        )
-        .staying_away_after_drops(!warps),
+        input,
         state: State {
             #[cfg(target_os = "linux")]
             question: None,
@@ -325,7 +402,8 @@ pub(super) fn open_for(
 /// Makes SDL's window titled `title` (`c_title`, the string SDL takes), its content `size` in
 /// SDL's sizes, with `flags`; on Windows on screen `display` from the start (`make_on`), and
 /// with the host's input method off before it can show
-/// (`super::super::windows::input_method_off`). Null where SDL refuses.
+/// (`super::super::windows::input_method_off`), and given the touchpad's gestures
+/// (`super::super::windows::touchpad`). Null where SDL refuses.
 ///
 /// # Safety
 ///
@@ -348,7 +426,9 @@ pub(crate) unsafe fn create_window(
         // SAFETY: the window just made, on this thread, which made it.
         unsafe {
             super::super::windows::input_method_off(sdl, title);
-            super::super::windows::hold_session(super::super::windows::handle_of(sdl));
+            let hwnd = super::super::windows::handle_of(sdl);
+            super::super::windows::hold_session(hwnd);
+            super::super::windows::take_gestures(hwnd);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -525,6 +605,15 @@ fn system_sized(sdl: *mut SDL_Window) -> bool {
 fn buttons_held() -> bool {
     // SAFETY: SDL's video runs on this thread; the position is not asked for.
     unsafe { SDL_GetGlobalMouseState(std::ptr::null_mut(), std::ptr::null_mut()) }.0 != 0
+}
+
+/// Whether the person's left button is held, as the X server has it: its own buttons, which a drag
+/// of the host's leaves readable, and not the presses SDL saw.
+#[cfg(target_os = "linux")]
+pub(crate) fn left_button_held() -> bool {
+    // SAFETY: SDL's video runs on this thread; the position is not asked for.
+    let held = unsafe { SDL_GetGlobalMouseState(std::ptr::null_mut(), std::ptr::null_mut()) };
+    (held & SDL_BUTTON_LMASK).0 != 0
 }
 
 /// Whether a window waits for the person's drag to end before it takes whole steps ([`settle`]).
@@ -757,13 +846,19 @@ fn pointer_point(point: (f32, f32), pixels: Pixels, image: Rect) -> (f64, f64) {
     )
 }
 
+/// Whether `shell`'s SDL window is an X11 window (SDL's driver is X11/XWayland, not Wayland).
+#[cfg(target_os = "linux")]
+pub(crate) fn on_x11(shell: &Shell) -> bool {
+    shell.os.x11
+}
+
 /// The pointer `client` (a window client pixel) over `shell`'s image, normalized as a drop's
 /// point is: `(norm_x, norm_y, in_image)`.
 #[cfg_attr(
-    not(target_os = "windows"),
+    not(any(target_os = "windows", target_os = "linux")),
     allow(
         dead_code,
-        reason = "only Windows' own OLE drop target reports live drag points so far"
+        reason = "only the drop targets of Windows and of an X server's windows read it"
     )
 )]
 pub(crate) fn drag_point(shell: &Shell, client: (f64, f64)) -> (f64, f64, bool) {
@@ -775,22 +870,47 @@ pub(crate) fn drag_point(shell: &Shell, client: (f64, f64)) -> (f64, f64, bool) 
     crate::geometry::normalized(point, &shell.layout.image)
 }
 
-/// Registers the window's own live host-drag target where the OS has one (Windows), after its
-/// SDL window is open and laid out.
+/// Registers the window's own live host-drag target where the OS has one (Windows' OLE, Linux
+/// X11's XDND, Linux Wayland's `wl_data_device`), after its SDL window is open and laid out.
 pub(crate) fn drag_in_install(shell: &Shell) {
     #[cfg(target_os = "windows")]
     // SAFETY: the window is SDL's, on this thread.
     super::super::windows::drop_target_install(shell.sdl, shell.window.id());
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    if shell.os.x11 {
+        // SAFETY: the window is SDL's, on this thread.
+        unsafe {
+            super::super::linux::x11_dnd_install(shell.sdl, shell.window.id());
+        }
+    } else {
+        // SAFETY: the window is SDL's, on this thread.
+        unsafe {
+            super::super::linux::wayland_dnd_install(shell.sdl, shell.window.id());
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = shell;
 }
 
-/// Revokes the window's own live host-drag target before the window goes.
+/// Revokes the window's own live host-drag target before the window goes (X11's XDND or
+/// Wayland's `wl_data_device`).
 pub(crate) fn drag_in_remove(shell: &Shell) {
     #[cfg(target_os = "windows")]
     // SAFETY: the window is SDL's, still alive, on this thread.
     super::super::windows::drop_target_remove(shell.sdl);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    if shell.os.x11 {
+        // SAFETY: the window is SDL's, still alive, on this thread.
+        unsafe {
+            super::super::linux::x11_dnd_remove(shell.sdl);
+        }
+    } else {
+        // SAFETY: the window is SDL's, still alive, on this thread.
+        unsafe {
+            super::super::linux::wayland_dnd_remove(shell.sdl);
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = shell;
 }
 
@@ -953,6 +1073,28 @@ pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bo
                 fingers: fingers_scrolled(),
             };
             shell.input.wheel(wheel, &at);
+            false
+        }
+        #[cfg(target_os = "linux")]
+        k if (SDL_EVENT_PINCH_BEGIN.0..=SDL_EVENT_PINCH_END.0).contains(&k) => {
+            // SAFETY: a pinch's event.
+            let pinch = unsafe { event.pinch };
+            // SDL's nanoseconds; 0 would say none.
+            let time_us = ((pinch.timestamp / 1000) as u32).max(1);
+            if k == SDL_EVENT_PINCH_BEGIN.0 {
+                let (mut x, mut y) = (0.0, 0.0);
+                // SAFETY: two values to fill, on the thread SDL's video runs on.
+                unsafe { SDL_GetMouseState(&mut x, &mut y) };
+                let at = at(shell, (x, y));
+                shell.input.pinch_begins(&at, time_us);
+            } else if k == SDL_EVENT_PINCH_UPDATE.0 {
+                // SDL's header calls it the change since the last event; it passes on what Wayland
+                // and the X server give, the change since the pinch began (SDL 3.4.22's
+                // `handle_pinch_update` and `X11_HandleXinput2Event`).
+                shell.input.pinched(f64::from(pinch.scale), time_us);
+            } else {
+                shell.input.lift_fingers();
+            }
             false
         }
         k if k == SDL_EVENT_KEY_DOWN.0 || k == SDL_EVENT_KEY_UP.0 => {
@@ -1210,6 +1352,19 @@ pub(crate) fn keys_follow(shell: &Shell) {
     let close = close_on_alt_f4(shell.input.holds_keyboard());
     // SAFETY: both are NUL-terminated strings SDL copies.
     unsafe { SDL_SetHint(c"SDL_WINDOWS_CLOSE_ON_ALT_F4".as_ptr(), close.as_ptr()) };
+}
+
+/// Windows gives the window the touchpad's gestures its shell acts on while the guest gets them
+/// ([`input::Input::takes_shell_gestures`]), and keeps them from there on, where fingers still on the
+/// guest's trackpad lift.
+#[cfg(target_os = "windows")]
+pub(crate) fn gestures_follow(shell: &mut Shell) {
+    let takes = shell.input.takes_shell_gestures();
+    // SAFETY: SDL's window, open, on the UI thread, which made it.
+    let hwnd = unsafe { super::super::windows::handle_of(shell.sdl) };
+    if super::super::windows::take_shell_gestures(hwnd, takes) && !takes {
+        shell.input.lift_fingers();
+    }
 }
 
 /// What asking for the keyboard grab (`wanted`) or letting it go left: whether SDL then holds it

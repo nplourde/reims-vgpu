@@ -24,6 +24,25 @@
 //!   3.4.22's code, `WIN_GrabKeyboard`). No hook sees Win+L or Ctrl+Alt+Del: they stay
 //!   Windows' own. Windows calls the hook on that thread, so it is answered
 //!   between the thread's events and jobs.
+//! - **Which window gets a key.** A letter, a digit or any other key but the hook's own reaches the
+//!   guest as the key message Windows posts to one window, the one in front: SDL reads no raw
+//!   input of a keyboard unless asked (`SDL_WINDOWS_RAW_KEYBOARD`), its hook passes such a key on
+//!   untouched, and a key that comes while SDL has none of the windows in front is no window's
+//!   and goes nowhere (read from SDL 3.4.22's code, `WIN_KeyboardHookProc`, `WIN_WindowProc` and
+//!   `SDL_SendKeyboardKeyInternal`). **Measured** 2026-12-26 on Windows 11 26H2 (potluck job
+//!   141480), two borderless windows made as the library makes them, with the grab, and a window
+//!   of another thread's, one clicked at random 300 times and keys sent after it, before SDL
+//!   heard of the click among them: each key of either kind reached one window, never two. So a
+//!   text that shows in a window here and in another program's was read there by that program
+//!   itself, as by a keyboard hook of its own, which sees each letter whatever window has the
+//!   keyboard. One exception, for the keys the hook takes alone: where this thread answers none of its messages for 300 ms,
+//!   Windows passes such a key on to the shell too, and SDL still sends it; the hook stays (64
+//!   stalls of 400 ms to 2.5 s, the same job).
+//! - **Keys a program makes** ([`program_key`]) are told in the log, once each time a window gains
+//!   the keyboard and naming no key: Windows says of each message whether a keyboard sent it, a
+//!   program made it (`SendInput`), or that it does not know (`GetCurrentInputMessageSource`), its
+//!   answer for a message posted to the window (measured in the same job). A program with UI
+//!   access counts as a keyboard (Microsoft's documentation of `INPUT_MESSAGE_ORIGIN_ID`).
 //! - **The host's input method is off** in every window ([`input_method_off`]): the guest takes
 //!   keys, not text, and an input method (IME) that composes, as Japanese, Chinese and Korean
 //!   ones do, would compose the keys typed in the window and show its own composition over it,
@@ -106,9 +125,12 @@
 //!   only a process with a visible window hold the session's end so: a VM without one ends with
 //!   it. The message is sent, not posted, so SDL's message hook does not get it, and the window's
 //!   procedure is ours in front of SDL's.
+//! - **The touchpad's gestures** go on the guest's trackpad, where Windows tells the window its
+//!   fingers ([`touchpad`]).
 
 pub(super) mod drag;
 pub(crate) mod drop;
+mod touchpad;
 
 /// Registers the window's own OLE drop target for live host drag-in, where the host-drag URL is configured.
 pub(crate) fn drop_target_install(sdl: *mut SDL_Window, window_id: u64) {
@@ -147,20 +169,24 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonCreate;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::Ime::{ImmAssociateContextEx, ImmGetContext, ImmReleaseContext};
+use windows_sys::Win32::UI::Input::{
+    GetCurrentInputMessageSource, IMO_INJECTED, IMO_UNAVAILABLE, INPUT_MESSAGE_ORIGIN_ID,
+    INPUT_MESSAGE_SOURCE,
+};
 use windows_sys::Win32::UI::Shell::TaskbarList;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CallWindowProcW, GWLP_WNDPROC, GetWindowInfo, HCBT_ACTIVATE, HCBT_DESTROYWND,
     IDCANCEL, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND,
     MSG as WinMsg, MessageBoxW, PostMessageW, SetDlgItemTextW, SetWindowLongPtrW,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WINDOWINFO, WM_COMMAND, WM_ENTERMENULOOP,
-    WM_ENTERSIZEMOVE, WM_QUERYENDSESSION, WM_SIZING, WNDPROC,
+    WM_ENTERSIZEMOVE, WM_KEYDOWN, WM_QUERYENDSESSION, WM_SIZING, WM_SYSKEYDOWN, WNDPROC,
 };
 use windows_sys::core::{BOOL, GUID, HRESULT};
 
 use super::sdl_thread::dialog::{self, Ender};
 use crate::close::{self, Answer, Topic};
 use crate::geometry::Shape;
-use crate::grab::HostOs;
+use crate::grab::{HostOs, ProgramKey};
 use crate::screens::screen_rates;
 use crate::sdl::units::{self, Edge, Units};
 
@@ -227,10 +253,11 @@ pub(super) unsafe fn is_arranged(window: *mut SDL_Window) -> bool {
 ///
 /// # Safety
 ///
-/// On the UI thread, which made `window`, a window SDL has open.
+/// `window` is a window SDL has open, for the call: on the UI thread, which made it, or on its
+/// render thread while it holds the window's target (`super::sdl_thread::render`).
 pub(super) unsafe fn handle_of(window: *mut SDL_Window) -> *mut c_void {
-    // SAFETY: SDL's window, on its thread (the caller's promise); the handle lives while SDL's
-    // window does.
+    // SAFETY: SDL's window, open for the call (the caller's promise); the handle lives while SDL's
+    // window does, and SDL locks a window's properties for each read.
     unsafe {
         SDL_GetPointerProperty(
             SDL_GetWindowProperties(window),
@@ -347,13 +374,41 @@ pub(super) unsafe fn hold_session(hwnd: *mut c_void) {
     SDL_PROC.set(unsafe { std::mem::transmute::<isize, WNDPROC>(before) });
 }
 
-/// The window's procedure: no to the end of the session, with the reason, and SDL's for all else.
+/// Has the window whose handle is `hwnd` given the touchpad's gestures ([`touchpad`]), which
+/// [`session_proc`] takes.
+///
+/// # Safety
+///
+/// On the thread that made `hwnd`, a live window or null, whose session's end is held
+/// ([`hold_session`]).
+pub(super) unsafe fn take_gestures(hwnd: *mut c_void) {
+    // SAFETY: the caller's promise.
+    unsafe { touchpad::register(hwnd) };
+}
+
+/// Has Windows give the window whose handle is `hwnd` the touchpad gestures of three fingers and
+/// four its shell acts on (`takes`), or the shell again (`touchpad`'s module doc): whether that
+/// changed.
+pub(super) fn take_shell_gestures(hwnd: *mut c_void, takes: bool) -> bool {
+    touchpad::take_shell_gestures(hwnd, takes)
+}
+
+/// Whether the host has a touchpad whose gestures a window is given ([`touchpad`]).
+pub(super) fn touchpad_is_there() -> bool {
+    touchpad::is_there()
+}
+
+/// The window's procedure: no to the end of the session, with the reason; the touchpad's gestures
+/// for the guest ([`touchpad::handles`]); and SDL's for all else.
 unsafe extern "system" fn session_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if touchpad::handles(hwnd, message, wparam) {
+        return 0;
+    }
     if message != WM_QUERYENDSESSION {
         // SAFETY: the window's procedure before this one, with the message as it came.
         return unsafe { CallWindowProcW(SDL_PROC.get(), hwnd, message, wparam, lparam) };
@@ -396,11 +451,11 @@ pub(super) fn hook_messages() {
     unsafe { SDL_SetWindowsMessageHook(Some(message_hook), null_mut()) };
 }
 
-/// SDL's message hook (the module doc, "Modal loops" and "A shape kept"), on the UI thread: each
-/// message SDL takes from the thread's queue, and each a window gets as a modal loop starts and
-/// while it runs. A loop's start has the window's input lift what it holds, and a drag of a
-/// window that keeps a shape is made whole steps of it ([`shape_drag`]); SDL handles every
-/// message as it would without the hook.
+/// SDL's message hook (the module doc, "Modal loops", "A shape kept" and "Keys a program makes"),
+/// on the UI thread: each message SDL takes from the thread's queue, and each a window gets as a
+/// modal loop starts and while it runs. A loop's start has the window's input lift what it holds,
+/// a drag of a window that keeps a shape is made whole steps of it ([`shape_drag`]), and a key a
+/// program made is told; SDL handles every message as it would without the hook.
 unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool {
     // SAFETY: SDL hands a Win32 MSG, which sdl3-sys leaves opaque without a windows-sys feature
     // of its own (it has none for this windows-sys): windows-sys's is the same C struct.
@@ -414,7 +469,30 @@ unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool
         // SAFETY: a `WM_SIZING` of Windows' sizing loop, whose `lParam` is its rectangle.
         unsafe { shape_drag(msg) };
     }
+    if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+        && let Some(key) = message_origin().and_then(program_key)
+    {
+        super::sdl_thread::sdl::program_key(msg.hwnd, key);
+    }
     true
+}
+
+/// Where Windows says the message this thread handles came from; `None` where the call fails.
+fn message_origin() -> Option<INPUT_MESSAGE_ORIGIN_ID> {
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    // SAFETY: a structure to fill.
+    let told = unsafe { GetCurrentInputMessageSource(&mut source) } != FALSE;
+    told.then_some(source.originId)
+}
+
+/// How a program made the key whose message is of `origin` (the module doc, "Keys a program
+/// makes"); `None` for a keyboard's key, or one of Windows' own.
+fn program_key(origin: INPUT_MESSAGE_ORIGIN_ID) -> Option<ProgramKey> {
+    match origin {
+        IMO_INJECTED => Some(ProgramKey::Made),
+        IMO_UNAVAILABLE => Some(ProgramKey::Posted),
+        _ => None,
+    }
 }
 
 thread_local! {
@@ -888,6 +966,34 @@ mod tests {
         assert!(starts_modal_loop(WM_ENTERMENULOOP));
         for other in [WM_EXITSIZEMOVE, WM_EXITMENULOOP, WM_KEYDOWN, WM_SYSCOMMAND] {
             assert!(!starts_modal_loop(other), "{other:#x}");
+        }
+    }
+
+    /// Windows tells a key's message posted to a window of this thread's, never shown, from a
+    /// keyboard's, as the hook reads it once the message is taken from the queue; a message made by
+    /// `SendInput` is a program's too, and a keyboard's or Windows' own is not
+    #[test]
+    fn a_key_a_program_makes_is_told_from_a_keyboard_s() {
+        use windows_sys::Win32::UI::Input::{IMO_HARDWARE, IMO_SYSTEM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, PM_REMOVE, PeekMessageW};
+        assert_eq!(program_key(IMO_INJECTED), Some(ProgramKey::Made));
+        assert_eq!(program_key(IMO_HARDWARE), None);
+        assert_eq!(program_key(IMO_SYSTEM), None);
+        /// F15's virtual key, which nothing acts on.
+        const F15: WPARAM = 0x7E;
+        let hwnd = hidden_window();
+        // SAFETY: the window made above, on this thread; MSG is plain data, for which all zeroes
+        // is a valid value.
+        unsafe {
+            assert_ne!(PostMessageW(hwnd, WM_KEYDOWN, F15, 1), FALSE);
+            let mut msg: WinMsg = std::mem::zeroed();
+            let taken = PeekMessageW(&mut msg, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
+            assert_ne!(taken, FALSE, "the message posted");
+            assert_eq!(
+                message_origin().and_then(program_key),
+                Some(ProgramKey::Posted)
+            );
+            DestroyWindow(hwnd);
         }
     }
 

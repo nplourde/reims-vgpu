@@ -93,6 +93,16 @@ impl VulkanTarget for Target {
         unsafe { super::super::compositor_device(self.0) }
     }
 
+    /// The handle of SDL's window, none where SDL names none (`super::super::windows::handle_of`).
+    #[cfg(target_os = "windows")]
+    fn native_window(&self) -> Option<*mut std::ffi::c_void> {
+        // SAFETY: the window lives while the render thread holds the target (above). SDL reads a
+        // property of it that it sets before the target is given, as its making of the window's
+        // Vulkan surface on this thread does (`create_surface`).
+        let handle = unsafe { super::super::windows::handle_of(self.0) };
+        (!handle.is_null()).then_some(handle)
+    }
+
     /// The plane over SDL's window's Wayland surface (`super::super::direct_plane`), none on X11:
     /// the presenter that holds it is dropped on the render thread before the window's release is
     /// posted ([`run`]), as its Vulkan surface is.
@@ -101,6 +111,15 @@ impl VulkanTarget for Target {
         // SAFETY: the window lives while the render thread holds the target (above), and longer
         // than the presenter that holds the plane.
         unsafe { super::super::direct_plane(self.0) }
+    }
+
+    /// What the compositor says of the presents over SDL's window's Wayland surface
+    /// (`super::super::present_times`), none on X11; dropped with the presenter that holds it, as
+    /// the plane is.
+    #[cfg(target_os = "linux")]
+    fn present_times(&self) -> Option<Box<dyn crate::PresentTimes>> {
+        // SAFETY: as the plane's.
+        unsafe { super::super::present_times(self.0) }
     }
 }
 

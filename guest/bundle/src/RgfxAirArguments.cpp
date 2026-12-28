@@ -68,6 +68,7 @@ struct RgfxAirCode {
 		std::vector<std::vector<Inst>> blocks;
 		std::map<uint32_t, Scalar> constants; // its own constants that are scalars
 		std::map<uint32_t, uint32_t> casts;   // its own constants that are pointer casts: the pointer
+		std::map<uint32_t, uint32_t> members; // its own that are a member's address: the whole's
 		uint32_t values = 0;                  // one past its last value number
 	};
 	struct Global {
@@ -95,6 +96,7 @@ struct RgfxAirCode {
 	std::vector<Global> globals;
 	std::map<uint32_t, Scalar> constants; // the module's constants that are scalars
 	std::map<uint32_t, uint32_t> casts;   // the module's constants that are pointer casts: the pointer
+	std::map<uint32_t, uint32_t> members; // the module's that are a member's address: the whole's
 	std::vector<std::string> sections;    // by section number, from 1
 	std::vector<Attributes> attributes;   // by attribute list, from 1
 	std::vector<Body> bodies;
@@ -117,9 +119,11 @@ constexpr unsigned kModuleVersion = 1, kModuleSectionName = 5, kModuleGlobalVar 
                    kModuleAliasOld = 9, kModuleAlias = 14, kModuleIfunc = 15;
 // CONSTANTS_BLOCK's records: SETTYPE defines no value; NULL one of zero (an integer's 0 is
 // written so), INTEGER one of a signed VBR; every other record one value.
-// FLOAT one of its bits, CE_CAST one of [opcode, type, value]; an undefined (UNDEF, POISON) or any
+// FLOAT one of its bits, CE_CAST one of [opcode, type, value], CE_GEP and CE_INBOUNDS_GEP one of
+// [(the pointee's type, where the count is odd), (type, value)...], the pointer first; an undefined (UNDEF, POISON) or any
 // other constant is no scalar the code is folded by.
-constexpr unsigned kConstSetType = 1, kConstNull = 2, kConstInteger = 4, kConstFloat = 6, kConstCast = 11;
+constexpr unsigned kConstSetType = 1, kConstNull = 2, kConstInteger = 4, kConstFloat = 6, kConstCast = 11,
+                   kConstGep = 12, kConstInboundsGep = 20;
 // VALUE_SYMTAB_BLOCK's records with a name: [value, chars] and [value, offset, chars].
 constexpr unsigned kVstEntry = 1, kVstFnEntry = 3;
 // TYPE_BLOCK's records: every one defines a type but NUMENTRY and STRUCT_NAME.
@@ -596,7 +600,7 @@ private:
 					constantType_ = r.ops.empty() ? UINT32_MAX : static_cast<uint32_t>(r.ops[0]);
 					return true;
 				}
-				codeConstant(r, body_->body.values, body_->body.constants, body_->body.casts);
+				codeConstant(r, body_->body.values, body_->body.constants, body_->body.casts, body_->body.members);
 				body_->body.values++;
 				return true;
 			}
@@ -610,7 +614,7 @@ private:
 				m_.integers[constantBase_ + constantNext_] = 0;
 			if (m_.code != nullptr)
 				codeConstant(r, static_cast<uint32_t>(constantBase_ + constantNext_), m_.code->constants,
-				             m_.code->casts);
+				             m_.code->casts, m_.code->members);
 			constantNext_++;
 			return true;
 		case kFunctionBlock:
@@ -834,15 +838,22 @@ private:
 
 	// A constant `v` of the module's or a body's, of type constantType_: a scalar where it is an
 	// integer, a zero or a floating-point value; a cast of a pointer (bitcast, addrspacecast)
-	// where it is one. Every other constant is left out: no value the code is folded by.
+	// where it is one; the address of a member of what a pointer points at where it is one. Every
+	// other constant is left out: no value the code is folded by.
 	void codeConstant(const Record &r, uint32_t v, std::map<uint32_t, RgfxAirCode::Scalar> &scalars,
-	                  std::map<uint32_t, uint32_t> &casts)
+	                  std::map<uint32_t, uint32_t> &casts, std::map<uint32_t, uint32_t> &members)
 	{
 		using K = RgfxAirCode::Kind;
 		const RgfxAirCode &c = *m_.code;
 		if (r.code == kConstCast) {
 			if (r.ops.size() >= 3 && (r.ops[0] == kCastBitcast || r.ops[0] == kCastAddrSpace))
 				casts[v] = static_cast<uint32_t>(r.ops[2]);
+			return;
+		}
+		if (r.code == kConstGep || r.code == kConstInboundsGep) {
+			const size_t pointer = r.ops.size() % 2 + 1;
+			if (pointer < r.ops.size())
+				members[v] = static_cast<uint32_t>(r.ops[pointer]);
 			return;
 		}
 		if (constantType_ >= c.types.size())
@@ -1465,6 +1476,93 @@ std::string globalName(const Module &m, uint64_t v)
 	return {};
 }
 
+// What an argument's node says of the bindings an RgfxAirFunction lists.
+enum class ArgumentNode {
+	None,       // no binding: an output, a built-in, or a kind that binds no texture (bindsNoTexture)
+	Binding,    // a binding the list takes
+	Threadgroup, // threadgroup memory: a location of its own table, and no buffer
+	Unread,     // a binding the reader does not follow
+};
+
+// One argument's node, an entry point's or a program-scope binding's: its binding in `a`, where it
+// has one the list takes, and in `kindAt` the operand its kind is at (past the function constant it
+// is declared under, whatever that constant's value).
+ArgumentNode argumentNode(const Module &m, const Module::Md &arg, RgfxAirArgument &a, size_t &kindAt)
+{
+	kindAt = 1;
+	if (arg.ops.size() < 2)
+		return ArgumentNode::Unread;
+	const std::string *kind = mdString(m, arg.ops[1]);
+	// An argument declared under a function constant: the constant's node, then its kind.
+	if (kind != nullptr && *kind == "air.function_constant") {
+		kindAt = 3;
+		kind = arg.ops.size() > kindAt ? mdString(m, arg.ops[kindAt]) : nullptr;
+		if (kind == nullptr)
+			return ArgumentNode::Unread;
+	}
+	if (kind == nullptr)
+		return ArgumentNode::None; // an output or a built-in, of no binding
+	a = {};
+	a.access = RgfxAirAccess::Unknown;
+	// An OpenCL C kernel's argument passed by value is a buffer of the value at its index.
+	if (*kind == "air.buffer" || *kind == "air.constant")
+		a.kind = RgfxAirKind::Buffer;
+	else if (*kind == "air.indirect_buffer")
+		a.kind = RgfxAirKind::IndirectBuffer;
+	else if (*kind == "air.texture")
+		a.kind = RgfxAirKind::Texture;
+	else if (*kind == "air.sampler")
+		a.kind = RgfxAirKind::Sampler;
+	else if (!bindsNoTexture(*kind) && hasBinding(m, arg))
+		return ArgumentNode::Unread; // of a kind the reader does not know: it may be a texture
+	else
+		return ArgumentNode::None; // a built-in, a stage input or a kind that binds no texture
+	if (!binding(m, arg, kindAt + 1, a))
+		return ArgumentNode::Unread;
+	if (a.kind == RgfxAirKind::Buffer && threadgroupMemory(m, arg))
+		return ArgumentNode::Threadgroup;
+	// A texture of no access the reader knows is one it may write.
+	if (a.kind == RgfxAirKind::Texture && a.access == RgfxAirAccess::Unknown)
+		return ArgumentNode::Unread;
+	if (a.kind == RgfxAirKind::IndirectBuffer)
+		a.writesTextures = indirectWritesTextures(m, arg);
+	return ArgumentNode::Binding;
+}
+
+// The bindings the module's program names at its own scope (`air.global_bindings`: a node each, of
+// `air.global_binding`, the global that holds it and an argument's node, whose position is -1), in
+// the module's order. A function's module of a .metallib lists those the function reaches, itself or
+// through a function it calls, and no other (read: Apple's compiler of macOS 27's SDK,
+// tests/program_scope.metal). False where one does not read.
+bool programScopeOf(const Module &m, std::vector<RgfxAirArgument> &out)
+{
+	out.clear();
+	auto it = m.named.find("air.global_bindings");
+	if (it == m.named.end())
+		return true;
+	for (uint64_t id : it->second) {
+		const Module::Md *node = mdAt(m, id);
+		if (node == nullptr || node->kind != Module::Md::kNode || node->ops.size() < 3)
+			return false;
+		const Module::Md *arg = mdAt(m, node->ops[2]);
+		if (arg == nullptr || arg->kind != Module::Md::kNode)
+			return false;
+		RgfxAirArgument a;
+		size_t kindAt;
+		switch (argumentNode(m, *arg, a, kindAt)) {
+		case ArgumentNode::Unread:
+			return false;
+		case ArgumentNode::Binding:
+			out.push_back(a);
+			break;
+		case ArgumentNode::None:
+		case ArgumentNode::Threadgroup:
+			break;
+		}
+	}
+	return true;
+}
+
 // One entry point's node: the function, then two nodes, the second its arguments. False where its
 // arguments do not read; `out.name` is then the function's name, or empty where the node names no
 // function of the module.
@@ -1494,61 +1592,7 @@ bool entryPoint(const Module &m, uint64_t id, RgfxAirStage stage, RgfxAirFunctio
 	const Module::Md *args = mdAt(m, entry->ops[2]);
 	if (out.name.empty() || args == nullptr || args->kind != Module::Md::kNode)
 		return false;
-	for (uint64_t argId : args->ops) {
-		const Module::Md *arg = mdAt(m, argId);
-		if (arg == nullptr || arg->kind != Module::Md::kNode || arg->ops.size() < 2)
-			return false;
-		size_t kindAt = 1;
-		const std::string *kind = mdString(m, arg->ops[1]);
-		// An argument declared under a function constant: the constant's node, then its kind.
-		// It is the function's whatever the constant's value.
-		if (kind != nullptr && *kind == "air.function_constant") {
-			kindAt = 3;
-			kind = arg->ops.size() > kindAt ? mdString(m, arg->ops[kindAt]) : nullptr;
-			if (kind == nullptr)
-				return false;
-		}
-		if (kind == nullptr)
-			continue; // an output or a built-in, of no binding
-		RgfxAirArgument a = {};
-		a.access = RgfxAirAccess::Unknown;
-		// An OpenCL C kernel's argument passed by value is a buffer of the value at its index.
-		if (*kind == "air.buffer" || *kind == "air.constant")
-			a.kind = RgfxAirKind::Buffer;
-		else if (*kind == "air.indirect_buffer")
-			a.kind = RgfxAirKind::IndirectBuffer;
-		else if (*kind == "air.texture")
-			a.kind = RgfxAirKind::Texture;
-		else if (*kind == "air.sampler")
-			a.kind = RgfxAirKind::Sampler;
-		else if (bindsNoTexture(*kind)) {
-			// No argument the bindings list, but a function table's or an acceleration
-			// structure's location may overlap another of the buffers' table.
-			RgfxAirArgument t = {};
-			if (bindsAmongBuffers(*kind)) {
-				if (!binding(m, *arg, kindAt + 1, t) || t.anyIndex || t.anyCount) {
-					out.locationsMayOverlap = true;
-				} else {
-					const uint64_t from = t.index, to = static_cast<uint64_t>(t.index) + t.count;
-					for (const Location &l : locations)
-						if (l.table == 0 && l.from < to && from < l.to)
-							out.locationsMayOverlap = true;
-					locations.push_back({0, from, to});
-				}
-			}
-			continue;
-		}
-		else if (hasBinding(m, *arg))
-			return false; // a binding of a kind the reader does not know: it may be a texture
-		else
-			continue; // a built-in or a stage input, of no binding
-		if (!binding(m, *arg, kindAt + 1, a))
-			return false;
-		const bool threadgroup = a.kind == RgfxAirKind::Buffer && threadgroupMemory(m, *arg);
-		const int table = threadgroup                         ? 1
-		                  : a.kind == RgfxAirKind::Texture ? 2
-		                  : a.kind == RgfxAirKind::Sampler ? 3
-		                                                   : 0;
+	const auto located = [&](int table, const RgfxAirArgument &a) {
 		if (a.anyIndex || a.anyCount)
 			out.locationsMayOverlap = true;
 		const uint64_t from = a.index, to = static_cast<uint64_t>(a.index) + a.count;
@@ -1556,14 +1600,36 @@ bool entryPoint(const Module &m, uint64_t id, RgfxAirStage stage, RgfxAirFunctio
 			if (l.table == table && l.from < to && from < l.to)
 				out.locationsMayOverlap = true;
 		locations.push_back({table, from, to});
-		if (threadgroup)
-			continue; // threadgroup memory: no buffer at its index
-		// A texture of no access the reader knows is one it may write.
-		if (a.kind == RgfxAirKind::Texture && a.access == RgfxAirAccess::Unknown)
+	};
+	for (uint64_t argId : args->ops) {
+		const Module::Md *arg = mdAt(m, argId);
+		if (arg == nullptr || arg->kind != Module::Md::kNode)
 			return false;
-		if (a.kind == RgfxAirKind::IndirectBuffer)
-			a.writesTextures = indirectWritesTextures(m, *arg);
-		out.arguments.push_back(a);
+		RgfxAirArgument a;
+		size_t kindAt;
+		const ArgumentNode is = argumentNode(m, *arg, a, kindAt);
+		if (is == ArgumentNode::Unread)
+			return false;
+		if (is == ArgumentNode::None) {
+			// No argument the bindings list, but a function table's or an acceleration
+			// structure's location may overlap another of the buffers' table.
+			const std::string *kind = mdString(m, arg->ops[kindAt]);
+			RgfxAirArgument t = {};
+			if (kind == nullptr || !bindsAmongBuffers(*kind))
+				continue;
+			if (!binding(m, *arg, kindAt + 1, t) || t.anyIndex || t.anyCount)
+				out.locationsMayOverlap = true;
+			else
+				located(0, t);
+			continue;
+		}
+		located(is == ArgumentNode::Threadgroup     ? 1
+		        : a.kind == RgfxAirKind::Texture ? 2
+		        : a.kind == RgfxAirKind::Sampler ? 3
+		                                         : 0,
+		        a);
+		if (is == ArgumentNode::Binding)
+			out.arguments.push_back(a);
 	}
 	return true;
 }
@@ -1997,10 +2063,11 @@ bool nodeKeys(const Module &m, uint64_t id, unsigned depth,
 	size_t i = 0;
 	int64_t position = 0;
 	if (!node->ops.empty() && mdInteger(m, node->ops[0], position)) {
-		if (position < 0 || position > INT32_MAX)
+		if (position < -1 || position > INT32_MAX)
 			return false;
-		out.hasPosition = true;
-		out.position = static_cast<uint32_t>(position);
+		// -1: a binding the program names at its own scope, no argument of a function.
+		out.hasPosition = position != -1;
+		out.position = out.hasPosition ? static_cast<uint32_t>(position) : 0;
 		i = 1;
 	}
 	for (; i < node->ops.size(); i++) {
@@ -2463,8 +2530,9 @@ public:
 
 	const std::map<uint64_t, Val> &memory() const { return memory_; }
 
-	// Which of `body`'s arguments the specialised code may use: false where it was not followed.
-	bool uses(const Code::Body &body, std::vector<bool> &used)
+	// Which of `body`'s arguments the specialised code may use, and, where `globals`, the globals it
+	// reads or calls, added to them: false where it was not followed.
+	bool uses(const Code::Body &body, std::vector<bool> &used, std::set<uint64_t> *globals = nullptr)
 	{
 		gBodiesFollowed.fetch_add(1, std::memory_order_relaxed);
 		if (!propagate(body))
@@ -2490,6 +2558,8 @@ public:
 				used[v - body.first] = true;
 				return;
 			}
+			if (globals != nullptr)
+				addGlobal(body, v, *globals);
 			auto d = defs.find(v);
 			if (d != defs.end() && reachable_[d->second.first])
 				mark(d->second.first, d->second.second);
@@ -2541,6 +2611,34 @@ public:
 		return true;
 	}
 
+	// The globals the specialised code of the function `function` and of those it calls may read or
+	// call: false where one's body was not followed.
+	bool globalsUsed(uint64_t function, std::set<uint64_t> &out)
+	{
+		out.clear();
+		std::set<uint64_t> followed;
+		for (std::vector<uint64_t> next = {function}; !next.empty();) {
+			const uint64_t f = next.back();
+			next.pop_back();
+			if (!followed.insert(f).second)
+				continue;
+			for (const Code::Body &body : c_.bodies) {
+				if (body.function != f)
+					continue;
+				std::vector<bool> arguments;
+				std::set<uint64_t> read;
+				if (!uses(body, arguments, &read))
+					return false;
+				for (uint64_t g : read)
+					if (c_.globals[static_cast<size_t>(g)].function)
+						next.push_back(g);
+				out.insert(read.begin(), read.end());
+				break;
+			}
+		}
+		return true;
+	}
+
 private:
 	// The value `v` of `body`, or of the module: a constant's, an instruction's so far, any value
 	// for an argument or a global.
@@ -2560,6 +2658,29 @@ private:
 	}
 
 	bool isResult(uint32_t v) const { return resultSet_.count(v) != 0; }
+
+	// Adds to `out` the global variable or function `v` of `body` is, or points at or into.
+	void addGlobal(const Code::Body &body, uint32_t v, std::set<uint64_t> &out) const
+	{
+		for (int hops = 0; hops < 8; hops++) {
+			uint64_t g = 0;
+			if (v < c_.globals.size() || globalOf(body, v, g)) {
+				out.insert(v < c_.globals.size() ? v : g);
+				return;
+			}
+			bool whole = false;
+			for (const auto *of : {&body.members, &c_.members, &body.casts, &c_.casts}) {
+				auto it = of->find(v);
+				if (it == of->end())
+					continue;
+				v = it->second;
+				whole = true;
+				break;
+			}
+			if (!whole)
+				return;
+		}
+	}
 
 	// The global `v` of `body` points at, through pointer casts; false where it is no global's.
 	bool globalOf(const Code::Body &body, uint32_t v, uint64_t &out) const
@@ -3094,18 +3215,22 @@ bool functionsOf(const Module &m, std::vector<RgfxAirFunction> &out)
 	               {"air.fragment", RgfxAirStage::Fragment}};
 	std::vector<RgfxAirConstant> constants;
 	const bool constantsRead = readConstants(m, constants);
+	std::vector<RgfxAirArgument> programScope;
+	const bool programScopeRead = programScopeOf(m, programScope);
 	for (const auto &s : kStages) {
 		auto it = m.named.find(s.name);
 		if (it == m.named.end())
 			continue;
 		for (uint64_t id : it->second) {
 			RgfxAirFunction f;
-			if (!entryPoint(m, id, s.stage, f)) {
-				if (f.name.empty())
-					continue;
-				f.argumentsRead = false;
+			const bool read = entryPoint(m, id, s.stage, f);
+			if (!read && f.name.empty())
+				continue;
+			f.argumentsRead = read && programScopeRead;
+			if (f.argumentsRead)
+				f.arguments.insert(f.arguments.end(), programScope.begin(), programScope.end());
+			else
 				f.arguments.clear();
-			}
 			if (s.stage == RgfxAirStage::Kernel)
 				f.maxTotalThreads = maxWorkGroupSize(m, id);
 			f.constants = constants;
@@ -3275,6 +3400,11 @@ bool entryOf(const Module &m, uint64_t id,
 			out.patch = type == "quad" ? RgfxAirPatch::Quad : RgfxAirPatch::Triangle;
 			continue;
 		}
+		if (extra != nullptr && key == "air.user_annotation") {
+			if (!mdText(m, *extra, 1, out.annotation))
+				return false;
+			continue;
+		}
 		if (extra == nullptr || !mdText(m, *extra, 0, key) || key != "air.work_group_size")
 			continue;
 		if (extra->ops.size() != 4 || !mdUnsigned(m, *extra, 1, out.workGroupSize[0]) ||
@@ -3282,6 +3412,31 @@ bool entryOf(const Module &m, uint64_t id,
 			return false;
 		out.hasWorkGroupSize = true;
 	}
+	return true;
+}
+
+// The bindings the module's program names at its own scope, whole, by the names of their globals
+// (RgfxAirEntry's `programScope`): false where a node of one is not of a form the reader knows.
+bool programScopeNodes(const Module &m,
+                       std::map<uint64_t, std::shared_ptr<const std::vector<RgfxAirMember>>> &layouts,
+                       std::vector<RgfxAirNode> &out)
+{
+	auto it = m.named.find("air.global_bindings");
+	if (it == m.named.end())
+		return true;
+	std::vector<std::pair<std::string, RgfxAirNode>> named;
+	for (uint64_t id : it->second) {
+		const Module::Md *node = mdNode(m, id);
+		RgfxAirNode n;
+		if (node == nullptr || node->ops.size() < 3 || !mdGlobalVariable(m, node->ops[1]) ||
+		    !wholeNode(m, node->ops[2], 0, layouts, n))
+			return false;
+		n.programGlobal = mdAt(m, node->ops[1])->value;
+		named.emplace_back(globalName(m, n.programGlobal), std::move(n));
+	}
+	std::stable_sort(named.begin(), named.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+	for (auto &[name, n] : named)
+		out.push_back(std::move(n));
 	return true;
 }
 
@@ -3301,6 +3456,8 @@ bool entriesOf(const Module &m, RgfxAirEntries &out)
 	std::optional<ArgumentBufferSpaces> spaces;
 	if (m.code != nullptr)
 		spaces.emplace(*m.code);
+	std::vector<RgfxAirNode> programScope;
+	const bool programScopeRead = programScopeNodes(m, layouts, programScope);
 	for (const auto &s : kStages) {
 		auto it = m.named.find(s.name);
 		if (it == m.named.end())
@@ -3308,7 +3465,9 @@ bool entriesOf(const Module &m, RgfxAirEntries &out)
 		for (uint64_t id : it->second) {
 			RgfxAirEntry e;
 			e.stage = s.stage;
-			if (!entryOf(m, id, layouts, spaces ? &*spaces : nullptr, e)) {
+			const bool read = entryOf(m, id, layouts, spaces ? &*spaces : nullptr, e);
+			e.programScope = programScope;
+			if (!read || !programScopeRead) {
 				if (e.name.empty())
 					continue;
 				RgfxAirEntry unread;
@@ -3447,6 +3606,16 @@ bool rgfxAirSpecialise(const RgfxAirEntries &module, const RgfxAirEntry &entry, 
 			out.used[k] = out.used[k] || !any[k];
 		break;
 	}
+	if (entry.programScope.empty())
+		return true;
+	// And which of the program's own bindings, alike.
+	Specialiser blind(code, nullptr, 0, true);
+	blind.initialise();
+	std::set<uint64_t> any, read;
+	if (blind.globalsUsed(entry.function, any) && s.globalsUsed(entry.function, read))
+		for (const RgfxAirNode &n : entry.programScope)
+			if (any.count(n.programGlobal) != 0 && read.count(n.programGlobal) == 0)
+				out.unreadGlobals.insert(n.programGlobal);
 	return true;
 }
 
@@ -3482,7 +3651,7 @@ size_t rgfxAirModuleCost(const RgfxAirModule &module, size_t size)
 	using C = RgfxAirCode;
 	n += sizeof(C) + c->types.capacity() * sizeof(C::Type) + c->globals.capacity() * sizeof(C::Global) +
 	     c->constants.size() * (kNode + sizeof(std::pair<const uint32_t, C::Scalar>)) +
-	     c->casts.size() * (kNode + sizeof(std::pair<const uint32_t, uint32_t>)) +
+	     (c->casts.size() + c->members.size()) * (kNode + sizeof(std::pair<const uint32_t, uint32_t>)) +
 	     c->sections.capacity() * sizeof(std::string) + c->attributes.capacity() * sizeof(C::Attributes) +
 	     c->bodies.capacity() * sizeof(C::Body) +
 	     c->fcGlobals.size() * (kNode + sizeof(std::pair<const uint64_t, uint32_t>));
@@ -3493,7 +3662,7 @@ size_t rgfxAirModuleCost(const RgfxAirModule &module, size_t size)
 	for (const C::Body &body : c->bodies) {
 		n += body.blocks.capacity() * sizeof(std::vector<C::Inst>) +
 		     body.constants.size() * (kNode + sizeof(std::pair<const uint32_t, C::Scalar>)) +
-		     body.casts.size() * (kNode + sizeof(std::pair<const uint32_t, uint32_t>));
+		     (body.casts.size() + body.members.size()) * (kNode + sizeof(std::pair<const uint32_t, uint32_t>));
 		for (const std::vector<C::Inst> &block : body.blocks) {
 			n += block.capacity() * sizeof(C::Inst);
 			for (const C::Inst &inst : block)

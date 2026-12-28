@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use super::caps::{DeviceCaps, IdentityCaps};
 use super::host_range::HostRange;
-use super::icb::KeptCommands;
+use super::icb::{KeptCommands, LiveStates};
 use super::types::{ArgumentLayout, NsErrorText, PixelFormatInfo, SizeAndAlign};
 use super::values::{
     ArgumentDesc, BufferDesc, DepthStencilDesc, FullComputePipelineDesc,
@@ -99,6 +99,29 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// of the platform's reads them: the graphics lane's device caches take them as made
     /// (`decode::surface_cache`, "Fill").
     fn new_buffer_of_length(&self, length: u64, options: u64) -> Option<P::Buffer>;
+    /// No Metal counterpart: the texture
+    /// [`new_tiled_texture`](super::resource::Buffer::new_tiled_texture) makes over a Shared buffer
+    /// over `pages`, with no such buffer: the pages are mapped and read as each take of their bytes
+    /// runs, and let go of after it. `None` where the platform makes none of the descriptor or
+    /// layout so (the default), nothing made or counted: the caller makes the buffer, whose texture
+    /// answers as it does.
+    fn new_tiled_texture_over_pages(
+        &self,
+        descriptor: &P::TextureDescriptor,
+        pages: &Arc<super::resource::HostPages>,
+        offset: u64,
+        bytes_per_row: u64,
+    ) -> Option<P::Texture> {
+        let _ = (descriptor, pages, offset, bytes_per_row);
+        None
+    }
+    /// No Metal counterpart: whether
+    /// [`new_tiled_texture_over_pages`](GpuDevice::new_tiled_texture_over_pages) makes any now.
+    /// Where not, the default, nothing is gained by leaving a small no-copy buffer unmade until it
+    /// is used.
+    fn tiles_over_pages(&self) -> bool {
+        false
+    }
     /// No Metal counterpart: a buffer as [`new_buffer_of_length`](GpuDevice::new_buffer_of_length)'s,
     /// the host's own, whose bytes its maker writes before anything reads them: the platform need
     /// not zero them. The graphics lane's staged copies of the IOSurface device caches stage
@@ -382,13 +405,13 @@ pub trait GpuDevice<P: Platform>: Handle {
     }
     /// No Metal counterpart: what the CPU set of `icb`'s commands that the bytes of its block
     /// don't hold, in runs of commands alike, in their order, those it set nothing of left out: for
-    /// a save of a device whose GPU work is done. `pipeline` answers the guest's live render
-    /// pipeline state of an id. Err, in words for the VM's user: why it can't be saved, a command
-    /// that sets a state the guest let go of among the reasons.
+    /// a save of a device whose GPU work is done. `live` answers the guest's live pipeline states.
+    /// Err, in words for the VM's user: why it can't be saved, a command that sets a state the
+    /// guest let go of among the reasons.
     fn kept_commands(
         &self,
         _icb: &P::Icb,
-        _pipeline: &dyn Fn(u64) -> Option<P::RenderPipeline>,
+        _live: &LiveStates<'_, P>,
     ) -> Result<Vec<KeptCommands>, String> {
         Ok(Vec::new())
     }
@@ -400,7 +423,7 @@ pub trait GpuDevice<P: Platform>: Handle {
         &self,
         _icb: &P::Icb,
         _kept: &[KeptCommands],
-        _pipeline: &dyn Fn(u64) -> Option<P::RenderPipeline>,
+        _live: &LiveStates<'_, P>,
     ) -> Result<(), String> {
         Ok(())
     }
@@ -440,6 +463,7 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// its writes to host memory done, stopping nothing. False where work is still under way then
     /// (a command buffer that waits for an event the guest has not signalled among it), or where
     /// the device is lost. True at once on a platform whose work ends as it is submitted.
+    #[must_use]
     fn wait_idle(&self, _within: std::time::Duration) -> bool {
         true
     }
@@ -457,6 +481,7 @@ pub trait GpuDevice<P: Platform>: Handle {
     }
 
     /// Restores a non-shared `MTLEvent`'s timeline value across host process restart.
+    #[must_use]
     fn event_restore_signaled_value(&self, _event: &P::Event, _value: u64) -> bool {
         true
     }
@@ -486,6 +511,7 @@ pub trait GpuDevice<P: Platform>: Handle {
     }
 
     /// Restores the contents of a standalone GPU buffer from snapshot bytes.
+    #[must_use]
     fn write_standalone_buffer(&self, _buffer: &P::Buffer, _data: &[u8]) -> bool {
         false
     }

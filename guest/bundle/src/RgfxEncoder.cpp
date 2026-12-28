@@ -159,7 +159,8 @@ RgfxEncoder::RgfxEncoder(RgfxRingWriter &ring, RgfxObjId queue_obj_id, RgfxObjId
 }
 
 RgfxEncoder::RgfxEncoder(SegmentOf of)
-    : m_ring(nullptr), m_head{}, m_keepStamp(of.parent.m_keepStamp), m_keep(of.parent.m_keep),
+    : m_ring(nullptr), m_head{}, m_barrierResources(of.parent.m_barrierResources),
+      m_keepStamp(of.parent.m_keepStamp), m_keep(of.parent.m_keep),
       m_keepContext(of.parent.m_keepContext)
 {
 	m_store = static_cast<uint8_t *>(std::malloc(kSegmentStart));
@@ -649,7 +650,8 @@ void RgfxEncoder::beginRenderPass(RgfxRenderPassDesc desc,
                                   const RgfxRenderPassVisibility *visibility,
                                   const RgfxRenderPassRateMap *rate_map)
 {
-	m_encoderOpen = true;
+	opened();
+	m_renders = true;
 	desc.color_count = color_count;
 	desc.flags &= ~(RGFX_PASS_FLAG_SAMPLE_POSITIONS | RGFX_PASS_FLAG_VISIBILITY_RESULT |
 	                RGFX_PASS_FLAG_RATE_MAP);
@@ -690,7 +692,7 @@ void RgfxEncoder::beginRenderPass(RgfxRenderPassDesc desc,
 
 void RgfxEncoder::beginComputePass()
 {
-	m_encoderOpen = true;
+	opened();
 	appendOp(RGFX_OP_ENCODER_BEGIN_COMPUTE); // empty body: Metal's default pass
 }
 
@@ -699,13 +701,13 @@ void RgfxEncoder::beginComputePass(uint32_t dispatch_type)
 	RgfxComputePassDesc d = {};
 	d.dispatch_type = dispatch_type;
 	d.flags = RGFX_COMPUTE_PASS_FLAG_DISPATCH_TYPE;
-	m_encoderOpen = true;
+	opened();
 	appendOp(RGFX_OP_ENCODER_BEGIN_COMPUTE, &d, sizeof(d));
 }
 
 void RgfxEncoder::beginBlitPass()
 {
-	m_encoderOpen = true;
+	opened();
 	appendOp(RGFX_OP_ENCODER_BEGIN_BLIT);
 }
 
@@ -713,7 +715,7 @@ void RgfxEncoder::beginVideoPass(RgfxObjId session)
 {
 	RgfxOpVideoPass b = {};
 	b.session_obj_id = session;
-	m_encoderOpen = true;
+	opened();
 	appendOp(RGFX_OP_ENCODER_BEGIN_VIDEO, &b, sizeof(b));
 }
 
@@ -975,6 +977,17 @@ void RgfxEncoder::renderUseResourcesStages(const RgfxResourceBinding *resources,
 	h.usage = usage;
 	h.stages = stages;
 	appendArrayOp(RGFX_OP_RENDER_USE_RESOURCES_STAGES, &h, sizeof(h), resources, count,
+	              sizeof(RgfxResourceBinding));
+}
+
+void RgfxEncoder::renderMemoryBarrierResources(const RgfxResourceBinding *resources,
+                                               uint32_t count, uint64_t after, uint64_t before)
+{
+	RgfxOpMemoryBarrierWithResources h = {};
+	h.count = count;
+	h.after = after;
+	h.before = before;
+	appendArrayOp(RGFX_OP_RENDER_MEMORY_BARRIER_WITH_RESOURCES, &h, sizeof(h), resources, count,
 	              sizeof(RgfxResourceBinding));
 }
 

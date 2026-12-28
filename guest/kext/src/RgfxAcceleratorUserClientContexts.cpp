@@ -446,6 +446,7 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 			                               kRgfxKextFeaturePoolAddresses |
 			                               kRgfxKextFeaturePoolWriteCombined);
 		kext = rgfxAwaitKextWord(kext, owner->featureExt());
+		kext = rgfxBarrierKextWord(kext, owner->featureExt());
 		kext = rgfxHoldKextWord(rgfxShtexKextWord(kext, owner->featureExt()),
 		                        owner->surfaceHold() ? RGFX_FEATURE_EXT_SURFACE_HOLD : 0);
 		const uint32_t taken = owner->featureExtTaken();
@@ -795,7 +796,8 @@ IOReturn RgfxAcceleratorUserClient::submitMethod(IOExternalMethodArguments *a)
 // (rgfxSubmitBatchOut), says how many went: all of them, but where a run met
 // a ring that stayed full or a device that stopped. With a queue, its producer and the publish's
 // flags in, the queue's ring is published after them once all went, and the second output says
-// whether it was (RgfxQueuePublish.hpp).
+// whether it was (RgfxQueuePublish.hpp), the surfaces the buffer writes named after it where the
+// call has them.
 IOReturn RgfxAcceleratorUserClient::submitBatchMethod(IOExternalMethodArguments *a)
 {
 	IOLockLock(listLock);
@@ -804,7 +806,7 @@ IOReturn RgfxAcceleratorUserClient::submitBatchMethod(IOExternalMethodArguments 
 	IOLockUnlock(listLock);
 	// An inline struct in, in kernel memory already: whole messages back to back.
 	const UInt64 size = a->structureInputSize;
-	const bool publishes = a->scalarInputCount == 3;
+	const bool publishes = a->scalarInputCount >= 3;
 	if (!open || a->structureInputDescriptor || !a->structureInput || size == 0 ||
 	    size > kRgfxSubmitBatchBytes ||
 	    (publishes && (a->scalarInput[2] & ~static_cast<uint64_t>(kRgfxPublishFlags)) != 0))
@@ -884,11 +886,15 @@ IOReturn RgfxAcceleratorUserClient::submitBatchMethod(IOExternalMethodArguments 
 	// The queue's buffer after every message, as the bundle would publish it once the call
 	// returned; none where any message did not go, which the bundle then decides on.
 	if (publishes) {
-		a->scalarOutput[1] =
-		    r == kIOReturnSuccess && done == count &&
-		            publishQueue(a->scalarInput[0], a->scalarInput[1], a->scalarInput[2])
-		        ? 1
-		        : 0;
+		const UInt64 *in = a->scalarInput;
+		const bool published =
+		    r == kIOReturnSuccess && done == count && publishQueue(in[0], in[1], in[2]);
+		a->scalarOutput[1] = published ? 1 : 0;
+		// The surfaces the buffer writes, named as surfaceWritesMethod names them, before its
+		// commit returns: the queue is the client's, as its ring is.
+		if (published && a->scalarInputCount > 4)
+			owner->noteSurfaceWrites(this, task, in[0], in[3], in + 4,
+			                         (a->scalarInputCount - 4) / 2);
 	}
 	a->scalarOutput[0] = rgfxSubmitBatchOut(done, owner->memoryRoom());
 	return kIOReturnSuccess;
@@ -1195,15 +1201,21 @@ void RgfxAcceleratorUserClient::endAsk()
 	IOLockUnlock(listLock);
 }
 
-void RgfxAcceleratorUserClient::releaseContext()
+void RgfxAcceleratorUserClient::closeCompletions()
 {
-	if (!queueLock)
+	if (!completionSpin)
 		return;
-	// The completion waiters return, and no ring of the client's wakes it any more.
 	IOInterruptState is = IOSimpleLockLockDisableInterrupt(completionSpin);
 	completionsClosed = true;
 	thread_wakeup(&completionCount);
 	IOSimpleLockUnlockEnableInterrupt(completionSpin, is);
+}
+
+void RgfxAcceleratorUserClient::releaseContext(bool deviceGone)
+{
+	if (!queueLock)
+		return;
+	closeCompletions();
 	// The asks in flight end first, and none begins from here (RgfxAskGate.hpp): what each made
 	// is the context's, which the close lets go of below. Out of the queue lock, which a queue's
 	// create, one of them, takes.
@@ -1235,13 +1247,19 @@ void RgfxAcceleratorUserClient::releaseContext()
 	IOLockUnlock(listLock);
 	// The kext publishes on none of its rings from here (RgfxQueuePublish.hpp).
 	dropQueueHeaders(kDropAll, 0);
-	// The process reaches nothing of the region from here on: its window goes before anything
-	// it held is freed, and given to another process. Its doorbell page goes with it: no ring is
-	// published on from here.
-	closeWindow();
-	closeDoorbellPage();
-	// Its pool blocks go out of the process too, before the CONTEXT_CLOSE that gives them back.
-	closePoolBlocks();
+	if (deviceGone) {
+		// The process keeps what it maps of the device until it exits: it reads and writes there
+		// still, and nothing in it goes to anyone else, the device spent for the boot.
+		leaveMappings();
+	} else {
+		// The process reaches nothing of the region from here on: its window goes before anything
+		// it held is freed, and given to another process. Its doorbell page goes with it: no ring
+		// is published on from here.
+		closeWindow();
+		closeDoorbellPage();
+		// Its pool blocks go out of the process too, before the CONTEXT_CLOSE that gives them back.
+		closePoolBlocks();
+	}
 	RgfxAccelerator *accel = owner;
 	// Under the queue lock, which a QUEUE_CREATE watches its ring under, so none is left.
 	if (accel)
@@ -1360,7 +1378,8 @@ IOReturn RgfxAcceleratorUserClient::poolGiveMethod(IOExternalMethodArguments *a)
 }
 
 // kRgfxAccelMethodPrivateTake (RgfxUserClientABI.hpp, RgfxPoolBlocks.hpp): a Private block's GPU
-// address and length. An ask, so the close never posts its CONTEXT_CLOSE before the take, whose
+// address and length, and whether the host's blocks hold anything, where the call has room for it.
+// An ask, so the close never posts its CONTEXT_CLOSE before the take, whose
 // block the close then gives back.
 IOReturn RgfxAcceleratorUserClient::privateTakeMethod(IOExternalMethodArguments *a)
 {
@@ -1370,11 +1389,16 @@ IOReturn RgfxAcceleratorUserClient::privateTakeMethod(IOExternalMethodArguments 
 		return kIOReturnBadArgument;
 	UInt64 gpuAddress = 0;
 	UInt64 length = 0;
-	IOReturn r = owner->takePrivateBlock(ctx, a->scalarInput[0], &gpuAddress, &length);
+	UInt32 mixes = 0;
+	const UInt32 holds = rgfxPrivateTakeHolds(a->scalarInput, a->scalarInputCount);
+	IOReturn r =
+	    owner->takePrivateBlock(ctx, a->scalarInput[0], holds, &gpuAddress, &length, &mixes);
 	if (r != kIOReturnSuccess)
 		return r;
 	a->scalarOutput[0] = gpuAddress;
 	a->scalarOutput[1] = length;
+	if (a->scalarOutputCount > 2)
+		a->scalarOutput[2] = mixes;
 	return kIOReturnSuccess;
 }
 

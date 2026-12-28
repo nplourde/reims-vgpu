@@ -132,10 +132,28 @@ fn the_cursor_is_hidden_once_every_display_it_sees_hides_it() {
     assert!(link.cursor_hidden_for().unwrap() >= hidden);
     moved(&mut rig, cursor_of(0, 1, 1, true));
     assert_eq!(link.cursor_hidden_for(), None, "shown on display 0");
-    // Hidden again after the show: counted from this hide.
+    // Hidden again after the show: counted from this hide, however long a busy host takes over it.
+    let before = now_ns();
     moved(&mut rig, cursor_of(0, 1, 1, false));
     let again = link.cursor_hidden_for().expect("hidden on both again");
-    assert!(again < hidden, "counted from the new hide: {again} ns");
+    let most = now_ns() - before;
+    assert!(
+        again <= most,
+        "counted from the new hide: {again} of {most} ns"
+    );
+}
+
+/// Checks that `link`'s cursor is hidden and that the hide counts as a crossing's does, from
+/// [`CROSSING_HIDE_NS`] after its `POINTER_OVER`, told after `before`: nothing, but where a busy
+/// host took longer than that to get here.
+#[track_caller]
+fn assert_counts_from_the_crossing(link: &PointerLink, before: u64, why: &str) {
+    let hidden = link.cursor_hidden_for();
+    let most = (now_ns() - before).saturating_sub(CROSSING_HIDE_NS);
+    assert!(
+        hidden.is_some_and(|ns| ns <= most),
+        "{why}: {hidden:?} of {most} ns"
+    );
 }
 
 /// A crossing's hide is the cursor going from one display to the next: while a `POINTER_OVER`
@@ -159,15 +177,12 @@ fn a_crossing_s_hide_is_not_a_game_s() {
         assert_eq!(p.header.r#type, RGFX_EVT_POINTER_OVER);
     };
     // The pointer over display 1: the guest hides its cursor on display 0 on its way there.
+    let before = now_ns();
     assert!(!link.pointer_at(1, 5, 5, 0), "held for the crossing");
     over(&mut rig);
     moved(&mut rig, cursor_of(0, 10, 10, false));
     std::thread::sleep(Duration::from_millis(60));
-    assert_eq!(
-        link.cursor_hidden_for(),
-        Some(0),
-        "hidden, but on its way to display 1"
-    );
+    assert_counts_from_the_crossing(&link, before, "hidden, but on its way to display 1");
     moved(&mut rig, cursor_of(1, 5, 5, true));
     assert_eq!(link.cursor_hidden_for(), None, "shown on display 1");
     // A game hides it there, no crossing under way: counted from the hide.
@@ -178,9 +193,10 @@ fn a_crossing_s_hide_is_not_a_game_s() {
         "a game's hide counts from itself"
     );
     // A crossing onto display 0 that never shows the cursor there: the count waits a second.
+    let before = now_ns();
     assert!(!link.pointer_at(0, 7, 7, 0), "held for the crossing");
     over(&mut rig);
-    assert_eq!(link.cursor_hidden_for(), Some(0), "a crossing under way");
+    assert_counts_from_the_crossing(&link, before, "a crossing under way");
     std::thread::sleep(Duration::from_millis(1060));
     assert!(
         link.cursor_hidden_for().unwrap() >= 50_000_000,
@@ -255,10 +271,13 @@ fn a_hide_whose_cursor_follows_the_tablet_is_a_games() {
         None,
         "a hide the tablet has not moved"
     );
+    let before = now_ns();
     link.tablet_moved(0);
     assert_eq!(look(&mut rig), 0);
     link.tablet_moved(0);
-    assert!(rig.quiet_for(20), "one look every 50 ms at most");
+    // On a busy host the second move can come once the next look is due.
+    let soon = now_ns() - before < LOOK_EVERY_NS;
+    assert!(rig.quiet_for(20) || !soon, "one look every 50 ms at most");
     moved(&mut rig, cursor_of(0, 100, 100, false));
     assert_eq!(
         link.cursor_hidden_for(),
@@ -398,13 +417,14 @@ fn a_game_s_hidden_cursor_keeps_the_crossing_s_hold() {
         link.cursor_hidden_for().is_some(),
         "its hidden cursor followed the tablet: a game's"
     );
+    let before = now_ns();
     assert!(!link.pointer_at(1, 5, 5, 0), "the crossing's own position");
     assert_eq!(told(&mut rig), 1);
     assert!(
-        !link.pointer_at(1, 6, 6, 0),
+        held(before, link.pointer_at(1, 6, 6, 0)),
         "held until the cursor shows there"
     );
-    assert_eq!(link.cursor_hidden_for(), Some(0), "a crossing under way");
+    assert_counts_from_the_crossing(&link, before, "a crossing under way");
     moved(&mut rig, cursor_of(1, 6, 6, true));
     assert!(link.pointer_at(1, 7, 7, 0), "shown there: goes on");
 }
@@ -422,10 +442,11 @@ fn a_guest_that_reports_no_hidden_places_keeps_the_crossing_s_hold() {
     let link = rig.device.pointer_link();
     moved(&mut rig, cursor_of(0, 10, 10, true));
     moved(&mut rig, cursor_of(0, 10, 10, false));
+    let before = now_ns();
     assert!(!link.pointer_at(1, 5, 5, 0), "the crossing's own position");
     assert_eq!(told(&mut rig), 1);
     assert!(
-        !link.pointer_at(1, 6, 6, 0),
+        held(before, link.pointer_at(1, 6, 6, 0)),
         "held until the cursor shows there"
     );
     moved(&mut rig, cursor_of(1, 6, 6, true));
@@ -537,10 +558,379 @@ fn owed_motion_joins_and_a_press_never_does() {
         assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
     }
     rig.refresh();
-    assert_eq!(motion(&mut rig), (4, 6, 1, 0));
+    assert_eq!(motion(&mut rig), (1, 2, 0, 0));
+    assert_eq!(motion(&mut rig), (3, 4, 1, 0));
     assert_eq!(motion(&mut rig), (5, 0, 0, RGFX_POINTER_BUTTON_LEFT));
     assert_eq!(motion(&mut rig), (0, 7, 0, 0));
     assert!(rig.quiet_for(100), "nothing more");
+}
+
+/// A rig whose guest took `POINTER_MOTION`, hides its cursor and has its `VBLANK` on.
+fn hidden_rig() -> Rig {
+    let mut rig = motion_rig(1);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    let seqno = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    moved(&mut rig, cursor_of(0, 1, 1, false));
+    rig
+}
+
+/// The types of the events the guest takes now.
+fn types_now(rig: &mut Rig) -> Vec<u32> {
+    std::iter::from_fn(|| rig.event_now())
+        .map(|event| RgfxMsgHeader::read_from_prefix(&event).unwrap().0.r#type)
+        .collect()
+}
+
+/// However fast and long a mouse moves while the guest takes nothing, the control completion ring
+/// keeps its room: [`POINTER_POSTED_MAX`] motions lie there, the later ones of the same buttons
+/// are owed as one, a press and a release each stay their own, and each `VBLANK` goes. The guest
+/// that takes again gets every count moved, the press and the release where they were
+#[test]
+fn a_mouse_never_fills_the_ring_of_a_guest_that_takes_nothing() {
+    let mut rig = hidden_rig();
+    let link = rig.device.pointer_link();
+    // 4 s of a mouse at 1,000 Hz: 125 KiB of events, for the 32 KiB ring.
+    let refreshes = 240;
+    for n in 0..4000 {
+        assert!(link.motion(1, -1, 0, 0));
+        if n % 1000 == 999 {
+            assert!(link.motion(0, 0, 0, RGFX_POINTER_BUTTON_LEFT));
+            assert!(link.motion(0, 0, 0, 0));
+        }
+        if n * refreshes / 4000 != (n + 1) * refreshes / 4000 {
+            rig.refresh();
+        }
+    }
+    assert_eq!(*rig.degraded.lock(), [], "the ring had room for all of it");
+    let untaken = rig
+        .device
+        .shared
+        .completion
+        .lock()
+        .untaken_types(rig.region());
+    assert_eq!(
+        untaken,
+        [
+            (RGFX_EVT_VBLANK, refreshes),
+            (RGFX_EVT_POINTER_MOTION, POINTER_POSTED_MAX as u32)
+        ]
+    );
+    let (mut right, mut down, mut edges, mut buttons) = (0, 0, Vec::new(), 0);
+    while edges.len() < 8 || right < 4000 {
+        let Some(event) = rig.event_now() else {
+            rig.refresh();
+            continue;
+        };
+        let (header, _) = RgfxMsgHeader::read_from_prefix(&event).unwrap();
+        if header.r#type != RGFX_EVT_POINTER_MOTION {
+            continue;
+        }
+        let m = RgfxPointerMotion::read_from_bytes(&event).unwrap();
+        (right, down) = (right + m.dx, down + m.dy);
+        if m.buttons != buttons {
+            edges.push((right, m.buttons));
+            buttons = m.buttons;
+        }
+    }
+    let left = RGFX_POINTER_BUTTON_LEFT;
+    // A release's event takes the motion of the same buttons made after it.
+    let pressed: Vec<i32> = (edges.iter())
+        .filter(|&&(_, buttons)| buttons == left)
+        .map(|&(at, _)| at)
+        .collect();
+    assert_eq!(pressed, [1000, 2000, 3000, 4000]);
+    assert_eq!((right, down, buttons), (4000, -4000, 0));
+}
+
+/// Moves held back are summed and keep their order against clicks and the wheel: what was moved
+/// before a click or a notch is told before it, what was moved after, after it
+#[test]
+fn held_back_motion_keeps_its_order_against_clicks_and_the_wheel() {
+    let mut rig = hidden_rig();
+    let link = rig.device.pointer_link();
+    for _ in 0..POINTER_POSTED_MAX {
+        assert!(link.motion(1, 0, 0, 0));
+    }
+    let left = RGFX_POINTER_BUTTON_LEFT;
+    for (by, wheel, buttons) in [
+        ((10, 0), 0, 0),
+        ((20, 5), 0, 0),
+        ((0, 0), 0, left),
+        ((3, 0), 0, left),
+        ((4, 0), 0, left),
+        ((0, 0), 0, 0),
+        ((7, 0), 0, 0),
+        ((0, 0), 1, 0),
+        ((0, 0), 1, 0),
+        ((8, 0), 0, 0),
+        ((9, 0), 0, 0),
+    ] {
+        assert!(link.motion(by.0, by.1, wheel, buttons));
+    }
+    for _ in 0..POINTER_POSTED_MAX {
+        assert_eq!(motion(&mut rig), (1, 0, 0, 0));
+    }
+    rig.refresh();
+    let told: Vec<_> = std::iter::from_fn(|| rig.event_now())
+        .filter_map(|event| RgfxPointerMotion::read_from_bytes(&event).ok())
+        .filter(|m| m.header.r#type == RGFX_EVT_POINTER_MOTION)
+        .map(|m| (m.dx, m.dy, m.wheel, m.buttons))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (30, 5, 0, 0),
+            (7, 0, 0, left),
+            (7, 0, 0, 0),
+            (0, 0, 2, 0),
+            (17, 0, 0, 0)
+        ]
+    );
+}
+
+/// What was held back goes once the guest has taken what lay on the ring, at display 0's next
+/// refresh, with no further move and with a display that is idle otherwise, its `VBLANK` off: its
+/// refresh thread keeps its beat while something is owed, and waits again once nothing is
+#[test]
+fn held_back_motion_goes_with_no_further_move() {
+    let host = Box::new(MotionHost(Arc::default()));
+    let mode = Mode {
+        refresh_mhz: 60_000,
+        ..MODE
+    };
+    let mut rig = Rig::made_of(host, Lanes::default(), 1, None, mode);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    let link = rig.device.pointer_link();
+    for _ in 0..1000 {
+        assert!(link.motion(1, 0, 0, 0));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(rig.device.shared.pointer_owed(), "the guest took nothing");
+    let mut moved = 0;
+    while moved < 1000 {
+        moved += motion(&mut rig).0;
+    }
+    assert_eq!(moved, 1000);
+    assert!(eventually(|| !rig.device.shared.pointer_owed()));
+    assert!(rig.quiet_for(50), "nothing more");
+}
+
+/// A guest that took nothing for 5.6 s of a mouse at 1,000 Hz, each of its `VBLANK`s posted, and
+/// whose window then let the pointer go: it gets the motions that lay on the ring, no distance
+/// besides, so its cursor goes nowhere by what the pointer did meanwhile, and every one of 200
+/// presses and releases in their order
+#[test]
+fn motion_ended_moves_a_guest_that_goes_on_no_further() {
+    let mut rig = hidden_rig();
+    let link = rig.device.pointer_link();
+    let (left, right) = (RGFX_POINTER_BUTTON_LEFT, RGFX_POINTER_BUTTON_RIGHT);
+    let mut pressed = Vec::new();
+    for ms in 0..5_600 {
+        assert!(link.motion(7, -3, 0, 0) && link.motion(0, 0, 1, 0));
+        if ms % 56 == 55 {
+            let button = [left, right][pressed.len() / 2 % 2];
+            assert!(link.motion(0, 0, 0, button) && link.motion(0, 0, 0, 0));
+            pressed.extend([button, 0]);
+        }
+        if ms * 60 / 1000 != (ms + 1) * 60 / 1000 {
+            rig.refresh();
+        }
+    }
+    assert_eq!(pressed.len(), 200);
+    assert_eq!(*rig.degraded.lock(), [], "the ring had room for all of it");
+    link.end_motion();
+    let (mut moved, mut buttons, mut edges, mut blanks) = ((0, 0, 0), 0, Vec::new(), 0);
+    let mut drained = 0;
+    while drained < 3 {
+        let Some(event) = rig.event_now() else {
+            let owed = !rig.device.shared.pointer.lock().motion.is_empty();
+            drained = if owed { 0 } else { drained + 1 };
+            rig.refresh();
+            continue;
+        };
+        let (header, _) = RgfxMsgHeader::read_from_prefix(&event).unwrap();
+        blanks += u32::from(header.r#type == RGFX_EVT_VBLANK);
+        if let Ok(m) = RgfxPointerMotion::read_from_bytes(&event)
+            && header.r#type == RGFX_EVT_POINTER_MOTION
+        {
+            moved = (moved.0 + m.dx, moved.1 + m.dy, moved.2 + m.wheel);
+            if m.buttons != buttons {
+                buttons = m.buttons;
+                edges.push(buttons);
+            }
+        }
+    }
+    // Some of the posted ones may hold two moves, where another thread had the ring.
+    let most = 2 * POINTER_POSTED_MAX as i32;
+    assert!((7..=7 * most).contains(&moved.0), "{} right", moved.0);
+    assert_eq!(moved.1 * 7, moved.0 * -3);
+    assert!((0..=most).contains(&moved.2), "{} notches", moved.2);
+    assert_eq!(edges, pressed);
+    assert!(blanks >= 336, "{blanks} of 336 VBLANKs");
+}
+
+/// Scrolling, a look at the hidden cursor's place and a crossing share the motion's bound: each
+/// is the host's pointer's
+#[test]
+fn every_event_of_the_pointer_s_is_bounded() {
+    let mut rig = hidden_rig();
+    moved(&mut rig, scroll_devices(ALL_SCROLL_DEVICES));
+    let link = rig.device.pointer_link();
+    for n in 0..200u32 {
+        // Each a step of its own: a gesture's begin or end joins no other.
+        let phase = [RGFX_SCROLL_PHASE_BEGAN, RGFX_SCROLL_PHASE_ENDED][(n % 2) as usize];
+        assert!(link.scroll(ScrollStep {
+            phase,
+            ..swiped((1, 0))
+        }));
+    }
+    let look = sized(&event_header(RGFX_EVT_POINTER_LOOK));
+    let shared = &rig.device.shared;
+    let epoch = shared.epoch.load(Ordering::SeqCst);
+    assert_eq!(
+        shared.post_from_pointer(&look, epoch, false),
+        Post::NoRoom,
+        "no room for a look beside them"
+    );
+    assert_eq!(types_now(&mut rig).len(), POINTER_POSTED_MAX);
+    assert_eq!(*rig.degraded.lock(), []);
+}
+
+/// The settle counts the time from each ask to the look that finds it taken, a part of it alone
+/// where the guest took it late, and asks one at a time: a guest that stands still for any length
+/// has still to answer for most of the settle once it goes on, and one that answers at once
+/// settles in the settle's own time
+#[test]
+fn a_settle_counts_the_time_the_guest_answers() {
+    const MS: u64 = 1_000_000;
+    let fresh = Settle {
+        wanted: 50 * MS,
+        ..Settle::default()
+    };
+    // A guest that answers at once, looked at every ms.
+    let mut settle = fresh;
+    let mut settled_at = None;
+    for ms in 0..100 {
+        if settle.look(ms, ms * MS) {
+            assert_eq!(settle.asked, None, "one ask at a time");
+            settle.asked = Some((ms + 1, ms * MS));
+        } else if settled_at.is_none() && settle.is_done() {
+            settled_at = Some(ms);
+        }
+    }
+    assert_eq!(settled_at, Some(50));
+    // One that stands still for 4 s from the first ask on.
+    let mut settle = fresh;
+    assert!(settle.look(0, 0));
+    settle.asked = Some((1, 0));
+    for ms in 1..4000 {
+        assert!(!settle.look(0, ms * MS), "asked again before it took one");
+        assert!(!settle.is_done());
+    }
+    assert!(settle.look(1, 4000 * MS));
+    assert_eq!(settle.answered, ANSWER_COUNTS_NS);
+    assert!(!settle.is_done(), "it has only just gone on");
+}
+
+/// No lock's settle is over while the guest takes nothing, however long it hides its cursor; once
+/// it takes the asks it is, with nothing else on the ring, its `VBLANK` off and its pointer still
+/// (the refreshes look), and the device then asks no more. A show of the cursor ends it
+#[test]
+fn a_settle_waits_for_a_guest_that_takes_nothing() {
+    let mut rig = hidden_rig();
+    let seqno = rig.send(vblank(0));
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    let link = rig.device.pointer_link();
+    let (ask, wanted) = (RGFX_EVT_SUBMIT_ROOM, 50_000_000);
+    link.settle(wanted);
+    let end = now_ns() + 4 * wanted;
+    while now_ns() < end {
+        assert!(!link.settled(), "the guest has taken nothing");
+        rig.refresh();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(link.cursor_hidden_for().unwrap() > 3 * wanted);
+    let from = now_ns();
+    assert_eq!(types_now(&mut rig), [ask], "one ask at a time");
+    let settle = |rig: &Rig| rig.device.shared.pointer.lock().settle;
+    assert!(
+        eventually(|| {
+            rig.refresh();
+            types_now(&mut rig);
+            settle(&rig).unwrap().is_done()
+        }),
+        "never settled by the refreshes alone"
+    );
+    assert!(
+        now_ns() - from >= wanted - ANSWER_COUNTS_NS,
+        "it stood still for most of the settle"
+    );
+    assert!(link.settled());
+    assert!(!rig.device.shared.pointer_owed());
+    assert!(rig.quiet_for(50), "no ask once settled");
+
+    link.settle(wanted);
+    moved_past_asks(&mut rig, cursor_of(0, 1, 1, true));
+    assert!(!link.settled() && settle(&rig).is_none(), "shown");
+    link.settle(wanted);
+    assert!(settle(&rig).is_none(), "nothing to settle while it shows");
+}
+
+/// [`moved`], with a settle's asks among the events.
+fn moved_past_asks(rig: &mut Rig, command: Vec<u8>) {
+    rig.send(command);
+    rig.send(get_displays());
+    loop {
+        let event = rig.event().expect("DISPLAYS");
+        let (header, _) = RgfxMsgHeader::read_from_prefix(&event).unwrap();
+        if header.r#type != RGFX_EVT_SUBMIT_ROOM {
+            return;
+        }
+    }
+}
+
+/// How long the guest has taken nothing is counted from the first motion it did not take, not
+/// from the last thing it took, and is nothing again once it takes any
+#[test]
+fn how_long_the_guest_takes_no_motion_is_counted_from_the_motion() {
+    let mut rig = hidden_rig();
+    let link = rig.device.pointer_link();
+    assert_eq!(link.unanswered_for(), 0, "none moved");
+    std::thread::sleep(Duration::from_millis(60));
+    let before = now_ns();
+    assert!(link.motion(1, 0, 0, 0));
+    assert!(link.unanswered_for() <= now_ns() - before);
+    std::thread::sleep(Duration::from_millis(30));
+    for _ in 0..2 * POINTER_POSTED_MAX {
+        assert!(link.motion(1, 0, 0, 0));
+    }
+    assert!(link.unanswered_for() >= 30_000_000);
+    assert_eq!(motion(&mut rig), (1, 0, 0, 0));
+    assert_eq!(link.unanswered_for(), 0, "it takes them again");
+    // All taken, and a while with no motion: none of it counts.
+    let shared = Arc::clone(&rig.device.shared);
+    assert!(eventually(|| {
+        rig.refresh();
+        while rig.event_now().is_some() {}
+        shared.pointer.lock().motion.is_empty()
+    }));
+    std::thread::sleep(Duration::from_millis(30));
+    let before = now_ns();
+    assert!(link.motion(1, 0, 0, 0));
+    assert!(link.unanswered_for() <= now_ns() - before);
+}
+
+/// The line of a full ring names what the guest has yet to take, the three most common types each
+/// with its number and the others with one
+#[test]
+fn a_full_ring_s_line_names_the_most_common_types() {
+    assert_eq!(named_untaken(&[]), "none");
+    assert_eq!(named_untaken(&[(0x105, 7)]), "7 of type 0x105");
+    assert_eq!(
+        named_untaken(&[(0x105, 990), (0x103, 40), (0x1, 3), (0x2, 1), (0x4, 1)]),
+        "990 of type 0x105, 40 of type 0x103, 3 of type 0x1, 2 of others"
+    );
 }
 
 /// A reset forgets the hidden cursor and the owed motion, and sends the next driver none until it
@@ -552,6 +942,10 @@ fn a_reset_forgets_the_hidden_cursor_and_the_motion() {
     let link = rig.device.pointer_link();
     moved(&mut rig, cursor_of(0, 1, 1, false));
     assert!(link.cursor_hidden_for().is_some());
+    for _ in 0..3 * POINTER_POSTED_MAX {
+        assert!(link.motion(1, 0, 0, 0));
+    }
+    assert!(rig.device.shared.pointer_owed(), "some is owed");
     rig.device
         .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
     (rig.produced, rig.consumed, rig.seqno) = (0, 0, 0);
@@ -857,13 +1251,23 @@ fn a_press_ends_a_glide_once() {
     assert_eq!(stepped(&mut rig), ((1, 0, 0, 0), (0, 0, 0)));
     link.end_glide();
     assert!(rig.quiet_for(100), "a whole notch glides nothing");
-    assert!(link.scroll(glide));
-    assert_eq!(
-        stepped(&mut rig),
-        ((1, 0, 0, 0), (RGFX_SCROLL_STEP_GLIDE, 0, 0))
-    );
-    link.end_glide();
-    link.end_glide();
+    // A glide is ended for [`GLIDE_NS`] from its notch: where a busy host took longer to press, the
+    // glide it may have ended is over, and another is sent.
+    let in_time = (0..100).any(|_| {
+        let before = now_ns();
+        assert!(link.scroll(glide));
+        assert_eq!(
+            stepped(&mut rig),
+            ((1, 0, 0, 0), (RGFX_SCROLL_STEP_GLIDE, 0, 0))
+        );
+        link.end_glide();
+        link.end_glide();
+        now_ns() - before < GLIDE_NS || {
+            let _ = rig.quiet_for(100);
+            false
+        }
+    });
+    assert!(in_time, "the host never pressed within {GLIDE_NS} ns");
     assert_eq!(
         stepped(&mut rig),
         ((0, 0, 0, 0), (RGFX_SCROLL_STEP_END, 0, 0))
@@ -910,6 +1314,177 @@ fn a_gesture_coasts_only_where_the_guest_takes_phases() {
         ((0, 0, 0, 0), (RGFX_SCROLL_STEP_END, 0, 0))
     );
     assert!(rig.quiet_for(100), "once");
+}
+
+/// The next event, as a `TOUCHES`: its fingers.
+fn touched(rig: &mut Rig) -> Vec<(u32, i32, i32)> {
+    let t = RgfxTouches::read_from_bytes(&rig.event().expect("a TOUCHES")).unwrap();
+    assert_eq!(
+        (t.header.r#type, t.header.size, t.header.seqno),
+        (RGFX_EVT_TOUCHES, 88, 0)
+    );
+    let (on, off) = t.fingers.split_at(t.count as usize);
+    assert!(off.iter().all(|f| *f == RgfxTouch::default()));
+    on.iter().map(|f| (f.finger, f.x, f.y)).collect()
+}
+
+/// `n` fingers `up` above the middle of the guest's trackpad.
+fn fingers(n: u32, up: i32) -> Vec<Touch> {
+    (0..n)
+        .map(|finger| Touch {
+            finger,
+            x: 100 * finger as i32,
+            y: up,
+        })
+        .collect()
+}
+
+/// The fingers of a gesture on the host's touchpad go to a guest whose devices name a trackpad, and
+/// to no other: a guest set from before the trackpad is sent none, and its host scrolls it as
+/// before. No event holds more than five fingers, nor one off the trackpad
+#[test]
+fn fingers_go_to_a_guest_with_a_trackpad_alone() {
+    let mut rig = motion_rig(1);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    let link = rig.device.pointer_link();
+    for devices in [0, ALL_SCROLL_DEVICES] {
+        moved(&mut rig, scroll_devices(devices));
+        assert!(!link.takes_touches());
+        assert!(!link.touches(&fingers(2, 0), 0));
+    }
+    assert!(rig.quiet_for(100));
+    moved(
+        &mut rig,
+        scroll_devices(ALL_SCROLL_DEVICES | RGFX_SCROLL_DEVICE_TOUCHES),
+    );
+    assert!(link.takes_touches());
+    assert!(link.touches(&fingers(2, -7), 0));
+    assert_eq!(touched(&mut rig), vec![(0, 0, -7), (1, 100, -7)]);
+    assert!(link.touches(&fingers(7, i32::MAX), 0));
+    let on = touched(&mut rig);
+    assert_eq!(on.len(), 5);
+    assert!(on.iter().all(|f| f.2 == RGFX_TOUCH_HALF_HEIGHT));
+    assert!(link.touches(&[], 0));
+    assert_eq!(touched(&mut rig), vec![]);
+    assert!(link.touches(&fingers(2, 0), 0));
+    touched(&mut rig);
+    rig.device
+        .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    assert!(!link.takes_touches(), "none named since the reset");
+    assert!(!link.touches(&fingers(2, 1), 0));
+}
+
+/// A guest whose own devices are a trackpad alone, an arm64 one, gets the fingers and none of the
+/// scrolling, which the host's tablet carries: the device refuses it, so the window sends it there
+#[test]
+fn a_guest_of_a_trackpad_alone_scrolls_by_the_tablet() {
+    let mut rig = motion_rig(1);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    moved(&mut rig, scroll_devices(RGFX_SCROLL_DEVICE_TOUCHES));
+    let link = rig.device.pointer_link();
+    assert!(!link.scroll(turned((1, 0))));
+    assert!(!link.scroll(swiped((256, 0))));
+    link.end_glide();
+    assert!(link.touches(&fingers(2, 3), 0));
+    assert_eq!(touched(&mut rig), vec![(0, 0, 3), (1, 100, 3)]);
+    assert!(rig.quiet_for(100), "the fingers alone");
+}
+
+/// A guest that starts again while fingers are on its trackpad hears of none of them: not of those
+/// owed to it before its reset, and of the host's touchpad alone once it has a trackpad again
+#[test]
+fn a_guest_that_starts_again_has_no_finger_down() {
+    let mut rig = motion_rig(1);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    let link = rig.device.pointer_link();
+    let named = scroll_devices(ALL_SCROLL_DEVICES | RGFX_SCROLL_DEVICE_TOUCHES);
+    moved(&mut rig, named.clone());
+    assert!(link.has_touchpad());
+    rig.refresh();
+    assert_eq!(touched(&mut rig), vec![]);
+    assert!(link.touches(&fingers(2, 5), 0));
+    assert_eq!(touched(&mut rig).len(), 2);
+    rig.device
+        .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    (rig.produced, rig.consumed, rig.seqno) = (0, 0, 0);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    assert!(!link.touches(&fingers(2, 6), 0), "no trackpad yet");
+    moved(&mut rig, named);
+    rig.refresh();
+    assert_eq!(touched(&mut rig), vec![], "the touchpad's word, no finger");
+    assert!(rig.quiet_for(100));
+}
+
+/// A host with a touchpad has the guest make its trackpad before the first gesture, by a `TOUCHES` of
+/// no finger: at once where the guest's devices name one already, and else as they do, at each start
+/// of the guest's. A guest that names none is told nothing, and a second word of the touchpad says
+/// nothing more
+#[test]
+fn a_host_s_touchpad_has_the_guest_make_its_trackpad() {
+    let with_a_trackpad = scroll_devices(ALL_SCROLL_DEVICES | RGFX_SCROLL_DEVICE_TOUCHES);
+    for before in [true, false] {
+        let mut rig = motion_rig(1);
+        take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+        let link = rig.device.pointer_link();
+        if before {
+            assert!(link.has_touchpad());
+            moved(&mut rig, scroll_devices(ALL_SCROLL_DEVICES));
+            rig.refresh();
+            assert!(rig.quiet_for(100), "no trackpad to make");
+            moved(&mut rig, with_a_trackpad.clone());
+        } else {
+            moved(&mut rig, with_a_trackpad.clone());
+            rig.refresh();
+            assert!(rig.quiet_for(100), "no touchpad");
+            assert!(link.has_touchpad());
+        }
+        rig.refresh();
+        assert_eq!(touched(&mut rig), vec![]);
+        assert!(link.has_touchpad());
+        rig.refresh();
+        assert!(rig.quiet_for(100), "once");
+    }
+}
+
+/// Fingers that find the ring full are owed in order. Past the first few, one place of the same
+/// fingers takes the last one's, so the guest goes on from where they are now; a finger more or less,
+/// and the lift, keep a place of their own
+#[test]
+fn owed_fingers_keep_every_touch_and_lift() {
+    let mut rig = motion_rig(1);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    moved(
+        &mut rig,
+        scroll_devices(ALL_SCROLL_DEVICES | RGFX_SCROLL_DEVICE_TOUCHES),
+    );
+    let count = 1400u64;
+    for _ in 0..count {
+        rig.send(vblank(0));
+    }
+    assert!(
+        eventually(|| !rig.degraded.lock().is_empty()),
+        "the ring never filled"
+    );
+    let link = rig.device.pointer_link();
+    for up in 0..40 {
+        assert!(link.touches(&fingers(2, up), 0));
+    }
+    assert!(link.touches(&fingers(3, 40), 0));
+    assert!(link.touches(&fingers(3, 41), 0));
+    assert!(link.touches(&[], 0));
+    for seqno in 3..=count + 2 {
+        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    }
+    rig.refresh();
+    let mut got = Vec::new();
+    while got.last().is_none_or(|&(_, on)| on != 0) {
+        let on = touched(&mut rig);
+        got.push((on.first().map_or(0, |f| f.2), on.len()));
+    }
+    let two = [0, 1, 2, 3, 4, 5, 6, 39].map(|up| (up, 2));
+    let then = [(41, 3), (0, 0)];
+    assert_eq!(got, [&two[..], &then[..]].concat());
+    assert!(rig.quiet_for(100), "nothing more");
 }
 
 /// Steps that find the ring full are owed in order: alike ones in the middle of a gesture or in

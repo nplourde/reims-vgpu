@@ -46,6 +46,27 @@ pub type ViewImports<P> = Arc<
 /// over the view at that address goes, and its [`KnownSwitch`].
 pub type ViewImport = (u64, Box<dyn FnOnce() + Send>, KnownSwitch);
 
+/// A platform's direct zero-remap import of a pages block's host RAM runs (`(ptr, len)` per
+/// contiguous run) as a Shared copy block it knows ([`ApiPlatform::view_run_imports`]), avoiding
+/// host VM remapping and teardown TLB shootdowns for views that are imported as copies.
+pub type ViewRunImports<P> = Arc<
+    dyn Fn(
+            &<P as Platform>::Device,
+            &[(HostPtr, u64)],
+            u64,
+            PagesAccess,
+            Box<dyn FnOnce() + Send>,
+        ) -> Option<ViewRunImport>
+        + Send
+        + Sync,
+>;
+
+/// A pages block's scattered host RAM runs imported as a block the platform knows
+/// ([`ViewRunImports`]): the import's GPU address, the contiguous Shared copy host address keyed
+/// in `KnownBlocks` for pinned `BUFFER_OVER_PAGES` buffers, what forgets the block, and its
+/// [`KnownSwitch`].
+pub type ViewRunImport = (u64, HostPtr, Box<dyn FnOnce() + Send>, KnownSwitch);
+
 /// What switches a platform's known import of a pages block's view ([`ViewImports`]) between
 /// known and not, the import kept either way: `false` forgets the block for now, so no buffer
 /// pinned at an address in it is made in it, and `true` knows it again at its address. It answers
@@ -143,6 +164,13 @@ pub trait ApiPlatform: Platform {
     fn is_process(platform: &Arc<Self>) -> bool {
         let _ = platform;
         false
+    }
+
+    /// Keeps the program's code, and that of `device`'s driver, in memory the host does not drop,
+    /// asked for by the first graphics device on the process's platform
+    /// (`reims_vgpu_vulkan::os::keep_code_in_memory`). Nothing by default.
+    fn keep_code_in_memory(&self, device: &Self::Device) {
+        let _ = device;
     }
 
     /// The Metal device a config names: `None` is the system's default device, `Some(id)` the
@@ -328,14 +356,26 @@ pub trait ApiPlatform: Platform {
         None
     }
 
+    /// Optional direct zero-remap import path ([`ViewRunImports`]) that copies guest RAM runs
+    /// directly into a known Shared copy block without remapping host virtual memory. Used for
+    /// read-only and unchanging pages blocks, which the Vulkan platform always imports as copies.
+    fn view_run_imports(&self) -> Option<ViewRunImports<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Whether an import of host memory ([`Self::view_imports`]) may write bytes of its pages back
     /// as it found them while it is made, so that a write of the guest's meanwhile is lost: a
     /// graphics device on such a platform answers a pages block's `SURFACE_PAGES` once its view's
     /// import is made, not before (it offers no `IMPORT_ADDRESSES_LATER`), and a `SET_SCANOUT`
-    /// once the scanout's pages are imported (`graphics::sink`, "The import"); and it waits before
-    /// a pages block's import for the GPU work that may write the pages through an earlier one, which
-    /// the import undoes too (`graphics::decode::surface_pages`, "An import over pages imported
-    /// already"). False by default.
+    /// once the scanout's pages are imported (`graphics::sink`, "The import"); it imports each
+    /// block of the region once while someone holds it (`graphics::decode::region_stretch`,
+    /// "Blocks"); and it waits before a pages block's import for the GPU work that may write the
+    /// pages through an earlier one, which the import undoes too
+    /// (`graphics::decode::surface_pages`, "An import over pages imported already"). False by
+    /// default.
     fn imports_write_pages(&self) -> bool {
         false
     }

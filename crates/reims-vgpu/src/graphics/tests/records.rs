@@ -5,11 +5,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+
+/// A session of VideoToolbox's paravirtual path, made again by a load.
+mod paravirtual_video;
+
 use crate::pool::{
     BlockCapture, BlockError, BlockId, BlockInfo, BlockSource, MemoryClass, ReplayIdentity,
 };
 use decode::record::Holds;
 use decode::refused::Cause;
+use reims_vgpu_graphics::wire::{RGFX_CMD_VIDEO_SESSION_CREATE, RgfxVideoSessionCreate};
 use reims_vgpu_vulkan::core::platform::made_again;
 use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
 use reims_vgpu_vulkan::core::testkit::impls::resource::{CONTENTS_PIECE, KEPT_ADDRESSES};
@@ -86,6 +91,7 @@ impl BlockSource for Blocks {
             opaque_buffer_address: block.0,
             opaque_memory_address: 0,
             imported: false,
+            buffers_only: false,
         })
     }
 
@@ -110,6 +116,7 @@ impl BlockSource for Blocks {
             opaque_buffer_address: 0,
             opaque_memory_address: 0,
             imported: false,
+            buffers_only: false,
         }))
     }
 
@@ -187,7 +194,12 @@ struct Machine {
     guest: Guest,
     /// The guest's RAM, [`RAM_PAGES`] pages from [`SURFACE_RAM`], mapped while the device lives.
     ram: GuestRam,
+    /// What makes the host's side of VideoToolbox's paravirtual path, where it has one.
+    videos: Option<Videos>,
 }
+
+/// What makes a [`Machine`]'s host's side of VideoToolbox's paravirtual path.
+type Videos = Arc<dyn Fn() -> paravirt::Host>;
 
 /// How many pages of RAM a [`Machine`]'s guest has.
 const RAM_PAGES: u64 = 16;
@@ -199,6 +211,16 @@ impl Machine {
     /// A device on a platform of its own, made to load a snapshot where `loads`, whose platform
     /// gives an import back at its address where `takes_imports`.
     fn made(loads: bool, unified: bool, takes_imports: bool) -> Machine {
+        Machine::made_with(loads, unified, takes_imports, None)
+    }
+
+    /// [`Self::made`], with the host's side of VideoToolbox's paravirtual path `videos` makes.
+    fn made_with(
+        loads: bool,
+        unified: bool,
+        takes_imports: bool,
+        videos: Option<Videos>,
+    ) -> Machine {
         let platform = Arc::new(FakePlatform::new());
         platform.device().set_unified_memory(unified);
         let blocks = Arc::new(Blocks::default());
@@ -225,6 +247,7 @@ impl Machine {
         let config = GraphicsConfig {
             loads_snapshot: loads,
             memory_map: Some(map),
+            vt: videos.as_ref().map(|make| Arc::new(make())),
             ..GraphicsConfig::default()
         };
         let device = GraphicsDevice::with_platform(Arc::clone(&platform), config).unwrap();
@@ -238,6 +261,7 @@ impl Machine {
             imports,
             guest,
             ram,
+            videos,
         }
     }
 
@@ -432,34 +456,7 @@ impl Machine {
     /// held it, but for the address of one over an import where the platform gives none back, every
     /// block with its bytes, and a save of the resumed one holds what the first did.
     fn resumed(&self) -> Machine {
-        let bytes = saved(&self.device).unwrap();
-        let mut next = Machine::made(true, self.unified, self.takes_imports);
-        // What it would pick itself is the other way about: what the guest was told is kept.
-        let answer = self.platform.world().in_place_answer();
-        next.platform.world().answer_in_place(answer.map(|a| !a));
-        // The guest's RAM and the region are the VM's memory, which its host moves.
-        for range in self.ram.ranges() {
-            let mut bytes = vec![0; usize::try_from(range.physical().physical_length).unwrap()];
-            let at = range.physical_address;
-            assert!(self.ram.read(at, &mut bytes) && next.ram.write(at, &bytes));
-        }
-        for (at, length) in [
-            (0, RGFX_ALLOCATIONS_OFFSET as usize),
-            (RGFX_CONTEXT_ALLOCATIONS_OFFSET as usize, 0x10_0000),
-        ] {
-            // SAFETY: both regions are longer, mapped while their devices live, and nothing else
-            // writes either: the first's guest sends nothing, and the second has none yet.
-            unsafe {
-                let from = self.device.region_base().add(at).cast_const();
-                let to = next.device.region_base().add(at);
-                std::ptr::copy_nonoverlapping(from, to, length);
-            }
-        }
-        loaded(&next.device, &bytes).unwrap_or_else(|refused| panic!("{}", refused.why()));
-        next.guest.produced = self.guest.produced;
-        next.guest.consumed = self.guest.consumed;
-        next.guest.seqno = self.guest.seqno;
-
+        let (next, bytes) = self.loaded_elsewhere();
         let objects = |machine: &Machine| {
             let mut objects = machine.objects();
             if !self.takes_imports {
@@ -496,11 +493,63 @@ impl Machine {
         next
     }
 
+    /// The machine suspended and loaded in another process, and the save it was loaded from.
+    fn loaded_elsewhere(&self) -> (Machine, Vec<u8>) {
+        let videos = self.videos.clone();
+        let mut next = Machine::made_with(true, self.unified, self.takes_imports, videos);
+        // What it would pick itself is the other way about: what the guest was told is kept.
+        let answer = self.platform.world().in_place_answer();
+        next.platform.world().answer_in_place(answer.map(|a| !a));
+        let mut bytes = Vec::new();
+        let written = self.device.snapshot_save(&mut |saved| {
+            // While the device stands still, as a video goes on after the save, and may post to it.
+            if bytes.is_empty() {
+                self.moves_memory_to(&next);
+            }
+            bytes.extend_from_slice(saved);
+            true
+        });
+        assert!(written.is_ok());
+        loaded(&next.device, &bytes).unwrap_or_else(|refused| panic!("{}", refused.why()));
+        next.guest.produced = self.guest.produced;
+        next.guest.consumed = self.guest.consumed;
+        next.guest.seqno = self.guest.seqno;
+        (next, bytes)
+    }
+
+    /// Copies the guest's RAM and the region, the VM's memory, which its host moves, to `next`'s.
+    fn moves_memory_to(&self, next: &Machine) {
+        for range in self.ram.ranges() {
+            let mut bytes = vec![0; usize::try_from(range.physical().physical_length).unwrap()];
+            let at = range.physical_address;
+            assert!(self.ram.read(at, &mut bytes) && next.ram.write(at, &bytes));
+        }
+        for (at, length) in [
+            (0, RGFX_ALLOCATIONS_OFFSET as usize),
+            (RGFX_CONTEXT_ALLOCATIONS_OFFSET as usize, 0x10_0000),
+        ] {
+            // SAFETY: both regions are longer, mapped while their devices live, and nothing else
+            // writes either: the first stands still and its guest sends nothing, and the second has
+            // no guest yet.
+            unsafe {
+                let from = self.device.region_base().add(at).cast_const();
+                let to = next.device.region_base().add(at);
+                std::ptr::copy_nonoverlapping(from, to, length);
+            }
+        }
+    }
+
     /// `ring` of the machine this one was resumed from, as its guest goes on with it here.
     fn ring(&self, ring: &QueueRing) -> QueueRing {
         let mut on = QueueRing::new(&self.device, ring.submit_off, ring.complete_off, ring.data);
         (on.produced, on.consumed) = (ring.produced, ring.consumed);
         on
+    }
+
+    /// Saves the device, which nothing refuses.
+    fn allowed(&self) {
+        let refused = saved(&self.device).err();
+        assert_eq!(refused.as_ref().map(Refused::why), None, "a save refused");
     }
 
     /// The save's refusal.
@@ -1571,6 +1620,68 @@ fn the_buffers_in_a_stretch_of_the_region_share_its_import_across_a_load() {
     assert_eq!(live(&vm), 0);
 }
 
+/// Where an import may write bytes of its pages back as it found them (a Windows host's), each block
+/// of the kext's is imported once, whole, for as long as someone holds it: every buffer and heap over
+/// it, of each process that holds it, is a range of that import, those whose bytes overlap in part
+/// among them, and a create after the last of them went finds it still. A shared block's goes at its
+/// release, whoever closed before, and any other's with its holder's close; blocks given out anew in
+/// memory still imported take no import of their own
+#[test]
+fn a_block_is_imported_once_while_held_where_imports_write() {
+    const SIZE: u64 = 0x1_0000;
+    crate::platform::fake_imports_write_pages();
+    let mut vm = Machine::booted();
+    let shared = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x10_0000;
+    let own = shared + 2 * SIZE;
+    let made = |vm: &Machine| vm.imports.made.load(Ordering::SeqCst);
+    let live = |vm: &Machine| vm.imports.live.lock().len();
+    let address = |vm: &Machine, id| vm.device.decoder_gpu_address(id);
+    vm.send(block_share(1, shared, SIZE, true));
+    vm.send(block_share(2, shared, SIZE, true));
+    let [first, overlaps, heap, again] = [obj(1, 10), obj(2, 10), obj(2, 11), obj(2, 12)];
+    vm.send(buffer_over_host_memory(first, shared, 0x3000));
+    vm.settled(1);
+    vm.send(buffer_over_host_memory(overlaps, shared + 0x1000, 0x4000));
+    vm.send(region_heap(heap, shared + 0x4000));
+    vm.settled(2);
+    let import = address(&vm, first).unwrap();
+    assert!(vm.address_of(first) == (RGFX_STATUS_OK, import));
+    assert_eq!(address(&vm, overlaps), Some(import + 0x1000));
+    assert_eq!(address(&vm, heap), Some(import + 0x4000));
+    assert_eq!((made(&vm), live(&vm)), (1, 1));
+
+    // The last object goes, and the first process with it: the block is the second's still.
+    for (context, id) in [(1, first), (2, overlaps), (2, heap)] {
+        vm.send(object_destroy(id));
+        vm.settled(context);
+    }
+    assert_eq!(vm.answered(context_close(1)), RGFX_STATUS_OK);
+    assert_eq!((made(&vm), live(&vm)), (1, 1));
+    vm.send(buffer_over_host_memory(again, shared, SIZE));
+    vm.settled(2);
+    assert_eq!((address(&vm, again), made(&vm)), (Some(import), 1));
+
+    // Its holder closes too, and the block's release, by whichever was last, ends the import.
+    vm.send(block_grant(3, own, SIZE));
+    vm.send(buffer_over_host_memory(obj(3, 10), own, SIZE));
+    vm.settled(3);
+    assert_eq!((made(&vm), live(&vm)), (2, 2));
+    assert_eq!(vm.answered(context_close(2)), RGFX_STATUS_OK);
+    assert_eq!(live(&vm), 2);
+    assert_eq!(vm.answered(block_release(2, shared, SIZE)), RGFX_STATUS_OK);
+    assert_eq!(live(&vm), 1);
+
+    // A part of a block given out anew before the import went lies in it, and keeps it.
+    vm.send(object_destroy(obj(3, 10)));
+    vm.send(block_grant(4, own, 0x4000));
+    vm.send(buffer_over_host_memory(obj(4, 10), own, 0x4000));
+    vm.settled(4);
+    assert_eq!(vm.answered(context_close(3)), RGFX_STATUS_OK);
+    assert_eq!((made(&vm), live(&vm)), (2, 1));
+    assert_eq!(vm.answered(context_close(4)), RGFX_STATUS_OK);
+    assert!(eventually(|| live(&vm) == 0));
+}
+
 /// Pages blocks of two processes over the same pages share one view and its import, and share it
 /// again after a load, which makes it once; one its process maps read-only keeps an import apart
 #[test]
@@ -1881,7 +1992,7 @@ fn a_save_is_refused_while_anything_holds_an_address_that_would_not_come_back() 
         vm.pages_block(1, pages, &[(7, 2)], 0);
         vm.send(buffer_over_block(&vm, buffer, pages, 0));
         vm.settled(1);
-        assert!(saved(&vm.device).is_ok());
+        vm.allowed();
         hold(&mut vm);
         vm.settled(1);
         let why = vm.refused();
@@ -1900,6 +2011,32 @@ fn a_save_is_refused_while_anything_holds_an_address_that_would_not_come_back() 
     vm.settled(1);
     let why = vm.refused();
     assert!(why.contains("1 GPU object(s) (1 "), "{why}");
+    // A Shared buffer over the region at the host's own address: a bundle that waits for a block's
+    // import asks about it, and holds none by that.
+    let mut vm = Machine::booted_elsewhere();
+    vm.send(block_grant(1, pages, 0x1_0000));
+    vm.send(buffer_over_host_memory(buffer, pages, 0x1000));
+    vm.settled(1);
+    vm.allowed();
+    assert_eq!(vm.address_of(buffer).0, RGFX_STATUS_OK);
+    vm.settled(1);
+    vm.allowed();
+    // A `Managed` one and a heap there refuse the save from their create on, and the ask changes
+    // nothing.
+    let bytes = buffer_over_host_memory(buffer, pages, 0x1000);
+    let mut managed = RgfxBufferOverHostMemory::read_from_bytes(&bytes).unwrap();
+    managed.options = 1 << 4;
+    for create in [managed.as_bytes().to_vec(), region_heap(buffer, pages)] {
+        let mut vm = Machine::booted_elsewhere();
+        vm.send(block_grant(1, pages, 0x1_0000));
+        vm.send(create);
+        vm.settled(1);
+        let why = vm.refused();
+        assert!(why.contains("1 GPU object(s) (1 "), "{why}");
+        assert_eq!(vm.address_of(buffer).0, RGFX_STATUS_OK);
+        vm.settled(1);
+        assert_eq!(vm.refused(), why);
+    }
     // A guest that takes the address in the block's answer holds it as long as the block.
     let mut vm = Machine::made(false, true, false).up(0, 0);
     assert_ne!(vm.pages_block(1, pages, &[(7, 2)], 0), 0);
@@ -1907,11 +2044,64 @@ fn a_save_is_refused_while_anything_holds_an_address_that_would_not_come_back() 
     assert!(why.contains("0 GPU object(s) and 1 block(s)"), "{why}");
 }
 
+/// A `Managed` buffer over a no-copy one, made at no address of the guest's, holds no save where the
+/// platform gives no import back at its address: it comes back over its copy, with a texture over
+/// it, and so again. One the guest asked the address of, or placed at its copy's as a bundle did
+/// that asked it at the create, refuses the save, until it is gone
+#[test]
+fn a_managed_buffer_over_an_app_s_own_memory_holds_a_save_only_where_its_address_was_told() {
+    let [pages, ..] = REGION_BLOCKS;
+    let [copy, managed, texture] = [10, 11, 12].map(|n| obj(1, n));
+    let made = |at_copy: bool| {
+        let mut vm = Machine::booted_elsewhere();
+        vm.send(resource_id_chunk(1, 0));
+        vm.pages_block(1, pages, &[(7, 2)], 0);
+        vm.send(buffer_over_block(&vm, copy, pages, 0));
+        let at = if at_copy { vm.address_of(copy).1 } else { 0 };
+        vm.send(managed_buffer(managed, copy, at));
+        let message = texture_from_buffer(texture, 1, managed);
+        let (mut create, _) = RgfxTextureFromBuffer::read_from_prefix(&message).unwrap();
+        (create.desc.width, create.desc.height) = (16, 16);
+        create.desc.options = 1 << 4;
+        vm.send(create.as_bytes().to_vec());
+        vm.settled(1);
+        assert_eq!(vm.device.decoder_object_count(), 3);
+        vm
+    };
+    let gone = |mut vm: Machine| {
+        for obj_id in [texture, managed, copy] {
+            vm.send(object_destroy(obj_id));
+        }
+        vm.settled(1);
+        vm.resumed()
+    };
+    let mut vm = made(false);
+    for _ in 0..2 {
+        vm = vm.resumed();
+        assert!(vm.device.decoder_gpu_address(managed).is_some());
+        assert_eq!(vm.device.decoder_object_count(), 3);
+    }
+    let at = vm.device.decoder_gpu_address(managed).unwrap();
+    assert_eq!(vm.address_of(managed), (RGFX_STATUS_OK, at));
+    // The buffer, and the texture over it: nothing holds the copy's own address.
+    let why = vm.refused();
+    let told = "no-copy buffer whose address the guest was told";
+    assert!(why.contains("2 GPU object(s)"), "{why}");
+    assert!(why.contains(&format!("1 {told}")), "{why}");
+    gone(vm);
+    let vm = made(true);
+    let why = vm.refused();
+    assert!(why.contains("3 GPU object(s)"), "{why}");
+    assert!(why.contains(&format!("2 {told}")), "{why}");
+    gone(vm);
+}
+
 /// A guest whose platform gives no import back at its address, which drew and dispatched with a
-/// buffer over its own memory at slot 2 of its vertex function and of its kernel, the slot bound
-/// before the pipeline and after it, where the pipelines answer `kept`: the slots whose buffers'
-/// addresses a function may keep. It let go of its pipelines since where `gone`.
-fn given_to_shaders(kept: u32, gone: bool) -> Machine {
+/// buffer over its own memory, or with a `Managed` one over that where `managed`, at slot 2 of its
+/// vertex function and of its kernel, the slot bound before the pipeline and after it, where the
+/// pipelines answer `kept`: the slots whose buffers' addresses a function may keep. It let go of
+/// its pipelines since where `gone`.
+fn given_to_shaders(kept: u32, gone: bool, managed: bool) -> Machine {
     use reims_vgpu_graphics::ops::compute::{
         RGFX_OP_COMPUTE_SET_BUFFERS, RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE,
     };
@@ -1935,7 +2125,13 @@ fn given_to_shaders(kept: u32, gone: bool) -> Machine {
     vm.pipeline(draws, render_pipeline_create(draws, library));
     vm.pipeline(dispatches, compute_pipeline_create(dispatches, library));
     vm.pages_block(1, pages, &[(7, 2)], 0);
-    vm.send(buffer_over_block(&vm, buffer, pages, 0));
+    if managed {
+        let copy = obj(1, 14);
+        vm.send(buffer_over_block(&vm, copy, pages, 0));
+        vm.send(managed_buffer(buffer, copy, 0));
+    } else {
+        vm.send(buffer_over_block(&vm, buffer, pages, 0));
+    }
     vm.settled(1);
     let pass = RgfxRenderPassDesc {
         flags: RGFX_PASS_FLAG_RT_SIZE | RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT,
@@ -2002,8 +2198,13 @@ fn given_to_shaders(kept: u32, gone: bool) -> Machine {
 #[test]
 fn an_address_no_function_may_have_kept_holds_no_save() {
     // Another slot's address is no matter of the buffer's.
-    for (kept, gone) in [(0, false), (0, true), (!(1 << 2), false)] {
-        let vm = given_to_shaders(kept, gone);
+    for (kept, gone, managed) in [
+        (0, false, false),
+        (0, true, false),
+        (!(1 << 2), false, false),
+        (0, false, true),
+    ] {
+        let vm = given_to_shaders(kept, gone, managed);
         let asked = || vm.platform.call_log().count(KEPT_ADDRESSES);
         assert_eq!(asked(), 0, "asked before a save");
         vm.resumed();
@@ -2015,19 +2216,142 @@ fn an_address_no_function_may_have_kept_holds_no_save() {
 /// and names the pipeline's functions
 #[test]
 fn an_address_a_function_may_have_kept_refuses_the_save() {
-    for gone in [false, true] {
-        let vm = given_to_shaders(1 << 2, gone);
+    for (gone, managed) in [(false, false), (true, false), (false, true)] {
+        let vm = given_to_shaders(1 << 2, gone, managed);
         let why = vm.refused();
         assert!(why.contains("1 GPU object(s) (1 "), "{why}");
         assert!(
             why.ends_with(&format!(
                 "one is {:#x} bytes long, and its address may be kept from vertex buffer slot 2 by \
                  pipeline {:#x} (its functions: vmain, fmain)",
-                vm.page(),
+                if managed { 0x1000 } else { vm.page() },
                 obj(1, 11)
             )),
             "{why}"
         );
+    }
+}
+
+/// The commands of an indirect command buffer may keep the address of a buffer bound to a slot of
+/// the encoder that runs them, whatever its own pipelines keep: the save is refused then, for
+/// either encoder and either way to run them, with the slot in its line. A buffer bound to the
+/// encoder before has not been given to them, and holds no save
+#[test]
+fn an_address_indirect_commands_may_have_kept_refuses_the_save() {
+    use reims_vgpu_graphics::ops::compute::{
+        RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER, RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT,
+        RGFX_OP_COMPUTE_SET_BUFFERS, RgfxComputeOpExecuteCommandsInBuffer,
+        RgfxComputeOpExecuteCommandsIndirect,
+    };
+    use reims_vgpu_graphics::ops::render::{
+        RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER, RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT,
+        RGFX_OP_RENDER_SET_VERTEX_BUFFER, RgfxBufferBinding, RgfxOpBindRange,
+        RgfxOpExecuteCommandsInBuffer, RgfxOpExecuteCommandsIndirect, RgfxOpSetBuffer,
+    };
+    use reims_vgpu_graphics::ops::{
+        RGFX_OP_ENCODER_BEGIN_COMPUTE, RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_END,
+        RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT, RGFX_PASS_FLAG_RT_SIZE, RgfxComputePassDesc,
+        RgfxRenderPassDesc,
+    };
+    let [pages, ..] = REGION_BLOCKS;
+    let [icb, buffer] = [12, 13].map(|n| obj(1, n));
+    let pass = RgfxRenderPassDesc {
+        flags: RGFX_PASS_FLAG_RT_SIZE | RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT,
+        render_target_width: 64,
+        render_target_height: 64,
+        default_raster_sample_count: 1,
+        ..RgfxRenderPassDesc::default()
+    };
+    let begin = (RGFX_OP_ENCODER_BEGIN_RENDER, pass.as_bytes());
+    let compute = RgfxComputePassDesc::default();
+    let begin_compute = (RGFX_OP_ENCODER_BEGIN_COMPUTE, compute.as_bytes());
+    let end = (RGFX_OP_ENCODER_END, [].as_slice());
+    let vertices = RgfxOpSetBuffer {
+        buffer_obj_id: buffer,
+        offset: 0,
+        index: 2,
+    };
+    let vertices = (RGFX_OP_RENDER_SET_VERTEX_BUFFER, vertices.as_bytes());
+    let range = RgfxOpBindRange {
+        location: 2,
+        length: 1,
+    };
+    let binding = RgfxBufferBinding {
+        buffer_obj_id: buffer,
+        offset: 0,
+    };
+    let bindings = [range.as_bytes(), binding.as_bytes()].concat();
+    let kernel_buffer = (RGFX_OP_COMPUTE_SET_BUFFERS, bindings.as_slice());
+    let drawn = RgfxOpExecuteCommandsInBuffer {
+        indirect_command_buffer_obj_id: icb,
+        range_location: 0,
+        range_length: 1,
+    };
+    let drawn_indirect = RgfxOpExecuteCommandsIndirect {
+        indirect_command_buffer_obj_id: icb,
+        indirect_range_buffer_obj_id: buffer,
+        indirect_buffer_offset: 0,
+    };
+    let dispatched = RgfxComputeOpExecuteCommandsInBuffer {
+        indirect_command_buffer_obj_id: icb,
+        location: 0,
+        length: 1,
+    };
+    let dispatched_indirect = RgfxComputeOpExecuteCommandsIndirect {
+        indirect_commandbuffer_obj_id: icb,
+        indirect_range_buffer_obj_id: buffer,
+        indirect_buffer_offset: 0,
+    };
+    for (begin, bind, run) in [
+        (
+            begin,
+            vertices,
+            (RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER, drawn.as_bytes()),
+        ),
+        (
+            begin,
+            vertices,
+            (
+                RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT,
+                drawn_indirect.as_bytes(),
+            ),
+        ),
+        (
+            begin_compute,
+            kernel_buffer,
+            (
+                RGFX_OP_COMPUTE_EXECUTE_COMMANDS_IN_BUFFER,
+                dispatched.as_bytes(),
+            ),
+        ),
+        (
+            begin_compute,
+            kernel_buffer,
+            (
+                RGFX_OP_COMPUTE_EXECUTE_COMMANDS_INDIRECT,
+                dispatched_indirect.as_bytes(),
+            ),
+        ),
+    ] {
+        let ran = |ops: &[(u16, &[u8])]| {
+            let mut vm = Machine::booted_elsewhere();
+            vm.platform.script().always(KEPT_ADDRESSES, Step::value(0));
+            let mut ring = vm.queue(1, 1, 0);
+            vm.asked(icb_create(icb), RGFX_EVT_ICB_STATE);
+            vm.pages_block(1, pages, &[(7, 2)], 0);
+            vm.send(buffer_over_block(&vm, buffer, pages, 0));
+            vm.settled(1);
+            ring.send(&vm.device, command_buffer_of(obj(1, 1), 100, ops));
+            let done = [(RGFX_EVT_CB_COMPLETE, 100, u64::from(RGFX_CB_OK))];
+            assert_eq!(ring_events(&vm.platform, &mut ring, 1), done);
+            vm.send(object_destroy(icb));
+            vm.settled(1);
+            vm
+        };
+        let why = ran(&[begin, bind, run, end]).refused();
+        assert!(why.contains("1 GPU object(s) (1 "), "{:#x}: {why}", run.0);
+        assert!(why.contains("slot 2"), "{:#x}: {why}", run.0);
+        ran(&[begin, bind, end, begin, run, end]).resumed();
     }
 }
 
@@ -2472,4 +2796,41 @@ fn every_save_is_refused_or_loads_whatever_order_an_app_lets_go_in() {
     println!("{loads} saves loaded; refused: {refusals:#?}");
     assert!(loads >= 24, "{loads} saves loaded; refused: {refusals:#?}");
     assert!(!refusals.is_empty());
+}
+
+/// A load onto a computer that no longer decodes a video an app has open is refused, and says that
+/// the video driver is what changed: the saved identity is the Vulkan driver's alone, so nothing
+/// before this tells. Another object that is not made again is refused in the words for any.
+#[test]
+fn a_video_the_host_no_longer_decodes_is_named_in_the_refusal() {
+    let machine = Machine::made(true, true, true);
+    let control = machine.device.ending.upgrade().unwrap();
+    let refused = |message: Vec<u8>| {
+        let record = snapshot::LogRecord {
+            context: 0,
+            obj_id: 40,
+            replay: snapshot::Replay::Message(message),
+            numbers: [0; 2],
+            import: None,
+            names: Vec::new(),
+            pins: Vec::new(),
+        };
+        let refused = control.replay_record(&record, &[], &[]).unwrap_err();
+        refused.why().to_owned()
+    };
+    // The machine's host has no video at all.
+    let session = RgfxVideoSessionCreate {
+        header: RgfxMsgHeader::of(
+            RGFX_CMD_VIDEO_SESSION_CREATE,
+            size_of::<RgfxVideoSessionCreate>(),
+            0,
+        ),
+        obj_id: 40,
+        codec: RGFX_VIDEO_CODEC_HEVC,
+        direction: RGFX_VIDEO_DECODE,
+    };
+    let why = refused(session.as_bytes().to_vec());
+    assert!(why.contains("video driver"), "{why}");
+    let why = refused(buffer_in_heap(41, 40, 0));
+    assert!(!why.contains("video driver"), "{why}");
 }

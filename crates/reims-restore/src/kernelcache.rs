@@ -150,6 +150,41 @@ fn u64_at(b: &[u8], at: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(x.try_into().unwrap()))
 }
 
+/// The numbers that the arm64 code `b`, at address `at`, puts in `w3` within [`NEAR`] instructions of
+/// a place that puts the address `name` in `x1` (`adrp` and `add`): the nearest one at each.
+fn sizes_beside(at: u64, b: &[u8], name: u64) -> Vec<u32> {
+    let code: Vec<u32> = (b.as_chunks::<4>().0.iter())
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    let mut pages = [None; 32];
+    let mut out = Vec::new();
+    for (i, &w) in code.iter().enumerate() {
+        let (rd, rn) = ((w & 31) as usize, (w >> 5 & 31) as usize);
+        if w & 0x9f00_0000 == 0x9000_0000 {
+            // adrp: the page 21 signed bits of pages away.
+            let pages_away = i64::from((w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3) << 43 >> 43;
+            let here = at.wrapping_add(i as u64 * 4) & !0xfff;
+            pages[rd] = Some((i, here.wrapping_add_signed(pages_away << 12)));
+        } else if w & 0xffc0_0000 == 0x9100_0000 && rd == 1 {
+            // add x1, xN, #n
+            let to = pages[rn].filter(|(from, _)| i - from <= NEAR);
+            if to.map(|(_, page)| page.wrapping_add(u64::from(w >> 10 & 0xfff))) != Some(name) {
+                continue;
+            }
+            let near = i.saturating_sub(NEAR)..(i + NEAR + 1).min(code.len());
+            // movz w3, #n
+            let size = (near.filter(|k| code[*k] & 0xffe0_001f == 0x5280_0003))
+                .min_by_key(|k| k.abs_diff(i))
+                .map(|k| code[k] >> 5 & 0xffff);
+            out.extend(size);
+        }
+    }
+    out
+}
+
+/// How many instructions the parts of one call's arguments are apart at most.
+const NEAR: usize = 8;
+
 /// A fixed-width, NUL-padded name.
 fn name16(b: &[u8], at: usize) -> Result<&[u8]> {
     let n = slice(b, at, 16).context("a Mach-O name past the file's end")?;
@@ -247,6 +282,42 @@ impl<'a> FileSet<'a> {
         Ok(out)
     }
 
+    /// The size of entry `id`'s C++ class `class`, which the kext gives the class's metaclass as it
+    /// loads (`OSMetaClass(name, super, size)`): the number put in `w3` beside the place that puts
+    /// the class's name in `x1`. `None` where it isn't found so, or in more than one size.
+    ///
+    /// # Errors
+    ///
+    /// No entry is `id`, or its header or segments run past the file.
+    pub fn class_size(&self, id: &str, class: &str) -> Result<Option<u32>> {
+        let mut parts = Vec::new();
+        for (cmd, c) in load_commands(self.b, self.header(id)?)? {
+            if cmd == LC_SEGMENT_64 {
+                let off = usize::try_from(u64_at(self.b, c + 40)?)?;
+                let size = usize::try_from(u64_at(self.b, c + 48)?)?;
+                let bytes = slice(self.b, off, size)
+                    .with_context(|| format!("{id}'s segments run past the file's end"))?;
+                parts.push((u64_at(self.b, c + 24)?, bytes));
+            }
+        }
+        let name = [b"\0", class.as_bytes(), b"\0"].concat();
+        let find = |&(at, b): &(u64, &[u8])| {
+            let i = b.windows(name.len()).position(|w| w == name)?;
+            at.checked_add(i as u64 + 1)
+        };
+        let Some(name) = parts.iter().find_map(find) else {
+            return Ok(None);
+        };
+        let mut sizes: Vec<u32> = (parts.iter())
+            .flat_map(|&(at, b)| sizes_beside(at, b, name))
+            .collect();
+        sizes.dedup();
+        Ok(match sizes[..] {
+            [size] => Some(size),
+            _ => None,
+        })
+    }
+
     /// Section `sect` of segment `seg` of entry `id`.
     ///
     /// # Errors
@@ -273,35 +344,13 @@ impl<'a> FileSet<'a> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// File sets of the tests' own.
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) mod testkit {
     use super::*;
 
-    // An LZSS stream written by hand: three literals, then six bytes from the ring where the
-    // first literal went (N - F = 4078 = 0xfee).
-    #[test]
-    fn lzss_reads_literals_and_ring_references() {
-        let src = [0x07, b'a', b'b', b'c', 0xee, 0xf3];
-        assert_eq!(lzss(&src, 9), b"abcabcabc");
-        // Before anything is written the ring reads as spaces.
-        assert_eq!(lzss(&[0x00, 0x00, 0x00], 3), b"   ");
-    }
-
-    #[test]
-    fn an_lzss_payload_is_checked_by_its_header() {
-        let mut p = LZSS_MAGIC.to_vec();
-        p.extend_from_slice(&adler32(b"abcabcabc").to_be_bytes());
-        p.extend_from_slice(&9u32.to_be_bytes());
-        p.extend_from_slice(&6u32.to_be_bytes());
-        p.resize(LZSS_DATA, 0);
-        p.extend_from_slice(&[0x07, b'a', b'b', b'c', 0xee, 0xf3]);
-        assert_eq!(lzss_payload(&p).unwrap(), b"abcabcabc");
-        p[8] ^= 1;
-        assert!(lzss_payload(&p).is_err());
-    }
-
     /// A Mach-O header of `filetype` with `cmds`.
-    fn macho(filetype: u32, cmds: &[Vec<u8>]) -> Vec<u8> {
+    pub(super) fn macho(filetype: u32, cmds: &[Vec<u8>]) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
         b.extend_from_slice(&0x0100_000cu32.to_le_bytes());
@@ -323,7 +372,7 @@ pub(crate) mod tests {
     }
 
     /// A segment command of one section, both at file offset `off` for `len` bytes.
-    fn segment(seg: &str, sect: &str, off: u64, len: u64) -> Vec<u8> {
+    pub(super) fn segment(seg: &str, sect: &str, off: u64, len: u64) -> Vec<u8> {
         let mut c = Vec::new();
         c.extend_from_slice(&LC_SEGMENT_64.to_le_bytes());
         c.extend_from_slice(&((SEGMENT_COMMAND_64 + SECTION_64) as u32).to_le_bytes());
@@ -343,7 +392,7 @@ pub(crate) mod tests {
         c
     }
 
-    fn entry(id: &str, fileoff: u64) -> Vec<u8> {
+    pub(super) fn entry(id: &str, fileoff: u64) -> Vec<u8> {
         let mut c = Vec::new();
         let len = (32 + id.len() + 1).div_ceil(8) * 8;
         c.extend_from_slice(&LC_FILESET_ENTRY.to_le_bytes());
@@ -385,6 +434,71 @@ pub(crate) mod tests {
             b.extend(k);
         }
         b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testkit::*;
+    use super::*;
+
+    // An LZSS stream written by hand: three literals, then six bytes from the ring where the
+    // first literal went (N - F = 4078 = 0xfee).
+    #[test]
+    fn lzss_reads_literals_and_ring_references() {
+        let src = [0x07, b'a', b'b', b'c', 0xee, 0xf3];
+        assert_eq!(lzss(&src, 9), b"abcabcabc");
+        // Before anything is written the ring reads as spaces.
+        assert_eq!(lzss(&[0x00, 0x00, 0x00], 3), b"   ");
+    }
+
+    #[test]
+    fn an_lzss_payload_is_checked_by_its_header() {
+        let mut p = LZSS_MAGIC.to_vec();
+        p.extend_from_slice(&adler32(b"abcabcabc").to_be_bytes());
+        p.extend_from_slice(&9u32.to_be_bytes());
+        p.extend_from_slice(&6u32.to_be_bytes());
+        p.resize(LZSS_DATA, 0);
+        p.extend_from_slice(&[0x07, b'a', b'b', b'c', 0xee, 0xf3]);
+        assert_eq!(lzss_payload(&p).unwrap(), b"abcabcabc");
+        p[8] ^= 1;
+        assert!(lzss_payload(&p).is_err());
+    }
+
+    /// A class's size is the number nearest to its name's address, where it is found once.
+    #[test]
+    fn a_classs_size_is_read_beside_its_name() {
+        /// adrp x1, this page
+        const PAGE: u32 = 0x9000_0001;
+        const NOP: u32 = 0xd503_201f;
+        let size = |n: u32| 0x5280_0003 | n << 5;
+        // `code`, where 0 stands for the `add` that ends the name's address, then the name.
+        let found = |code: &[u32], name: &str| {
+            let name_at = code.len() as u32 * 4 + 1;
+            let words = code.iter().map(|w| match w {
+                0 => 0x9100_0021 | name_at << 10,
+                w => *w,
+            });
+            let mut b: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
+            b.extend([b"\0", name.as_bytes(), b"\0"].concat());
+            let set = fileset(&[("other", b"code"), ("display", &b)]);
+            let set = FileSet::parse(&set).unwrap();
+            assert!(set.class_size("none", "Panel").is_err());
+            assert_eq!(set.class_size("other", "Panel").unwrap(), None);
+            set.class_size("display", "Panel").unwrap()
+        };
+        assert_eq!(found(&[PAGE, 0, size(0x1af8)], "Panel"), Some(0x1af8));
+        assert_eq!(found(&[size(0x1af8), PAGE, 0], "Panel"), Some(0x1af8));
+        assert_eq!(found(&[PAGE, 0, size(7), size(5)], "Panel"), Some(7));
+        assert_eq!(found(&[PAGE, 0, size(7)], "Panels"), None);
+        assert_eq!(found(&[PAGE, 0], "Panel"), None);
+        let far = [&[PAGE, 0][..], &[NOP; NEAR], &[size(7)]].concat();
+        assert_eq!(found(&far, "Panel"), None);
+        // Made in two places, it has a size where both say the same.
+        let twice = |n| [&far[..], &[NOP; NEAR], &[PAGE, 0, size(n)]].concat();
+        assert_eq!(found(&twice(9), "Panel"), Some(9));
+        let two = [PAGE, 0, size(7), NOP, NOP, NOP, NOP, PAGE, 0, size(9)];
+        assert_eq!(found(&two, "Panel"), None);
     }
 
     /// Offsets and sizes near the largest number there is are errors, as any past the file's end.

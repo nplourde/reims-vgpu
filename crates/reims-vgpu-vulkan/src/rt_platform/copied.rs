@@ -11,18 +11,19 @@
 //!   as a buffer's `contents` and as the block's mapping (`super::buffer::KnownBlocks`).
 //! - **The base.** For each copy of pages whose GPU writes reach them, the bytes the pages and
 //!   the copy last agreed on, in the process's memory, for the 4 KiB chunks a use that can write
-//!   the copy has reached. Its memory is taken whole as the copy is made, a word per 8 bytes of
-//!   the pages, where a copy with no memory for it is refused, and written a chunk at a time: a
-//!   chunk takes its base at the first commit whose use can write it, the pages' bytes that
-//!   commit's compare read and wrote into the copy ("Copied in"), never the pages read again,
-//!   which the guest may have written since, and keeps it until the copy goes. A chunk no such
-//!   use has reached has none and needs none: no GPU work wrote it, so the copy holds the bytes
-//!   the two sides last agreed on, and a sync compares the pages with the copy there. The words
-//!   of a chunk with no base are never written or read: where the host backs a page at its first
-//!   write, as Linux and macOS do, they take no memory unless the allocator gave them memory
-//!   already written, and on Windows they count against the commit limit all the same
-//!   ([`BASE_MOST_KIB_CODE`] counts the chunks given theirs). A copy of pages whose GPU writes
-//!   are dropped has none.
+//!   the copy has reached. Its memory, a word per 8 bytes of the pages and a mark a chunk, is
+//!   taken whole at the first commit whose use can write the copy, so a copy that is only read
+//!   takes none, which on Windows would count against the commit limit. It is taken before rt is
+//!   handed the command buffer: where the process has none left, the commit is refused, counted
+//!   ([`NO_BASE_CODE`]), and the command buffer ends with Metal's error of no memory, since the
+//!   bytes its work wrote could be told from the CPU's no more, and would be lost; so is a
+//!   `replaceRegion:` over the copy. A chunk takes its base at the first commit whose use can
+//!   write it, the pages' bytes that commit's compare read and wrote into the copy ("Copied in"),
+//!   never the pages read again, which the guest may have written since, and keeps it until the
+//!   copy goes. A chunk no such use has reached has none and needs none: no
+//!   GPU work wrote it, so the copy holds the bytes the two sides last agreed on, and a sync
+//!   compares the pages with the copy there ([`BASE_MOST_KIB_CODE`] counts the chunks given
+//!   theirs). A copy of pages whose GPU writes are dropped has none.
 //! - **Synced for the command buffers that use it** ([`Used`]), as Metal makes resident for a
 //!   command buffer the resources its encoders set and those it declares, and no others: a
 //!   buffer, a texture or a heap over the copy that an encoder sets (a buffer or texture bound, a
@@ -284,6 +285,10 @@ pub const IN_BYTES_CODE: &str = "rt-copied-in-bytes";
 /// The code whose count is the bytes the GPU changed in copies that completions wrote into their
 /// pages ([`merging`]).
 pub const BACK_BYTES_CODE: &str = "rt-copied-back-bytes";
+
+/// The code whose count is the commits and the `replaceRegion:`s refused as the process had no
+/// memory for the base of a copy they write (the module's docs, "The base").
+pub const NO_BASE_CODE: &str = "rt-copied-no-base";
 
 /// The code whose count is the copies whose GPU writes a completion did not write back into their
 /// pages, its command buffer made before a reset of the device that came before it ([`merging`];
@@ -591,6 +596,82 @@ pub(super) unsafe fn import(
     // holds.
     let copied = unsafe { Copied::new(pages, len.to_usize(), kind, (copy, cap, Some(block))) };
     let copied = copied.ok_or(Uncopied::NoMemory)?;
+    register_copied(copied, id, taken, len, kind, release)
+}
+
+/// A copy of the `len` bytes laid across the host page runs `runs`, made on `device` (as
+/// [`import`]), reading and merging directly against each 4 KiB page in `runs` without remapping
+/// them into a contiguous host virtual range. A single contiguous run uses [`Home::Contiguous`]
+/// directly with no page-pointer table; multiple runs store one 4 KiB pointer per chunk
+/// ([`Home::Scattered`]).
+///
+/// # Safety
+///
+/// Every `(ptr, run_len)` in `runs` has `run_len > 0` and a multiple of [`CHUNK`], `ptr` 8-byte
+/// aligned, their lengths sum to `len`, and every byte remains mapped readable until `release`
+/// runs (and writable unless `kind` drops the GPU's writes).
+pub(super) unsafe fn import_runs(
+    device: &rt::Device,
+    runs: &[(NonNull<u8>, u64)],
+    len: u64,
+    (kind, again): (Kind, Option<ImportCapture>),
+    release: NoCopyDeallocator,
+) -> Result<rt::Block, Uncopied> {
+    let total_chunks = usize::try_from(len / CHUNK.to_u64())
+        .ok()
+        .filter(|&n| n > 0 && len.is_multiple_of(CHUNK.to_u64()))
+        .ok_or(Uncopied::NoMemory)?;
+    let home = match runs {
+        &[(ptr, run_len)] if run_len == len => Home::Contiguous(ptr),
+        _ => {
+            let mut pages = Vec::new();
+            pages
+                .try_reserve_exact(total_chunks)
+                .map_err(|_| Uncopied::NoMemory)?;
+            let mut seen = 0_u64;
+            for &(ptr, run_len) in runs {
+                if run_len == 0 || !run_len.is_multiple_of(CHUNK.to_u64()) {
+                    return Err(Uncopied::NoMemory);
+                }
+                seen = seen.checked_add(run_len).ok_or(Uncopied::NoMemory)?;
+                let count = run_len.to_usize() / CHUNK;
+                for i in 0..count {
+                    // SAFETY: `i * CHUNK < run_len`, lying within the run's mapped guest RAM.
+                    let chunk_ptr = unsafe { NonNull::new_unchecked(ptr.as_ptr().add(i * CHUNK)) };
+                    pages.push(chunk_ptr);
+                }
+            }
+            if seen != len || pages.len() != total_chunks {
+                return Err(Uncopied::NoMemory);
+            }
+            Home::Scattered(pages.into_boxed_slice())
+        }
+    };
+    let block = match again {
+        None => device.take_block(rt::MemoryClass::Shared, len),
+        Some(again) => {
+            device.take_block_replayed(super::again::of(&again), &device.replay_identity())
+        }
+    };
+    let block = block.map_err(Uncopied::Rt)?;
+    let copy = block.contents.ok_or(Uncopied::Unmapped)?;
+    let (id, taken, cap) = (block.id, block.clone(), block.len.to_usize());
+    // SAFETY: the caller guarantees every page in `runs` stays mapped until `release` runs; the
+    // block's `cap` bytes from `copy` are rt's mapping, held by `Copied`.
+    let copied = unsafe { Copied::new_home(home, len.to_usize(), kind, (copy, cap, Some(block))) };
+    let copied = copied.ok_or(Uncopied::NoMemory)?;
+    register_copied(copied, id, taken, len, kind, release)
+}
+
+/// Registers a freshly constructed [`Copied`] in [`COPIES`], counting its kind and live bytes.
+fn register_copied(
+    copied: Copied,
+    id: rt::BlockId,
+    taken: rt::Block,
+    len: u64,
+    kind: Kind,
+    release: NoCopyDeallocator,
+) -> Result<rt::Block, Uncopied> {
     let code = match kind {
         Kind::Merges => None,
         Kind::Drops => Some(READ_ONLY_KIB_CODE),
@@ -1216,16 +1297,49 @@ pub(super) fn store_outs(sel: &'static str, mut blocks: impl Iterator<Item = rt:
 /// pages since they last agreed, or, into a copy of pages whose GPU writes are dropped, the chunks
 /// its uses reach or the whole of the pages ("Writes dropped"), gives each chunk a use that can
 /// write it reaches its base where it has none ("The base"), and counts them: at its commit,
-/// before rt is handed it. Nothing where it uses none.
-pub(super) fn copy_in(copies: &[CopyUse]) {
-    sync_in(copies, true);
+/// before rt is handed it. Nothing where it uses none. [`NoBase`] where the process has no memory
+/// for the base of one it can write: rt is not to be handed it.
+pub(super) fn copy_in(copies: &[CopyUse]) -> Result<(), NoBase> {
+    sync_in(copies, true)
 }
+
+/// The process has no memory for the base of a copy about to be written ("The base"): the write is
+/// not to be made, as the bytes it writes would be lost. Counted ([`NO_BASE_CODE`]) as it is made.
+#[derive(Debug)]
+#[must_use = "the write it was asked for is not to be made"]
+pub(super) struct NoBase(());
+
+impl NoBase {
+    /// Of a copy of `len` bytes; the process's first with a line.
+    fn of(len: usize) -> NoBase {
+        counted!(
+            warn, NO_BASE_CODE, target: super::TARGET,
+            "the host has no memory left for a second copy of {len} bytes of the guest's that the \
+             GPU was to write: the work is refused, and fails in the guest as out of memory; each \
+             is counted from here ({NO_BASE_CODE})"
+        );
+        NoBase(())
+    }
+
+    /// As rt's refusal for want of the host's memory.
+    pub(super) fn error(&self) -> rt::Error {
+        rt::Error::Vulkan {
+            call: "the base of a copy of host pages",
+            result: ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+        }
+    }
+}
+
+/// That a copy's base has its memory ([`Copied::room`]), which a sync for a use that can write the
+/// copy asks for, so no such use is synced without it.
+#[derive(Clone, Copy)]
+struct Room(());
 
 /// [`copy_in`] at a commit (`commit`), counted as one, or before a write of the CPU's through rt
 /// ([`before_cpu_write`]), counted as a commit's copy in is, as no commit.
-fn sync_in(copies: &[CopyUse], commit: bool) {
+fn sync_in(copies: &[CopyUse], commit: bool) -> Result<(), NoBase> {
     if copies.is_empty() {
-        return;
+        return Ok(());
     }
     if copies
         .iter()
@@ -1237,7 +1351,11 @@ fn sync_in(copies: &[CopyUse], commit: bool) {
             });
             COMMITS[at].count();
         }
-        return;
+        return Ok(());
+    }
+    // Every base's memory first, so a refused commit has synced nothing.
+    for u in copies.iter().filter(|u| u.is_written()) {
+        u.copied.room()?;
     }
     let clock = crate::os::OsClock::new();
     let began = clock.now_mono();
@@ -1255,26 +1373,31 @@ fn sync_in(copies: &[CopyUse], commit: bool) {
         // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
         // would see those bytes as CPU writes made during the submission.
         let chunks = u.reads.chunks(&u.writes, u.copied.len);
-        let writes = u.is_written().then_some(&u.writes);
+        let writes = match u.is_written() {
+            true => Some((&u.writes, u.copied.room()?)),
+            false => None,
+        };
         let copied_in = u.copied.copy_in_use(chunks, writes);
         tally.note(&u.copied, copied_in, (&clock, at));
     }
     tally.count(commit);
     synced(&IN_BYTES, tally.written, &clock, began);
+    Ok(())
 }
 
 /// Before rt writes `texture`'s bytes on the CPU outside any command buffer (`replaceRegion:`),
 /// where it lies over a copy: the chunks it lies over are synced as a commit's use that can
 /// write them syncs them, so each has its base, and the bytes written stay in the copy until a
 /// completion whose work can write them writes them into the pages (the module's docs, "Written
-/// on the CPU through rt").
-pub(super) fn before_cpu_write(texture: &super::texture::RtTexture) {
+/// on the CPU through rt"). [`NoBase`] where the process has no memory for its base: rt is not to
+/// write the texture.
+pub(super) fn before_cpu_write(texture: &super::texture::RtTexture) -> Result<(), NoBase> {
     let Some(copied) = texture.copied() else {
-        return;
+        return Ok(());
     };
     let used = Used::default();
     used.texture_bytes(copied, texture, true);
-    sync_in(&used.take(), false);
+    sync_in(&used.take(), false)
 }
 
 /// Tracks writing commits in flight over [`Kind::Drops`] copies so their `writers_in_flight` count
@@ -1533,41 +1656,71 @@ mod base {
     /// For each chunk of a copy's pages, the bytes the pages and the copy last agreed on, where a
     /// use that can write the copy has reached the chunk.
     pub(super) struct Base {
-        /// A word per 8 bytes of the pages, taken whole as the copy is made, a chunk's [`WORDS`]
-        /// written as it is given its base and never read before; none for a copy of pages whose
-        /// GPU writes are dropped.
+        /// How many chunks this copy has; 0 for a copy whose GPU writes are dropped.
+        chunks: usize,
+        /// A word per 8 bytes of the pages, none until [`Self::room`] takes them, a chunk's
+        /// [`WORDS`] written as it is given its base and never read before.
         words: Box<[MaybeUninit<u64>]>,
-        /// By chunk, whether it was given its base: the only way to its words.
+        /// By chunk, whether it was given its base: none until [`Self::room`].
         given: Box<[bool]>,
         /// How many chunks were given theirs.
         made: usize,
     }
 
     impl Base {
-        /// The base of `chunks` chunks, none given its base: its words taken, none written, so the
-        /// host backs none of their pages until a chunk is given its base where it backs a page at
-        /// its first write. `None` where the process has no memory for it.
+        /// The base of `chunks` chunks, none given its base, with no memory until [`Self::room`]
+        /// takes it. `None` where `chunks * WORDS` overflows `usize`.
         pub(super) fn new(chunks: usize) -> Option<Base> {
+            let _ = chunks.checked_mul(WORDS)?;
+            Some(Base {
+                chunks,
+                words: Box::new([]),
+                given: Box::new([]),
+                made: 0,
+            })
+        }
+
+        /// Takes the memory of its chunks' bases, where it has not yet: whether it has it, as one
+        /// of no chunks does. Asked before a chunk is given its base, which needs it.
+        pub(super) fn room(&mut self) -> bool {
+            if self.words.len() == self.chunks * WORDS {
+                return true;
+            }
+            #[cfg(test)]
+            if super::NO_MEMORY.get() {
+                return false;
+            }
+            let Some(total_words) = self.chunks.checked_mul(WORDS) else {
+                return false;
+            };
             let mut words: Vec<MaybeUninit<u64>> = Vec::new();
-            words.try_reserve_exact(chunks.checked_mul(WORDS)?).ok()?;
+            if words.try_reserve_exact(total_words).is_err() {
+                return false;
+            }
             // SAFETY: the capacity holds the words, which as `MaybeUninit` need no value.
-            unsafe { words.set_len(chunks * WORDS) };
+            unsafe { words.set_len(total_words) };
             #[cfg(test)]
             words.fill(MaybeUninit::new(UNGIVEN));
             let mut given = Vec::new();
-            given.try_reserve_exact(chunks).ok()?;
-            given.resize(chunks, false);
-            Some(Base {
-                words: words.into_boxed_slice(),
-                given: given.into_boxed_slice(),
-                made: 0,
-            })
+            if given.try_reserve_exact(self.chunks).is_err() {
+                return false;
+            }
+            given.resize(self.chunks, false);
+            self.words = words.into_boxed_slice();
+            self.given = given.into_boxed_slice();
+            true
         }
 
         /// How many chunks it is of.
         #[cfg(test)]
         pub(super) fn chunks(&self) -> usize {
-            self.given.len()
+            self.chunks
+        }
+
+        /// Whether the backing arrays have been allocated (for the tests).
+        #[cfg(test)]
+        pub(super) fn is_allocated(&self) -> bool {
+            !self.words.is_empty()
         }
 
         /// How many chunks were given their base.
@@ -1591,9 +1744,10 @@ mod base {
             Some(unsafe { &mut *words.as_mut_ptr().cast::<[u64; WORDS]>() })
         }
 
-        /// Gives `chunk` its base, `bytes`, where it has none: whether it did.
+        /// Gives `chunk` its base, `bytes`, where it has none: whether it did. Its memory was taken
+        /// before ([`Self::room`]).
         pub(super) fn give(&mut self, chunk: usize, bytes: &[u64; WORDS]) -> bool {
-            if self.is_given(chunk) {
+            if chunk >= self.chunks || self.is_given(chunk) {
                 return false;
             }
             let Some(words) = self.words.get_mut(chunk * WORDS..(chunk + 1) * WORDS) else {
@@ -1613,10 +1767,36 @@ mod base {
 
 use base::Base;
 
+/// Where a [`Copied`]'s host pages live: one contiguous virtual range, or one 4 KiB pointer per
+/// chunk directly into non-contiguous guest RAM runs.
+enum Home {
+    /// One contiguous mapping starting at the first byte.
+    Contiguous(NonNull<u8>),
+    /// One 4 KiB (`CHUNK`) pointer per chunk directly into guest RAM.
+    Scattered(Box<[NonNull<u8>]>),
+}
+
+impl Home {
+    /// Pointer to the first byte of `chunk` (`chunk < len / CHUNK`).
+    ///
+    /// # Safety
+    ///
+    /// `chunk` lies within the copy's chunks (`chunk * CHUNK < len`).
+    #[inline]
+    unsafe fn chunk_ptr(&self, chunk: usize) -> *mut u8 {
+        match self {
+            // SAFETY: `chunk * CHUNK < len`, lying in the contiguous mapping.
+            Home::Contiguous(first) => unsafe { first.as_ptr().add(chunk * CHUNK) },
+            // SAFETY: `chunk < pages.len()`, checked at construction.
+            Home::Scattered(pages) => unsafe { pages.get_unchecked(chunk).as_ptr() },
+        }
+    }
+}
+
 /// A copy of pages and its base (the module's docs).
 pub struct Copied {
-    /// The pages' first byte.
-    home: NonNull<u8>,
+    /// The pages' host storage: contiguous or per-chunk scattered guest RAM pointers.
+    home: Home,
     /// The copy's first byte.
     copy: NonNull<u8>,
     /// The base ([`Base`]); none for a copy of pages whose GPU writes are dropped, whose lock its
@@ -1698,18 +1878,54 @@ impl Copied {
         kind: Kind,
         (copy, cap, block): (NonNull<u8>, usize, Option<rt::Block>),
     ) -> Option<Copied> {
+        // SAFETY: the caller's.
+        unsafe { Self::new_home(Home::Contiguous(home), len, kind, (copy, cap, block)) }
+    }
+
+    /// [`Self::new`] over either a contiguous mapping or per-chunk scattered guest RAM pointers.
+    ///
+    /// # Safety
+    ///
+    /// Every chunk in `home` is mapped readable until the copy goes, and writable unless `kind`
+    /// drops the GPU's writes; the `cap` bytes at `copy`, 8-aligned, are memory of the copy's
+    /// alone, mapped readable and writable until the copy goes.
+    unsafe fn new_home(
+        home: Home,
+        len: usize,
+        kind: Kind,
+        (copy, cap, block): (NonNull<u8>, usize, Option<rt::Block>),
+    ) -> Option<Copied> {
         if len == 0 || !len.is_multiple_of(CHUNK) || len > cap {
+            return None;
+        }
+        let total_chunks = len / CHUNK;
+        if let Home::Scattered(pages) = &home
+            && pages.len() != total_chunks
+        {
             return None;
         }
         let chunks = match kind {
             Kind::Drops | Kind::Unchanging { .. } => 0,
-            Kind::Merges => len / CHUNK,
+            Kind::Merges => total_chunks,
         };
         let base = Base::new(chunks)?;
         // SAFETY: the pages' `len` bytes are readable, and the copy's `cap` bytes memory of the
         // copy's own (the caller's).
         unsafe {
-            std::ptr::copy_nonoverlapping(home.as_ptr(), copy.as_ptr(), len);
+            match &home {
+                Home::Contiguous(first) => {
+                    std::ptr::copy_nonoverlapping(first.as_ptr(), copy.as_ptr(), len);
+                }
+                Home::Scattered(pages) => {
+                    for (chunk, &page) in pages.iter().enumerate() {
+                        std::ptr::copy_nonoverlapping(
+                            page.as_ptr(),
+                            copy.as_ptr().add(chunk * CHUNK),
+                            CHUNK,
+                        );
+                    }
+                }
+            }
             copy.as_ptr().add(len).write_bytes(0, cap - len);
         }
         Some(Copied {
@@ -1733,11 +1949,12 @@ impl Copied {
     /// ("The base"); counted where the copy has a block ([`BASE_MOST_KIB_CODE`]). The bytes
     /// written and the bytes gone through. Into a copy of pages whose GPU writes are dropped, the
     /// chunks, or the whole of the pages where a use can write it ([`Self::copy_drops`]); nothing
-    /// into one of unchanging pages ("Unchanging pages").
+    /// into one of unchanging pages ("Unchanging pages"). The base of a use that can write it has
+    /// its memory ([`Self::room`]).
     fn copy_in_use(
         &self,
         chunks: impl Iterator<Item = Range<usize>>,
-        writes: Option<&Ranges>,
+        writes: Option<(&Ranges, Room)>,
     ) -> (u64, u64) {
         match self.kind {
             Kind::Merges => {}
@@ -1746,7 +1963,7 @@ impl Copied {
         }
         let mut base = self.base.lock();
         let none = Ranges::EMPTY;
-        let mut writes = writes.map(|set| set.chunks(&none, self.len).peekable());
+        let mut writes = writes.map(|(set, Room(()))| set.chunks(&none, self.len).peekable());
         let mut now = [0_u64; WORDS];
         let (mut written, mut scanned, mut made) = (0_u64, 0_u64, 0_usize);
         for chunk in chunks.flatten() {
@@ -1757,7 +1974,7 @@ impl Copied {
             // second 4 KiB stack copy (`agreed`) when a chunk has no base (>96% of live bytes) and
             // lets `first_diff_words` run strictly race-free 128-bit NEON on quiescent memory.
             // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
-            unsafe { read_chunk(self.home.as_ptr().add(at), &mut now) };
+            unsafe { read_chunk(self.home.chunk_ptr(chunk), &mut now) };
             let given = base.is_given(chunk);
             let need_base = !given && writes.as_mut().is_some_and(|runs| reaches(runs, chunk));
             if let Some(was) = base.of(chunk) {
@@ -1808,6 +2025,15 @@ impl Copied {
         (written, scanned)
     }
 
+    /// The memory of its base, taken now where it has none yet ("The base"); [`NoBase`] where the
+    /// process has none. A copy whose GPU writes are dropped needs none.
+    fn room(&self) -> Result<Room, NoBase> {
+        match self.base.lock().room() {
+            true => Ok(Room(())),
+            false => Err(NoBase::of(self.len)),
+        }
+    }
+
     /// Syncs a read-only use of `self` over `chunks`.
     fn copy_in(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
         self.copy_in_use(chunks, None)
@@ -1844,11 +2070,25 @@ impl Copied {
             // copy's first `len` bytes, its own (`new`'s contract); a raw copy, as memory others
             // write at any time is read.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.home.as_ptr().add(at),
-                    self.copy.as_ptr().add(at),
-                    past - at,
-                );
+                match &self.home {
+                    Home::Contiguous(first) => {
+                        std::ptr::copy_nonoverlapping(
+                            first.as_ptr().add(at),
+                            self.copy.as_ptr().add(at),
+                            past - at,
+                        );
+                    }
+                    Home::Scattered(pages) => {
+                        let end_chunk = past / CHUNK;
+                        for chunk in run.start..end_chunk {
+                            std::ptr::copy_nonoverlapping(
+                                pages.get_unchecked(chunk).as_ptr(),
+                                self.copy.as_ptr().add(chunk * CHUNK),
+                                CHUNK,
+                            );
+                        }
+                    }
+                }
             }
             written += (past - at).to_u64();
         }
@@ -1889,8 +2129,8 @@ impl Copied {
                     // SAFETY: `8 * i` lies within the chunk in `self.copy`.
                     let gpu = unsafe { read_word(copy_at.add(8 * i)) };
                     if gpu != *was {
-                        // SAFETY: `at + 8 * i` lies in `self.home`, 8-byte aligned and writable.
-                        let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
+                        // SAFETY: `8 * i` lies in `chunk`'s home page, 8-byte aligned and writable.
+                        let to = unsafe { self.home.chunk_ptr(chunk).add(8 * i) };
                         // SAFETY: as above.
                         let cpu = unsafe { read_word(to) };
                         // SAFETY: as above.
@@ -1915,7 +2155,22 @@ impl Copied {
         // SAFETY: the pages' `len` bytes are readable until the copy goes (`new`'s contract), and
         // the copy's first `len` bytes its own; a raw copy, as memory others write at any time is
         // read.
-        unsafe { std::ptr::copy_nonoverlapping(self.home.as_ptr(), self.copy.as_ptr(), self.len) };
+        unsafe {
+            match &self.home {
+                Home::Contiguous(first) => {
+                    std::ptr::copy_nonoverlapping(first.as_ptr(), self.copy.as_ptr(), self.len);
+                }
+                Home::Scattered(pages) => {
+                    for (chunk, &page) in pages.iter().enumerate() {
+                        std::ptr::copy_nonoverlapping(
+                            page.as_ptr(),
+                            self.copy.as_ptr().add(chunk * CHUNK),
+                            CHUNK,
+                        );
+                    }
+                }
+            }
+        }
         self.len.to_u64()
     }
 }
@@ -2007,6 +2262,12 @@ fn reaches(runs: &mut Peekable<impl Iterator<Item = Range<usize>>>, chunk: usize
     runs.peek().is_some_and(|run| run.start <= chunk)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread's bases find the process with no memory for them (the tests').
+    pub(super) static NO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What the tests call with each chunk a sync gives its base (`BEFORE_GIVE`).
 #[cfg(test)]
 type GiveHook = Box<dyn FnMut(usize)>;
@@ -2094,7 +2355,10 @@ mod tests {
         let uses = used.take();
         let sync = |u: &CopyUse| {
             let scanned = copied
-                .copy_in_use(u.reads.chunks(&u.writes, len), Some(&u.writes))
+                .copy_in_use(
+                    u.reads.chunks(&u.writes, len),
+                    Some((&u.writes, copied.room().expect("memory"))),
+                )
                 .1;
             let back = copied.merge_back(u.writes.chunks(&Ranges::EMPTY, len)).1;
             (scanned / CHUNK.to_u64(), back / CHUNK.to_u64())
@@ -2255,7 +2519,7 @@ mod tests {
             home.as_ptr().add(write).write_bytes(0x22, CHUNK);
             home.as_ptr().add(outside).write(0x33);
         }
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         // SAFETY: same bounds as above, including the eight bytes before the destination.
         unsafe {
             assert_eq!(bytes(copied.copy.add(read), CHUNK), [0x11; CHUNK]);
@@ -2297,7 +2561,10 @@ mod tests {
             let uses = used.take();
             for (ranges, chunks) in [(&Ranges::All, len / CHUNK), (&uses[0].writes, reached)] {
                 let gone_through = |(_, bytes): (u64, u64)| bytes / CHUNK.to_u64();
-                let written = copied.copy_in_use(ranges.chunks(&Ranges::EMPTY, len), Some(ranges));
+                let written = copied.copy_in_use(
+                    ranges.chunks(&Ranges::EMPTY, len),
+                    Some((ranges, copied.room().expect("memory"))),
+                );
                 let copy_in = gone_through(written);
                 let back = gone_through(copied.merge_back(ranges.chunks(&Ranges::EMPTY, len)));
                 assert_eq!((copy_in, back), (chunks.to_u64(), chunks.to_u64()));
@@ -2324,7 +2591,10 @@ mod tests {
         // SAFETY: the copy's memory holds `TAIL` bytes past the pages'.
         let tail = bytes(unsafe { copied.copy.add(len) }, TAIL);
         assert_eq!(tail, vec![0; TAIL], "zeros past the pages' bytes");
-        let (written, _) = copied.copy_in_use(std::iter::once(0..len / CHUNK), Some(&Ranges::All));
+        let (written, _) = copied.copy_in_use(
+            std::iter::once(0..len / CHUNK),
+            Some((&Ranges::All, copied.room().expect("memory"))),
+        );
         assert_eq!(written, 0, "a commit whose use can write it");
         assert_eq!(copied.merge_back(std::iter::once(0..len / CHUNK)).0, 0);
 
@@ -2388,7 +2658,13 @@ mod tests {
         // SAFETY: the pages live until the test's end, past the copy.
         let copied = unsafe { copy_of(home, CHUNK, Kind::Merges) }.ok_or("a copy")?;
         let all = || std::iter::once(0..1);
-        assert_eq!(copied.copy_in_use(all(), Some(&Ranges::All)).0, 0, "a base");
+        assert_eq!(
+            copied
+                .copy_in_use(all(), Some((&Ranges::All, copied.room().expect("memory"))))
+                .0,
+            0,
+            "a base"
+        );
         assert_eq!(copied.merge_back(all()).0, 0, "nothing to merge back");
         // The GPU writes the chunk's last byte, then its first.
         for at in [CHUNK - 1, 0] {
@@ -2429,7 +2705,7 @@ mod tests {
         let used = Used::default();
         used.add(Some(&copied), true);
         let uses = used.take();
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         // SAFETY: inside the copy.
         unsafe { copied.copy.as_ptr().write_bytes(0x44, 8) };
         let (skipped, back) = (counted(SKIPPED_AT_RESET_CODE), counted(BACK_BYTES_CODE));
@@ -2457,7 +2733,7 @@ mod tests {
         used.add(Some(&copied), true);
         let uses = used.take();
         let merge = counted(MERGE_NS_CODE);
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         assert_eq!(
             counted(MERGE_NS_CODE),
             merge,
@@ -2506,7 +2782,7 @@ mod tests {
         assert_eq!(copied.base_bytes(), 0, "a base as the copy was made");
         let used = Used::default();
         used.add(Some(&copied), false);
-        copy_in(&used.take());
+        copy_in(&used.take()).expect("bases");
         assert_eq!(
             copied.base_bytes(),
             0,
@@ -2528,11 +2804,11 @@ mod tests {
         let used = Used::default();
         used.add_ranges(&copied, false, 0, std::iter::once(0..len.to_u64()));
         used.add_ranges(&copied, true, 0, [one + 8..one + 16, three..three + 1]);
-        copy_in(&used.take());
+        copy_in(&used.take()).expect("bases");
         assert_eq!(copied.base_bytes(), 2 * CHUNK.to_u64(), "chunks 1 and 3");
         let used = Used::default();
         used.add(Some(&copied), true);
-        copy_in(&used.take());
+        copy_in(&used.take()).expect("bases");
         assert_eq!(copied.base_bytes(), len.to_u64(), "every chunk");
         Ok(())
     }
@@ -2559,7 +2835,7 @@ mod tests {
         );
         let uses = used.take();
         let copied_in = counted(IN_BYTES_CODE);
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         assert_eq!(counted(IN_BYTES_CODE), copied_in + 3, "the CPU's bytes");
         assert_eq!(bytes(copied.copy, len), bytes(home, len));
         // SAFETY: inside the pages and the copy.
@@ -2574,7 +2850,7 @@ mod tests {
         assert_eq!(back[at + 8..at + 16], [0x44; 8]);
         assert_eq!(back[at + 16], 0x66, "the CPU's byte kept");
         let copied_in = counted(IN_BYTES_CODE);
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         assert_eq!(counted(IN_BYTES_CODE), copied_in + 1, "the CPU's byte");
         assert_eq!(bytes(copied.copy, len), back);
         Ok(())
@@ -2595,14 +2871,14 @@ mod tests {
         let read_all = || {
             let used = Used::default();
             used.add(Some(&copied), false);
-            copy_in(&used.take());
+            copy_in(&used.take()).expect("bases");
         };
         read_all();
         let texture = Used::default();
         let at = CHUNK + 64;
         texture.add_ranges(&copied, true, at.to_u64(), std::iter::once(0..16));
         assert_eq!(copied.base_bytes(), 0, "a read gives no base");
-        sync_in(&texture.take(), false);
+        sync_in(&texture.take(), false).expect("bases");
         assert_eq!(
             copied.base_bytes(),
             CHUNK.to_u64(),
@@ -2620,7 +2896,7 @@ mod tests {
         let write = Used::default();
         write.add_ranges(&copied, true, CHUNK.to_u64(), std::iter::once(0..1));
         let uses = write.take();
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         merge_back(&uses, false);
         // SAFETY: inside the pages.
         let pages_now = bytes(unsafe { home.add(at) }, 16);
@@ -2651,7 +2927,7 @@ mod tests {
         assert_eq!(bytes(home, 8), [0; 8], "the pages unwritten");
         let texture = Used::default();
         texture.add_ranges(&copied, true, 0, std::iter::once(0..whole));
-        sync_in(&texture.take(), false);
+        sync_in(&texture.take(), false).expect("bases");
         assert_eq!(bytes(copied.copy, 8), [0; 8], "the pages' bytes taken back");
         {
             let mut base = copied.base.lock();
@@ -2697,7 +2973,7 @@ mod tests {
             std::iter::once(CHUNK.to_u64()..len.to_u64()),
         );
         let uses = write.take();
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         BEFORE_GIVE.set(None);
         assert!(wrote.get(), "the guest wrote before the give");
         assert_eq!(copied.base_bytes(), CHUNK.to_u64(), "chunk 1's base");
@@ -2710,7 +2986,7 @@ mod tests {
         assert_eq!(in_pages, [0x77; 8], "kept by the completion");
         let read = Used::default();
         read.add(Some(&copied), false);
-        copy_in(&read.take());
+        copy_in(&read.take()).expect("bases");
         assert_eq!(
             bytes(copied.copy, len),
             bytes(home, len),
@@ -2767,7 +3043,7 @@ mod tests {
 
         let codes = [COMMITS_CODES[1], BYTES_CODES[1]];
         let counts = codes.map(counted);
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         assert_eq!(
             bytes(copied.copy, len),
             cpu,
@@ -2821,7 +3097,7 @@ mod tests {
         assert_eq!(uses, [false, false, true], "each copy once");
         assert!(writes(&copies));
         assert!(used.take().is_empty(), "taken");
-        copy_in(&copies);
+        copy_in(&copies).expect("bases");
         for (_, _, copied) in &made {
             // SAFETY: inside the copy, as the GPU writes it once its command buffer is committed.
             unsafe { copied.copy.as_ptr().write_bytes(0x44, 8) };
@@ -2928,7 +3204,7 @@ mod tests {
         let read = Used::default();
         read.add(Some(&copied), false);
         let reads = read.take();
-        copy_in(&reads);
+        copy_in(&reads).expect("bases");
         assert_eq!(
             copied.copy_in(std::iter::once(0..len / CHUNK)).0,
             0,
@@ -2976,7 +3252,7 @@ mod tests {
         // A blit's read of the second chunk: that chunk alone takes the CPU's bytes.
         let used = Used::default();
         used.add_ranges(&copied, false, 0, std::iter::once(chunk..2 * chunk));
-        copy_in(&used.take());
+        copy_in(&used.take()).expect("bases");
         let mut want = vec![0x11; len];
         want[CHUNK..2 * CHUNK].fill(0x22);
         assert_eq!(bytes(copied.copy, len), want, "the chunk read alone");
@@ -3075,7 +3351,7 @@ mod tests {
             home.as_ptr().write(0x22);
             home.as_ptr().add(CHUNK).write(0x33);
         }
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         // SAFETY: offsets lie within `len`; the GPU's writes, once the command buffer is committed.
         unsafe {
             copied.copy.as_ptr().add(8).write(0x44);
@@ -3170,7 +3446,7 @@ mod tests {
         }
         let bytes_code = BYTES_CODES[kind_at(Kind::Drops)];
         let before = counted(bytes_code);
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         let mut want = vec![0x11; len];
         want[8] = 0x22;
         assert_eq!(bytes(copied.copy, len), want, "the whole of the pages");
@@ -3214,7 +3490,7 @@ mod tests {
             copied.copy.as_ptr().add(3 * CHUNK + 8).write(0x55);
         }
         let before = counted(RESTORED_BYTES_CODE);
-        copy_in(&uses);
+        copy_in(&uses).expect("bases");
         merge_back(&uses, false);
         assert_eq!(bytes(copied.copy, len), vec![0x11; len], "put back");
         assert_eq!(bytes(home, len), vec![0x11; len], "pages unwritten");
@@ -3252,7 +3528,7 @@ mod tests {
             // SAFETY: inside the pages.
             unsafe { home.as_ptr().add(CHUNK + 8).write(0x22) };
             let before = codes.map(counted);
-            copy_in(&uses);
+            copy_in(&uses).expect("bases");
             // SAFETY: inside the copy.
             unsafe { copied.copy.as_ptr().add(CHUNK + 16).write(0x44) };
             merge_back(&uses, false);
@@ -3349,5 +3625,177 @@ mod tests {
         assert!(u1.is_written());
         assert_eq!(u2.reads, Ranges::All);
         assert!(!u2.is_written());
+    }
+
+    /// A writable copy's [`Base`] allocates no backing memory at construction or across read-only
+    /// commits, allocates on the first writing commit, and keeps untouched chunks ungiven.
+    #[test]
+    fn lazy_base_allocates_only_on_first_write() -> Result<(), &'static str> {
+        let len = 4 * CHUNK;
+        let mut pages = chunks(4);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
+        // SAFETY: `pages` outlives `copied`.
+        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
+        assert_eq!(copied.base.lock().chunks(), 4);
+        assert!(
+            !copied.base.lock().is_allocated(),
+            "base must stay unallocated on construction"
+        );
+        let used = Used::default();
+        used.add(Some(&copied), false);
+        copy_in(&used.take()).expect("bases");
+        assert!(
+            !copied.base.lock().is_allocated(),
+            "read-only commits must not allocate base"
+        );
+
+        let used = Used::default();
+        used.add_ranges(&copied, true, CHUNK.to_u64(), std::iter::once(0..64));
+        copy_in(&used.take()).expect("bases");
+        {
+            let mut base = copied.base.lock();
+            assert!(base.is_allocated(), "first write allocates base");
+            assert!(base.of(1).is_some(), "written chunk 1 gets a base");
+            assert!(base.of(0).is_none(), "untouched chunk 0 has no base");
+            assert!(base.of(2).is_none(), "untouched chunk 2 has no base");
+        }
+        Ok(())
+    }
+
+    /// A [`Home::Scattered`] copy reads, diffs, merges back, drops writes, and restores unchanging
+    /// pages directly across non-contiguous 4 KiB page buffers in arbitrary order without
+    /// remapping them contiguously.
+    #[test]
+    fn scattered_copy_syncs_merges_drops_and_unchanging() -> Result<(), &'static str> {
+        let mut p0 = chunks(1);
+        let mut p1 = chunks(1);
+        let mut p2 = chunks(1);
+        let ptrs = [
+            NonNull::new(p2.as_mut_ptr().cast::<u8>()).ok_or("p2")?,
+            NonNull::new(p0.as_mut_ptr().cast::<u8>()).ok_or("p0")?,
+            NonNull::new(p1.as_mut_ptr().cast::<u8>()).ok_or("p1")?,
+        ];
+        let len = 3 * CHUNK;
+
+        // 1. Kind::Merges: initial copy, CPU->copy sync, GPU->page merge_back.
+        // SAFETY: each page buffer holds `CHUNK` bytes.
+        unsafe {
+            ptrs[0].as_ptr().write_bytes(0x11, CHUNK);
+            ptrs[1].as_ptr().write_bytes(0x22, CHUNK);
+            ptrs[2].as_ptr().write_bytes(0x33, CHUNK);
+        }
+        let memory = vec![0xee_u64; (len + TAIL) / 8].leak();
+        let copy = NonNull::new(memory.as_mut_ptr().cast::<u8>()).ok_or("copy")?;
+        // SAFETY: `ptrs` outlive `copied`; `copy` holds `len + TAIL` bytes.
+        let copied = Arc::new(
+            unsafe {
+                Copied::new_home(
+                    Home::Scattered(ptrs.to_vec().into_boxed_slice()),
+                    len,
+                    Kind::Merges,
+                    (copy, memory.len() * 8, None),
+                )
+            }
+            .ok_or("scattered merges")?,
+        );
+        assert_eq!(bytes(copied.copy, CHUNK), vec![0x11; CHUNK]);
+        // SAFETY: inside `copied.copy`.
+        assert_eq!(
+            bytes(unsafe { copied.copy.add(CHUNK) }, CHUNK),
+            vec![0x22; CHUNK]
+        );
+        // SAFETY: inside `copied.copy`.
+        assert_eq!(
+            bytes(unsafe { copied.copy.add(2 * CHUNK) }, CHUNK),
+            vec![0x33; CHUNK]
+        );
+
+        // SAFETY: inside scattered pages.
+        unsafe {
+            ptrs[1].as_ptr().add(16).write_bytes(0xaa, 8);
+        }
+        let used = Used::default();
+        used.add(Some(&copied), true);
+        let uses = used.take();
+        copy_in(&uses).expect("bases");
+        // SAFETY: inside `copied.copy`.
+        assert_eq!(
+            bytes(unsafe { copied.copy.add(CHUNK + 16) }, 8),
+            [0xaa; 8],
+            "CPU write copied into chunk 1"
+        );
+        // SAFETY: inside `copied.copy`.
+        unsafe {
+            copied
+                .copy
+                .as_ptr()
+                .add(2 * CHUNK + 24)
+                .write_bytes(0xbb, 8);
+        }
+        merge_back(&uses, false);
+        // SAFETY: inside scattered page 2.
+        assert_eq!(
+            bytes(unsafe { ptrs[2].add(24) }, 8),
+            [0xbb; 8],
+            "GPU write merged back to scattered page 2"
+        );
+
+        // 2. Kind::Drops: partial chunk sync and whole drop never write back to pages.
+        let mem_drops = vec![0_u64; (len + TAIL) / 8].leak();
+        let copy_drops = NonNull::new(mem_drops.as_mut_ptr().cast::<u8>()).ok_or("drops")?;
+        // SAFETY: `ptrs` outlive `drops`.
+        let drops = Arc::new(
+            unsafe {
+                Copied::new_home(
+                    Home::Scattered(ptrs.to_vec().into_boxed_slice()),
+                    len,
+                    Kind::Drops,
+                    (copy_drops, mem_drops.len() * 8, None),
+                )
+            }
+            .ok_or("scattered drops")?,
+        );
+        // SAFETY: inside scattered page 0 and copy.
+        unsafe {
+            ptrs[0].as_ptr().add(8).write(0x77);
+            drops.copy.as_ptr().add(CHUNK + 8).write(0x99);
+        }
+        let used = Used::default();
+        used.add_ranges(&drops, false, 0, std::iter::once(0..64));
+        copy_in(&used.take()).expect("bases");
+        // SAFETY: inside `drops.copy`.
+        assert_eq!(unsafe { drops.copy.as_ptr().add(8).read() }, 0x77);
+        let used = Used::default();
+        used.add(Some(&drops), true);
+        copy_in(&used.take()).expect("bases");
+        // SAFETY: inside `drops.copy` and `ptrs[1]`.
+        assert_eq!(unsafe { drops.copy.as_ptr().add(CHUNK + 8).read() }, 0x22);
+        assert_eq!(unsafe { ptrs[1].as_ptr().add(8).read() }, 0x22);
+
+        // 3. Kind::Unchanging: initial copy only, restored whole on writing completion.
+        let mem_unch = vec![0_u64; (len + TAIL) / 8].leak();
+        let copy_unch = NonNull::new(mem_unch.as_mut_ptr().cast::<u8>()).ok_or("unch")?;
+        // SAFETY: `ptrs` outlive `unch`.
+        let unch = Arc::new(
+            unsafe {
+                Copied::new_home(
+                    Home::Scattered(ptrs.to_vec().into_boxed_slice()),
+                    len,
+                    Kind::Unchanging {
+                        copy_on_write: false,
+                    },
+                    (copy_unch, mem_unch.len() * 8, None),
+                )
+            }
+            .ok_or("scattered unchanging")?,
+        );
+        // SAFETY: inside `unch.copy`.
+        unsafe { unch.copy.as_ptr().add(2 * CHUNK).write(0x55) };
+        let used = Used::default();
+        used.add(Some(&unch), true);
+        merge_back(&used.take(), false);
+        // SAFETY: inside `unch.copy`.
+        assert_eq!(unsafe { unch.copy.as_ptr().add(2 * CHUNK).read() }, 0x33);
+        Ok(())
     }
 }

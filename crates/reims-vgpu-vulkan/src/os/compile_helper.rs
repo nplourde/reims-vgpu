@@ -422,6 +422,11 @@ impl Drop for GuestRamHeld {
     }
 }
 
+/// What the OS says it can give now, in bytes; `None` where it does not say.
+pub(crate) fn free_memory() -> Option<u64> {
+    host::free_memory()
+}
+
 /// The host's room beside the guest's RAM, in bytes (the module's doc): what the OS says it can
 /// give now, less what of the guest's RAM named to it is not resident, and no more than it lets
 /// processes commit; `None` where the OS does not say.
@@ -1373,6 +1378,18 @@ fn end_process(child: &mut Child) {
     // A process that has already ended refuses the kill, and is reaped all the same.
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// The program `name` beside the process's executable, with the OS's executable suffix. Err: why it
+/// cannot be run.
+pub(crate) fn beside_us(name: &str) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("the process's executable: {e}"))?;
+    let program = exe.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if program.is_file() {
+        Ok(program)
+    } else {
+        Err(format!("{} is not there", program.display()))
+    }
 }
 
 /// The helper's side: arms what ends the helper with the library's process where the OS needs the

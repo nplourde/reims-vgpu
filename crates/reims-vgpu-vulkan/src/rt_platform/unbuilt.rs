@@ -92,8 +92,9 @@ pub enum Unbuilt {
     /// encodes nothing.
     Blit,
     /// A render pass's sample positions, other than the default ones, where rt takes none of them:
-    /// in a pass with a depth attachment, on a device that has no programmable ones, or more of
-    /// them than the pass has samples (`super::descriptor`). The pass renders at the default ones.
+    /// in a pass that resolves its depth attachment, on a device that has no programmable ones, or
+    /// more of them than the pass has samples (`super::descriptor`). The pass renders at the
+    /// default ones.
     RenderPass,
     /// Rasterization rate maps, their descriptors and layers: rt has none. A layer's creation
     /// answers nil, and a descriptor keeps no layer.
@@ -1428,9 +1429,9 @@ mod tests {
         use metal2vulkan::error::{
             Attachment, Error as Translator, Feature, Location, Unsupported,
         };
-        let mesh = rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers {
+        let mixed = rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers {
             kind: rt::IndirectCommandsKind::CommandTypes {
-                types: rt::IndirectCommandType::DRAW_MESH_THREADGROUPS,
+                types: rt::IndirectCommandType::DRAW | rt::IndirectCommandType::CONCURRENT_DISPATCH,
             },
         });
         let refused_format = |attachment_format| {
@@ -1446,12 +1447,13 @@ mod tests {
         let unnamed = refused_format(None);
         let icb = "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:";
         assert_eq!(
-            detail_line(icb, &mesh, None),
+            detail_line(icb, &mixed, None),
             "reims-vgpu: newIndirectCommandBufferWithDescriptor:maxCommandCount:options:: \
              metal2vulkan-runtime refused it (indirect command buffers of CommandTypes are not \
-             built, command types 0x80; Unsupported(IndirectCommandBuffers { kind: CommandTypes \
-             { types: IndirectCommandType(128) } })); the first of \
-             IndirectCommandBuffers-CommandTypes (rt-refused-gap)\n"
+             built: no type, or dispatches beside another, which Metal forbids, command types \
+             0x21; Unsupported(IndirectCommandBuffers { kind: CommandTypes { types: \
+             IndirectCommandType(33) } })); the first of IndirectCommandBuffers-CommandTypes \
+             (rt-refused-gap)\n"
         );
         let pipeline = "newRenderPipelineStateWithDescriptor:error:";
         let refused = "reims-vgpu: newRenderPipelineStateWithDescriptor:error:: \

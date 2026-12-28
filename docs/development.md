@@ -58,10 +58,15 @@ scripts/internal/           what developing the project runs
                             one build (below)
   land.py                   lands finished branches: the checks, then the push
                             (land_test.py is its test, which xtask's tests run)
+  tidy_disk.py              removes what landings and lanes leave on the disk,
+                            and says what is ours; land.py runs it after a
+                            push (tidy_disk_test.py is its test, as land.py's)
   dispatch.sh               potluck's dispatch for a job that names its machine,
-                            and to no machine that takes no job of ours
+                            and to no machine that takes no job of ours; one
+                            that asks for no GPU is shown none
+                            (dispatch_test.py is its test, as land.py's)
   mac-lints.sh              clippy and rustdoc for the Mac, and reims-ctl's
-                            lints for the Mac and Windows, on Linux
+                            lints for the Mac, Windows and arm64 Linux, on Linux
   conformance.sh            the video decoders' conformance suite in a job,
                             its streams kept between runs
   mac-tests.sh              the library's tests on a Mac's GPU, in land.py's
@@ -212,6 +217,10 @@ VMs you already have, so try a change on one you can lose.
 This QEMU runs x86-64 VMs. An arm64 VM, the only kind a Mac runs, needs a `qemu-system-aarch64`,
 which `make qemu` doesn't build: [qemu.md](qemu.md), "arm64 guests: the device on Ambrosia", has the
 commands, and `REIMS_CTL_QEMU` names that one the same way.
+On an x86-64 host, where TCG emulates the CPU of an arm64 VM, `reims-ctl` asks that QEMU for its
+accelerators. If `-accel help` lists one that QEMU itself doesn't have, and the QEMU starts with it
+on this host, the VM runs with it instead of TCG, on that accelerator's own CPU, and gets the sound
+devices of a VM that isn't emulated.
 
 ## reims-ctl's window
 
@@ -263,6 +272,27 @@ light and dark, with no window. The window has no names for a screen reader, as 
   clone of the VM's `disk.img`, attached with `hdiutil attach -nomount -readonly -imagekey
   diskimage-class=CRawDiskImage` and the Preboot volume mounted read-only).
 
+### The names of macOS's
+
+The SDK the guest's code is built with is the newest release's, and the code runs on every release
+from macOS 11 on. A name that an older release lacks (an import of the bundle's or of a kext's, or a
+selector the bundle sends) builds, and fails on that release alone. `guest/names.txt` lists each
+name of macOS's that the committed sets use, with the releases that lack it, and `make -C guest
+test` fails on one it has not, on an import that a release lacks, and on a selector that one lacks
+and the bundle's sources never ask an object for (`guest/tools/guest-names.py`).
+
+A new name is looked for on each release, in guests of our own:
+1. `python3 -I -B guest/tools/guest-names.py list guest/prebuilt guest/prebuilt-arm64e` prints the
+   bundle's names, once the sets are built with it. Run `names_probe`
+   (`guest/bundle/tools/names_probe.m`, whose head says how it is built) in a guest of each release,
+   with that list on its standard input, and keep what it prints in a file for each release.
+2. Copy the guest's `BootKernelExtensions.kc` and `SystemKernelExtensions.kc` out of
+   `/System/Library/KernelCollections`, or an arm64 guest's kernelcache (above), and add to its file
+   what `guest-names.py kernel KC... -- guest/prebuilt guest/prebuilt-arm64e` prints. The
+   collections stay local, and are never committed.
+3. `guest-names.py record guest/names.txt FILE... -- guest/prebuilt guest/prebuilt-arm64e` writes
+   the list. It keeps the reasons the old one gives.
+
 A change that means to alter behaviour changes the tests that hold it in the same commit, so the
 diff shows exactly what changed for the guest and the host.
 
@@ -291,8 +321,19 @@ does not hold the next run for long, a job ends at about three times the time it
 | macOS, cargo xtask check --tests | the check's tests |
 | macOS, make check-ctl | `make check-ctl`, with Homebrew's `mingw-w64` and the `qemu-img` of its `qemu` |
 | macOS, guest tests | `make -C guest test` on the `xcode-27` image, with its Xcode 27.2 and Metal compiler |
-| Windows, clippy and tests | in MSYS2's CLANG64 with the pinned nightly's `x86_64-pc-windows-gnullvm` host toolchain: clippy with every feature, and the tests of `reims-vgpu-graphics`, `reims-vgpu-vulkan`, `reims-vgpu-window`, `reims-vgpu`, `reims-vgpu-c`, `reims-vgpu-video` and `reims-vgpu-wireless` |
+| Windows, clippy and tests | in MSYS2's CLANG64 with the pinned nightly's `x86_64-pc-windows-gnullvm` host toolchain: clippy with every feature, and the tests of `reims-vgpu-graphics`, `reims-vgpu-vulkan`, `reims-vgpu-window`, `reims-vgpu`, `reims-vgpu-c`, `reims-vgpu-video` and `reims-vgpu-wireless`; then what a dist makes of the library's archive for QEMU's link, on the archive those tests were built with, and a link of the C harness with it |
 | Windows, make check-ctl | `make check-ctl` in CLANG64, with the `qemu-img` of a release of ours, kept in GitHub's cache |
+
+reims-ctl's tests run there as on a person's computer that is unlike a runner, by
+`.github/odd-host.sh`: the home directory and the one for temporary files, which holds the tests'
+VMs, are in a folder whose name has a space, an apostrophe and letters outside ASCII, `SHELL` is not
+set, and the language is Turkish, whose decimal point is a comma. A landing runs them in the lab with
+such a folder for temporary files and the rest of the host as it is, so each run finds what the
+other can't. `make check-ctl CTL_UNDER=.github/odd-host.sh` runs
+them so by hand. The Linux job then runs the tests of a VM's own files, its snapshots and its
+suspend, with the VMs on a FAT disk (`.github/fat-disk.sh`), as an external drive's is, which has no
+links, holes, sockets or permissions. A test of those modules that makes one of them itself is left
+out by name in the workflow.
 
 The tests run under nextest's `ci` profile (`.config/nextest.toml`), which the workflow selects with
 `NEXTEST_PROFILE=ci`: every test but those that make an rt device. The lavapipe job runs those with
@@ -301,10 +342,15 @@ tests `#[ignore]` keeps for a hardware host stay ignored everywhere.
 
 What a landing runs in the lab beside it (`scripts/internal/land.py`, AGENTS.md, "Checking a
 change"): the lints and rustdoc, which take a few minutes and would make this red; the library's
-tests on real GPUs; and reims-ctl's tests on one Linux host. The rest is this workflow's alone.
-reims-ctl's tests stay on one host because most of this workflow's red runs came from them, on every
-system at once: tests that hold its code to a file elsewhere in the tree, which one host finds
-before the push.
+tests on real GPUs; and reims-ctl's tests on one Linux host, and on a Mac too where the change is to
+what copies files or sets their lengths and holes, which each system does by calls of its own. The
+rest is this workflow's alone.
+Those tests need a `qemu-img`: `REIMS_CTL_TEST_QEMU_IMG` names one, else it is the PATH's or the
+installed reims-ctl's, and without one they fail. `REIMS_CTL_TEST_QEMU_IMG=none` leaves out those
+that run it.
+Otherwise reims-ctl's tests stay on one host because most of this workflow's red runs came from them,
+on every system at once: tests that hold its code to a file elsewhere in the tree, which one host
+finds before the push.
 
 What stays in the lab: the tests ignored for a hardware host (VA-API, NVDEC and NVENC,
 VideoToolbox, Direct3D 11, and their streams); the device tests on real GPUs, the Windows host's
@@ -340,8 +386,10 @@ nightly:
   runner, on Linux in Debian 13's container: `bin/` (reims-ctl and reims-ctl-gui, and
   reims-util where x86-64 VMs run) and `qemu/`, the QEMU build with reims-vgpu's device, without the headers,
   static libraries and pkg-config files its install holds for builds, which reims-ctl runs from
-  beside its `bin/` (`crates/reims-ctl/src/install.rs`, `packed_qemu`). Beside them, at their
-  paths in the checkout, is the guest's side that reims-ctl embeds, as files: the kext sets
+  beside its `bin/` (`crates/reims-ctl/src/install.rs`, `packed_qemu`). The Windows one has
+  `Open Reims vGPU.exe` at its top (`crates/reims-ctl-gui/open`), for the person who unpacks it: it
+  starts `bin/reims-ctl-gui.exe`, or says to extract the whole zip where that isn't beside it. Beside
+  these, at their paths in the checkout, is the guest's side that reims-ctl embeds, as files: the kext sets
   `guest/prebuilt/` and `guest/prebuilt-arm64e/`, and the option ROM
   `firmware/prebuilt/ReimsGraphics.rom` with its record, `ReimsGraphics.toml`. `VERSION` names the
   commit and vendor/qemu's, and `THIRD-PARTY.txt` lists what is not ours (on Windows, the MSYS2
@@ -655,7 +703,7 @@ doc holds its area's ordering contracts and the measured platform facts it relie
 | `reims-vgpu-window` | `crates/reims-vgpu-window` | the device's own window: AppKit's on macOS, SDL3's on Linux and Windows, its input and the host's screens; knows nothing of devices or displays. `features.md` lists what the window does, each entry deliberate |
 | `reims-vgpu` | `crates/reims-vgpu` | the public Rust API: the reims-graphics device over the platform, its Metal-call decoder and its window; the process's platform |
 | `reims-vgpu-c` | `crates/reims-vgpu-c` | the C API (`rvg_*`, `include/reims_vgpu.h`), which QEMU links; `cdylib`, `staticlib` and `rlib` |
-| `reims-vgpu-video` | `crates/reims-vgpu-video` | the reims-graphics device's video on the host, independent of the library and QEMU: `core` (what the video arms share), `codec` (the codecs above the hardware, in plain Rust), `paravirt` (the host's side of an arm64 guest's VideoToolbox), on Linux and Windows `vaapi` (VA-API through libva) and `nvidia` (NVDEC and NVENC over the CUDA driver API), their libraries loaded at run time, and on macOS `videotoolbox` |
+| `reims-vgpu-video` | `crates/reims-vgpu-video` | the reims-graphics device's video on the host, independent of the library and QEMU: `core` (what the video arms share), `codec` (the codecs above the hardware, in plain Rust), `paravirt` (the host's side of an arm64 guest's VideoToolbox), `known_streams` (streams whose every decoded sample is known, for checks of a decoder), on Linux and Windows `vaapi` (VA-API through libva) and `nvidia` (NVDEC and NVENC over the CUDA driver API), their libraries loaded at run time, and on macOS `videotoolbox` |
 | `reims-vgpu-video-conformance` | `crates/reims-vgpu-video/conformance` | the test streams' readers and writers the video examples use: MP4 in and out, and frames hashed as ffmpeg's `framemd5` does |
 | `reims-vgpu-graphics` | `crates/reims-vgpu-graphics` | the reims-graphics device (1234:5247, `docs/graphics-kext/design.md`): its wire format, whose C header (`include/reims_graphics_wire.h`) the guest's kext and option ROM include, and its host side |
 | `reims-vgpu-wireless` | `crates/reims-vgpu-wireless` | the host side of the guest's Wi-Fi and Bluetooth: in its module `bluetooth`, the controller of a USB Bluetooth adapter (`rvg_bluetooth_device_*`, QEMU's `usb-reims-bt`), which answers the guest's own Bluetooth stack and links to the arbiter below; and, in its module `station`, the host side of the reims-wlan device (`rvg_station_*`, QEMU's `reims-wlan`), whose guest driver is `guest/wlan`: the device's wire format and its C headers (`include/reims_wlan_wire.h`), and the guest's scans and joins carried out on a radio; in its module `awdl`, the device's second part (`rvg_awdl_*`), the guest's direct Wi-Fi link, over `reims-vgpu-awdl`; and nothing of the platform |
@@ -686,8 +734,9 @@ cargo xtask metallibs      # on a Mac: the Vulkan platform's metallibs and their
 | `metallibs` | the Vulkan platform's metallibs and their record, `metallibs.toml`, compiled on a Mac into `crates/reims-vgpu-vulkan/metallibs`, which every build takes them from, but a Mac's where a shader's source changed since |
 | `check` | the paths', the testkit's and README.md's checks, `header --check`, the records of the prebuilt option ROM and kext set, rustfmt, clippy and the tests ([architecture.md](architecture.md) 13.1); `--lints` runs every step but the tests, and `--tests` the tests alone; `--since REV` lints and tests only the crates a change reaches (below) |
 
-`cargo xtask check` tests with the testkit features, and lints with every feature too. On a Mac it also clippy-checks the Linux target,
-and on the Mac and on Linux the Windows target, `x86_64-pc-windows-gnullvm`; it adds both to the
+`cargo xtask check` tests with the testkit features, and lints with every feature too. On a Mac and on Linux it also
+clippy-checks the Linux targets that are not the host's own, of `x86_64-unknown-linux-gnu` and
+`aarch64-unknown-linux-gnu`, and the Windows target, `x86_64-pc-windows-gnullvm`; it adds them to the
 toolchain itself (`rustup target add`), as `rust-toolchain.toml` lists none, so that an install from
 source downloads its own host's standard library alone. Its cargo steps run in the environment it was started in,
 incremental as cargo's dev and test profiles are, so a check run again after a fix rebuilds what
@@ -695,7 +744,7 @@ the fix changed.
 
 `cargo xtask check --since REV` is the check while a change is being made; the whole one runs once,
 on the batch that lands. It takes the files changed since the branch left REV, uncommitted and new
-ones among them, and runs clippy (for this host, Linux and Windows, as the whole check does) and the
+ones among them, and runs clippy (for this host, both Linux targets and Windows, as the whole check does) and the
 tests for the crates they are in, the crates that depend on those, and the crates that read them:
 sources name files of other crates and of `guest/`, `tests/` and `docs/`, and
 `xtask/src/since.rs` finds the names. It prints each crate with the reason. A change to a
@@ -819,7 +868,12 @@ seed_incremental = true             # its incremental state seeded from another 
 
 Never run `kache init`, which writes the wrapper into `~/.cargo/config.toml` for every project on
 the host, links compiler shims into the shell's PATH and installs a login service, nor `kache
-login`. kache's store is under `~/Library/Caches/kache` on a Mac and `~/.cache/kache` on Linux:
+login`. A script that gives its build a home or XDG directories of its own, as one that installs
+reims-ctl does, names no path of kache's: `dev-env.sh` names the store and the configuration of the
+user's account (`KACHE_CACHE_DIR`, `KACHE_CONFIG`), and they hold after `HOME` changes. Job scripts that
+named Linux's store themselves filled a second one of 10 GiB on a Mac.
+
+kache's store is under `~/Library/Caches/kache` on a Mac and `~/.cache/kache` on Linux:
 `kache stats` shows its size and limit, `kache explain CRATE` why a unit missed, and removing the
 directory (with no build running) empties it. kache 2 compiles through its daemon (`kache-engine`),
 which a build through kache starts where none runs, as `kache stats` does, and which exits after
@@ -888,8 +942,8 @@ each with its reasons in [architecture.md](architecture.md) 2.3.
 
 ### Features
 
-- `reims-vgpu-window/sdl-no-link`: SDL left unbuilt, for the Linux and Windows targets' clippy on
-  another OS.
+- `reims-vgpu-window/sdl-no-link`: SDL left unbuilt, for the clippy of a Linux or Windows target
+  that isn't the host's own.
 - `reims-vgpu-vulkan/testkit`: `core::testkit` for other crates' tests.
 - `reims-vgpu/testkit`: the same, through the public crate, and each handle's core object.
 

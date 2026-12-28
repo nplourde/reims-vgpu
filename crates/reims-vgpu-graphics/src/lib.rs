@@ -25,6 +25,7 @@
 // Tests start threads of their own (`clippy.toml`).
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 
+mod answer_times;
 mod clock;
 mod control;
 pub mod device;
@@ -44,11 +45,12 @@ pub mod trip;
 mod wake;
 pub mod wire;
 
+pub use answer_times::LATE_ANSWER_NS;
 pub use device::{
     CompleteAnswer, CompletionPoster, ConnectRefusal, DOORBELL_BUFFERS, Device, DoorbellAt,
     GuestBundle, HoldWaker, Host, PointerLink, PoolAnswer, PresentAnswer, PrivateAnswer,
     QueueClaim, QuiesceRefused, REGION_SIZE, RingDegradation, SLOW_ANSWER_NS, ScreenWake,
-    ScrollStep, Spot, Then, VtAnswer, VtLink, VtMessage, VtSurface, raise_elsewhere,
+    ScrollStep, Spot, Then, Touch, VtAnswer, VtLink, VtMessage, VtSurface, raise_elsewhere,
 };
 pub use display::{CursorImage, FixedScreen, Mode, Scanout, ScanoutRoom, Screen};
 pub use wake::RawDoorbell;

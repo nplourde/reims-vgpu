@@ -15,6 +15,7 @@ use crate::snapshot;
 use crate::vm::{ImageFormat, Vm};
 use crate::{create, ipsw, paths};
 use anyhow::{Context, Result, anyhow, bail};
+use reims_restore::sys::steps;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -159,7 +160,7 @@ fn check_copy(vm: &Vm, free: u64, need: u64, copy: u64) -> Result<()> {
 
 /// Removes what an upgrade of `vm` that was killed left in its directory, where none runs.
 pub fn tidy(vm: &Vm) {
-    let _ = std::fs::remove_dir_all(vm.dir.join(BUILDING));
+    let _ = steps::remove_dir_all(vm.dir.join(BUILDING));
 }
 
 /// Upgrades the macOS of the stopped arm64 `vm` to the one of the IPSW `want` names (ipsw.rs), once
@@ -205,7 +206,7 @@ pub fn run(
     let copy = match snapshot::take_copy(vm)? {
         Some(c) => {
             let (total, rest) = match &found {
-                ipsw::Found::Here(p) => (p.metadata().map_or(0, |m| m.len()), 0),
+                ipsw::Found::Here(p) => (steps::metadata(p).map_or(0, |m| m.len()), 0),
                 ipsw::Found::Download { total, have, .. } => (*total, total.saturating_sub(*have)),
             };
             let need = rest + restore::space_needed(total) + c.bytes;
@@ -244,7 +245,7 @@ pub fn run(
             })?,
     };
     let built = vm.dir.join(BUILDING);
-    std::fs::create_dir(&built).with_context(|| format!("make {}", built.display()))?;
+    steps::create_dir(&built).with_context(|| format!("make {}", built.display()))?;
     let done = put_in(vm, &ipsw, &built, &before, &to, progress, with, cancel).map_err(|e| {
         let said = format!("the upgrade was stopped, and {name} is as it was");
         // One cut off as its files went in says itself how it is finished.

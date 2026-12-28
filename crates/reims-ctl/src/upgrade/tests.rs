@@ -4,6 +4,7 @@ use crate::snapshot::tests::{arm64_vm, leftovers, raw_image};
 use crate::testenv::Env;
 use reims_restore::catalog::Entry;
 use reims_restore::pipeline::{AUX_TRIMMED, CONFIG, DISK};
+use reims_restore::sys::steps::Turns;
 use std::cell::Cell;
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -180,6 +181,42 @@ fn an_upgraded_vm_goes_back_to_any_snapshot_of_before() {
     assert!(text.ends_with("# theirs\n"), "{text}");
 }
 
+/// Everything that puts an arm64 VM's files elsewhere or back takes each one its restore left, but
+/// for two that nothing changes after it: a snapshot gone back to, and an upgrade gone back from,
+/// also where the VM lost the files meanwhile. And reims-ctl counts them among the VM's files, by
+/// which it tells that another VM is on them, or suspended on them. A file a restore comes to leave
+/// that isn't taken along fails here.
+#[test]
+fn each_file_a_restore_leaves_goes_where_the_vm_goes() {
+    use reims_restore::pipeline::{AUX, EACS_AUX, EACS_DISK, EACS_ISC, MACHINE_IDENTIFIER, MADE};
+    let env = Env::new("files-go-along");
+    let vm = vm(&env);
+    std::fs::write(vm.dir.join(MACHINE_IDENTIFIER), b"an ecid").unwrap();
+    // The first boot's, gone once it is finished.
+    let left = MADE
+        .iter()
+        .filter(|f| ![EACS_ISC, EACS_AUX, EACS_DISK].contains(*f));
+    let changes: Vec<PathBuf> = left
+        .filter(|f| ![AUX, MACHINE_IDENTIFIER].contains(*f))
+        .map(|f| vm.dir.join(f))
+        .collect();
+    let bytes = || -> Vec<_> { changes.iter().map(|f| std::fs::read(f).unwrap()).collect() };
+    let was = bytes();
+    for f in &changes {
+        assert!(vm.files().contains(f), "{}", f.display());
+    }
+    let cancel = AtomicBool::new(false);
+    snapshot::take(&vm, Some("whole"), &mut |_| {}, &cancel).unwrap();
+    upgrade(&vm, &works()).unwrap().unwrap();
+    for s in ["whole", "before macOS 27.3.1"] {
+        for f in &changes[1..] {
+            std::fs::remove_file(f).unwrap();
+        }
+        snapshot::restore(&vm, s, &mut |_| {}, &cancel).unwrap();
+        assert!(bytes() == was, "{s}");
+    }
+}
+
 /// An upgrade that fails, is stopped or is not agreed to leaves the VM as it was, with no snapshot
 /// more and nothing left in its directory but its log.
 #[test]
@@ -269,6 +306,14 @@ fn what_cant_be_upgraded_is_refused_before_a_download() {
         ..works()
     };
     assert_eq!(refused(&vm, &encrypted), "FileVault is on");
+    let mut other = vm.clone();
+    other.config.disk = "disk.qcow2".into();
+    other.config.disk_format = crate::vm::ImageFormat::Qcow2;
+    let e = refused(&other, &works());
+    assert!(
+        e.contains("not the one reims-ctl made for it, disk.img"),
+        "{e}"
+    );
     use reims_restore::pipeline::{EACS_AUX, EACS_ISC};
     for f in [EACS_ISC, EACS_AUX] {
         std::fs::write(vm.dir.join(f), b"before").unwrap();
@@ -320,3 +365,45 @@ fn an_upgrade_cut_off_as_it_goes_in_is_finished_by_its_restore() {
         assert_eq!(holds(&vm), old(), "{at}");
     }
 }
+
+/// An upgrade of which one step is refused, or which is cut off at it, leaves the VM as it was, or
+/// says that its restore is to be run, which finishes it: never a VM that is some of each and
+/// starts so. The next upgrade of one that is as it was ends whole.
+fn an_upgrade_refused_or_cut_off_at_any_step_leaves_no_mix(turns: Turns) {
+    let mut bad = Vec::new();
+    let env = std::cell::RefCell::new(None);
+    let run = |turn: &steps::Turn| {
+        drop(env.take());
+        let made = Env::new("upgrade-steps");
+        let vm = vm(&made);
+        env.replace(Some(made));
+        let answer = turn.run(|| upgrade(&vm, &works()));
+        (vm, answer)
+    };
+    let look = |(vm, answer): (Vm, Result<Option<String>>), step: &str| {
+        let going = snapshot::list(&vm).unwrap().into_iter().find(|s| s.upgrade);
+        if let Some(why) = snapshot::cut_off(&vm) {
+            let name = going.map(|s| s.name).unwrap_or_default();
+            let cancel = AtomicBool::new(false);
+            let ended = snapshot::restore(&vm, &name, &mut |_| {}, &cancel);
+            if ended.is_err() || holds(&vm) != new() {
+                bad.push(format!("{step}: {why}: {ended:?}, {:?}", holds(&vm)));
+            }
+        } else if holds(&vm) != if answer.is_ok() { new() } else { old() } {
+            bad.push(format!("{step}: {answer:?}, {:?}", holds(&vm)));
+        }
+        if holds(&vm) == old() {
+            let again = upgrade(&vm, &works());
+            if again.is_err() || holds(&vm) != new() {
+                bad.push(format!("{step}, again: {again:?}, {:?}", holds(&vm)));
+            }
+        }
+    };
+    let steps = turns.take(run, look);
+    assert!(steps.len() * turns.of > 30, "{steps:#?}");
+    assert_eq!(bad, Vec::<String>::new());
+}
+crate::testenv::share_turns!(
+    an_upgrade_refused_or_cut_off_at_any_step_leaves_no_mix,
+    "copy vm.toml"
+);

@@ -32,7 +32,9 @@
 //! **Its window system.** The instance enables the OS's surface extensions and present fences'
 //! where the loader lists them, and the device the extension of present fences where it lists
 //! it and its instance extensions are on (`crate::os`'s `rt_instance_extensions` and
-//! `rt_present_fences`), and those of a wait for a present to show (`PRESENT_WAIT`);
+//! `rt_present_fences`), those of a wait for a present to show (`PRESENT_WAIT`), and that of
+//! FIFO_LATEST_READY ([`FIFO_LATEST_READY`]), which is off on Windows for now
+//! ([`latest_ready_extension`]), each where the device lists it with its feature;
 //! `VK_KHR_surface` and `VK_KHR_swapchain` are rt's floor's. A display's window presents through a
 //! swapchain on the device (`super::swapchain`), which keeps the instance, and the device's DRM
 //! nodes tell its window whether the compositor composites on this GPU
@@ -62,7 +64,7 @@ use crate::core::platform::device::{
     GpuDevice, METAL_MAX_COMMAND_BUFFER_COUNT, NoCopyDeallocator, SettleBounds, Settled,
 };
 use crate::core::platform::host_range::HostRange;
-use crate::core::platform::icb::KeptCommands;
+use crate::core::platform::icb::{KeptCommands, LiveStates};
 use crate::core::platform::stage::StageFills;
 use crate::core::platform::types::{ArgumentLayout, NsErrorText, PixelFormatInfo, SizeAndAlign};
 use crate::core::platform::values::{
@@ -101,16 +103,18 @@ const SUBMIT_THREAD: &str = "m2v-submit";
 
 /// The threads the runtime serves a device with, which it starts itself with the device: the one
 /// that submits, the one that hears of each completion, the one that does its work for what the
-/// host makes due while it waits on the GPU, the one that destroys and the one that makes memory.
-/// Without any one of them the device is of no more use, so a panic there ends the process
-/// (architecture 6.5). The runtime's other threads end with a call that waits for them, which
-/// their panic goes on in, or do nothing a caller waits for.
-pub const RUNTIME_THREADS: [&str; 5] = [
+/// host makes due while it waits on the GPU, the one that destroys, the one that makes memory and
+/// the one that reads and writes the cache directory. A panic on any of them ends the process
+/// (architecture 6.5): without one of the first five the device is of no more use, and without the
+/// last no shader made from then on is kept for the next start. The runtime's other threads end
+/// with a call that waits for them, which their panic goes on in, or do nothing a caller waits for.
+pub const RUNTIME_THREADS: [&str; 6] = [
     SUBMIT_THREAD,
     "m2v-complete",
     "m2v-host",
     "m2v-reaper",
     "m2v-blocks",
+    "m2v-cache",
 ];
 
 /// The runtime's threads that take the place of the one that hears of each completion while a
@@ -238,6 +242,13 @@ counts! {
     "rt-shared-invalidates" shared_invalidates;
     "rt-shared-invalidated-bytes" shared_invalidated_bytes;
     "rt-shared-coherence-failures" shared_coherence_failures, degrades;
+    // The textures whose texels a driver may read scrambled, as it may keep the buffer under them
+    // compressed: on a card whose memory the host sees too little of to take any of it for buffers,
+    // over a heap's buffer, and over one in a block taken without the word that it holds buffers
+    // alone ([`buffer::BlockHolds`]), which the guest's bundle and this library always give.
+    "rt-textures-over-compressible-no-type" textures_over_compressible_no_type, degrades;
+    "rt-textures-over-compressible-heap" textures_over_compressible_heap, degrades;
+    "rt-textures-over-compressible-block" textures_over_compressible_block, degrades;
     // `super::buffer`'s `RestoreFence`.
     "rt-restoring-makes" restoring_makes;
     "rt-restoring-make-drain-ns" restoring_make_drain_nanos;
@@ -247,6 +258,10 @@ counts! {
     "rt-restoring-make-shared-wait-ns" restoring_make_shared_wait_nanos;
     "rt-allocation-retries" allocation_retries, degrades;
     "rt-allocation-retries-made" allocation_retries_made;
+    "rt-ring-spills" ring_spills, degrades;
+    // Rising with `rt-idle-frees-over-bound`: blocks a program takes and returns again and again,
+    // each let go of between.
+    "rt-shared-remade-after-frees" shared_remade_after_frees;
     "rt-private-remade-after-frees" private_remade_after_frees;
     "rt-submit-barriers" submit_barriers;
     "rt-managed-over-releases" managed_over_releases;
@@ -279,6 +294,9 @@ counts! {
     "rt-heap-moves" heap_moves;
     "rt-home-moves" home_moves;
     "rt-attachment-loop-reads" attachment_loop_reads;
+    // The render targets a pass read that an earlier pass had left ready for it: each is two
+    // layout moves of a whole image that were not made.
+    "rt-feedback-layouts-found" feedback_layouts_found;
     "rt-attachment-in-place-reads" attachment_in_place_reads;
     "rt-in-pass-barriers" in_pass_barriers;
     // The passes whose first draw waits for the GPU work before them at the pass's start, by why
@@ -288,6 +306,10 @@ counts! {
     "rt-early-passes-vertex-address" early_passes_vertex_address;
     "rt-early-passes-execution" early_passes_execution;
     "rt-early-passes-remembered" early_passes_remembered;
+    // The render passes that began with no wait at all, as they share nothing with those before
+    // them, of every encoder's: compute, blit and render.
+    "rt-passes-apart" passes_apart;
+    "rt-passes" passes;
     "rt-unread-texture-declarations" unread_texture_declarations, degrades;
     "rt-sparse-binds" sparse_binds;
     "rt-attachment-read-copies" attachment_read_copies, degrades;
@@ -877,6 +899,8 @@ pub struct RtDevice {
     present_fences: bool,
     /// Whether it enabled the extensions of a wait for a present to show (the module's docs).
     present_wait: bool,
+    /// Whether it enabled one of [`FIFO_LATEST_READY`].
+    fifo_latest_ready: bool,
     /// Where its GPU lies on the host.
     host_gpu: HostGpu,
     /// Its loss as its command buffers see it (`super::command`'s docs, "What a completed handler
@@ -891,6 +915,11 @@ pub struct RtDevice {
     memory_limit: Option<u64>,
     /// The merges its command buffers owe the guest's pages (`super::owed_merges`).
     owed_merges: Arc<OwedMerges>,
+    /// Held while a commit takes the bytes of its tiled textures (`super::tiled`'s `Takes::take`).
+    /// No import's release may take it, nor a no-copy buffer's or heap's deallocator, which run in
+    /// one: a commit that maps a guest's pages for a take has rt free what it was given back while
+    /// it holds this (core's `Platform::free_given_back`), and the releases run on its thread.
+    tiled_takes: crate::core::sync::Mutex<()>,
     /// Its heaps' budgets looked at while it lives (`super::heaps`).
     _heaps: Option<super::heaps::Watch>,
 }
@@ -917,9 +946,57 @@ impl RtDevice {
         &self.owed_merges
     }
 
+    /// The hold of a commit that takes the bytes of its tiled textures (`super::tiled`), until it
+    /// drops. Never taken in an import's release, which a debug build checks (the field says why).
+    pub(super) fn tiled_takes(&self) -> crate::core::sync::MutexGuard<'_, ()> {
+        debug_assert!(
+            !super::buffer::in_a_release(),
+            "an import's release takes the lock a commit frees imports under"
+        );
+        self.tiled_takes.lock()
+    }
+
+    /// The device's memory heaps, each with its size, whether it is the GPU's own, and its memory
+    /// types with their property flags: `heap 0, 8192 MiB, DEVICE_LOCAL: type 1 DEVICE_LOCAL; ...`
+    /// For the GPU check, whose reader sees how much of a card's memory the CPU maps.
+    pub fn memory_layout(&self) -> String {
+        let raw = self.rt.raw();
+        // SAFETY: the instance made the device and lives as long.
+        let memory =
+            unsafe { (raw.instance).get_physical_device_memory_properties(raw.physical_device) };
+        let heaps: Vec<String> = (0u32..)
+            .zip(memory.memory_heaps_as_slice())
+            .map(|(at, heap)| {
+                let local = heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+                let types: Vec<String> = (0u32..)
+                    .zip(memory.memory_types_as_slice())
+                    .filter(|(_, kind)| kind.heap_index == at)
+                    .map(|(index, kind)| {
+                        format!("type {index} {}", memory_flags(kind.property_flags))
+                    })
+                    .collect();
+                format!(
+                    "heap {at}, {} MiB{}: {}",
+                    heap.size >> 20,
+                    if local { ", DEVICE_LOCAL" } else { "" },
+                    types.join(", ")
+                )
+            })
+            .collect();
+        heaps.join("; ")
+    }
+
     /// rt's device.
     pub fn rt(&self) -> &rt::Device {
         &self.rt
+    }
+
+    /// The address of a function of its driver's: `vkCmdSetBlendConstants`, as the device's table
+    /// has it. The loader gives the driver's own but where a layer has one in its place, and a
+    /// layer that shows figures or changes the picture has the draws and the presents, not this
+    /// one.
+    pub fn driver_function(&self) -> usize {
+        self.rt.raw().device.fp_v1_0().cmd_set_blend_constants as usize
     }
 
     /// The bytes of the host's memory it may still take for the guest before rt refuses an
@@ -1014,6 +1091,17 @@ impl RtDevice {
     /// `presentWait`).
     pub fn has_present_wait(&self) -> bool {
         self.present_wait
+    }
+
+    /// Whether a swapchain of the device may present with FIFO_LATEST_READY, where its surface
+    /// offers it (`crate::swapchain`'s module doc, "Present mode").
+    pub fn has_fifo_latest_ready(&self) -> bool {
+        self.fifo_latest_ready
+    }
+
+    /// How many command buffers it was given so far, the platform's own among them.
+    pub fn committed(&self) -> u64 {
+        self.loss.flights().committed()
     }
 
     /// Where its GPU lies on the host.
@@ -1153,25 +1241,20 @@ fn device_line(
         .join("\t")
 }
 
-/// What a host whose GPU shares its memory keeps of it for itself, beside a sixteenth of it, past a
-/// VM's RAM and what the VM's device holds ([`limit_beside_the_guest`]).
-const HOST_S_OWN: u64 = 2 << 30;
-
 /// The least of the host's memory a device whose GPU shares it may hold for a guest of as much RAM
 /// ([`limit_beside_the_guest`]): past the most a guest's work was seen to hold, 3.19 GiB, in
 /// Geekbench's OpenCL run.
 const DEVICE_S_LEAST: u64 = 13 << 28;
 
 /// The most memory a device whose GPU shares the host's `host` bytes may hold for a guest of
-/// `guest_ram` bytes: what the guest's RAM, [`HOST_S_OWN`] and a sixteenth of the host's leave, in
+/// `guest_ram` bytes: what the guest's RAM and the host's own ([`crate::os::kept_for_host`]) leave, in
 /// whole MiB, at least [`DEVICE_S_LEAST`], and at most the guest's RAM. On a host of 16 GiB a guest of 8 has 5.
 /// The guest's RAM where the OS does not say what the host has. All the device holds counts there,
 /// its Private memory and textures too (rt's `DeviceOptions::host_memory_limit`).
 fn limit_beside_the_guest(guest_ram: u64, host: Option<u64>) -> u64 {
     host.map_or(guest_ram, |host| {
-        let left = (host.saturating_sub(guest_ram))
-            .saturating_sub(HOST_S_OWN)
-            .saturating_sub(host >> 4);
+        let left =
+            (host.saturating_sub(guest_ram)).saturating_sub(crate::os::kept_for_host(Some(host)));
         (left >> 20 << 20).max(DEVICE_S_LEAST).min(guest_ram)
     })
 }
@@ -1302,6 +1385,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
         |name: &std::ffi::CStr| (device.extensions().iter()).any(|n| n.as_c_str() == name);
     let present_fences = fences.is_some_and(enabled);
     let present_wait = crate::os::PRESENT_WAIT.into_iter().all(enabled);
+    let fifo_latest_ready = FIFO_LATEST_READY.into_iter().any(enabled);
     // The process's latest device (the module's docs), the one before it folded first.
     follow(device.counters());
     // Its gauges in the log, where the log asks for them (`super::gauge_log`).
@@ -1330,7 +1414,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
         target: TARGET,
         "the rt platform's device: {} ({:04x}:{:04x}), driver {driver}, registry ID {:#x}; \
          instance extensions {:?}; device extensions {:?}; present fences: {present_fences}; \
-         buffer alignment {}",
+         fifo latest ready: {fifo_latest_ready}; buffer alignment {}",
         facts.name,
         facts.vendor_id,
         facts.device_id,
@@ -1380,7 +1464,8 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
             .collect()
     };
     let watch = super::fault::FaultWatch::new(recent, allocations);
-    let loss = Arc::new(DeviceLoss::watching(gpu, watch).on_adapter(host_gpu.luid));
+    let loss =
+        Arc::new((DeviceLoss::watching(gpu, watch).on_adapter(host_gpu.luid)).driven_by(driver));
     let order = || Arc::clone(loss.flights());
     let stage_fills = Arc::new(super::stage::fills(device.clone(), uuid));
     Ok(RtObj::new(RtDevice {
@@ -1396,12 +1481,14 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
         drm,
         present_fences,
         present_wait,
+        fifo_latest_ready,
         host_gpu,
         loss,
         stage_fills,
         guessed: Guessed::default(),
         memory_limit,
         owed_merges: Arc::default(),
+        tiled_takes: crate::core::sync::Mutex::new(()),
         _heaps: heaps,
     }))
 }
@@ -1588,6 +1675,62 @@ fn memory_flags(flags: vk::MemoryPropertyFlags) -> String {
     parts.join(" | ")
 }
 
+/// The device extensions of FIFO_LATEST_READY (`crate::swapchain`'s module doc, "Present mode"),
+/// preferred first: the second is the first's precursor, with the same names and values.
+const FIFO_LATEST_READY: [&std::ffi::CStr; 2] = [
+    c"VK_KHR_present_mode_fifo_latest_ready",
+    c"VK_EXT_present_mode_fifo_latest_ready",
+];
+
+/// The extension of [`FIFO_LATEST_READY`] a device that `lists` its extensions is opened with:
+/// none on `windows` for now (`crate::swapchain`'s module doc, "Present mode").
+fn latest_ready_extension(
+    windows: bool,
+    lists: impl Fn(&std::ffi::CStr) -> bool,
+) -> Option<&'static std::ffi::CStr> {
+    (FIFO_LATEST_READY.into_iter()).find(|&name| !windows && lists(name))
+}
+
+/// `VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR`, and `_EXT`, which is the same: ash has
+/// neither.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FifoLatestReadyFeatures {
+    /// Its [`vk::TaggedStructure::STRUCTURE_TYPE`].
+    s_type: vk::StructureType,
+    /// The next structure of the chain; null but during a call of Vulkan's.
+    p_next: *mut std::ffi::c_void,
+    /// `presentModeFifoLatestReady`.
+    present_mode_fifo_latest_ready: vk::Bool32,
+}
+
+// SAFETY: `p_next` is null wherever a value is kept, so a thread that gets one reads no memory of
+// another's through it.
+unsafe impl Send for FifoLatestReadyFeatures {}
+// SAFETY: as above.
+unsafe impl Sync for FifoLatestReadyFeatures {}
+
+impl Default for FifoLatestReadyFeatures {
+    fn default() -> Self {
+        Self {
+            s_type: <Self as vk::TaggedStructure>::STRUCTURE_TYPE,
+            p_next: std::ptr::null_mut(),
+            present_mode_fifo_latest_ready: vk::FALSE,
+        }
+    }
+}
+
+// SAFETY: the value is the structure's in Vulkan's registry, and its first two members are those
+// every structure begins with.
+unsafe impl vk::TaggedStructure for FifoLatestReadyFeatures {
+    const STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1_000_361_000);
+}
+
+// SAFETY: Vulkan's registry has the structure extend `VkPhysicalDeviceFeatures2`.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for FifoLatestReadyFeatures {}
+// SAFETY: and `VkDeviceCreateInfo`.
+unsafe impl vk::ExtendsDeviceCreateInfo for FifoLatestReadyFeatures {}
+
 /// The options a device on `physical`, one of `instance`'s, is opened with both in the VM's
 /// process ([`open`]) and in a stage's helper (`super::stage::helper_main`), where rt takes the
 /// helper's compile only from a device that enabled what the VM's did (its `StageFill::Enables`
@@ -1624,6 +1767,14 @@ pub(crate) fn shared_options(
     let wanted = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
     let needs = |f: &vk::PhysicalDevicePresentWaitFeaturesKHR<'static>| f.present_wait == vk::TRUE;
     (options.extensions).push(rt::DeviceExtension::with_features(wait, wanted, needs));
+    if let Some(name) = latest_ready_extension(cfg!(windows), lists) {
+        let wanted = FifoLatestReadyFeatures {
+            present_mode_fifo_latest_ready: vk::TRUE,
+            ..FifoLatestReadyFeatures::default()
+        };
+        let needs = |f: &FifoLatestReadyFeatures| f.present_mode_fifo_latest_ready == vk::TRUE;
+        (options.extensions).push(rt::DeviceExtension::with_features(name, wanted, needs));
+    }
     (options, fences)
 }
 
@@ -1702,6 +1853,7 @@ fn facts(
         // SAFETY: as above.
         device_local: unsafe { identity::device_local_bytes_of(instance, physical) },
         shared_limit: None,
+        buffers_apart: (floor.driver_bugs).contains(&rt::floor::DriverBug::AliasCompression),
         page_size,
         heap_buffer_page_private: {
             let sized = device.heap_buffer_size_and_align(page_size, STORAGE_PRIVATE);
@@ -1968,6 +2120,23 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
                 buffer::of_length(self, sel, length, options)
             }
         )
+    }
+
+    /// The platform's own tiled texture over the pages (`super::tiled`, "Over a guest's pages with
+    /// no buffer over them"). A recording writes none: `None` while one runs.
+    fn new_tiled_texture_over_pages(
+        &self,
+        descriptor: &<RtPlatform as Platform>::TextureDescriptor,
+        pages: &Arc<crate::core::platform::resource::HostPages>,
+        offset: u64,
+        bytes_per_row: u64,
+    ) -> Option<<RtPlatform as Platform>::Texture> {
+        super::tiled::over_pages(self, descriptor, pages, offset, bytes_per_row)
+    }
+
+    /// Any but while a recording runs, which names a texture's buffer.
+    fn tiles_over_pages(&self) -> bool {
+        !crate::recorder::on()
     }
 
     /// [`new_buffer_of_length`](GpuDevice::new_buffer_of_length)'s, a Shared one not zeroed
@@ -2491,9 +2660,9 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
     fn kept_commands(
         &self,
         icb: &<RtPlatform as Platform>::Icb,
-        pipeline: &dyn Fn(u64) -> Option<<RtPlatform as Platform>::RenderPipeline>,
+        live: &LiveStates<'_, RtPlatform>,
     ) -> Result<Vec<KeptCommands>, String> {
-        super::icb::kept(self, icb, pipeline)
+        super::icb::kept(self, icb, live)
     }
 
     /// By rt's setters of a command (`super::icb`).
@@ -2501,9 +2670,9 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         &self,
         icb: &<RtPlatform as Platform>::Icb,
         kept: &[KeptCommands],
-        pipeline: &dyn Fn(u64) -> Option<<RtPlatform as Platform>::RenderPipeline>,
+        live: &LiveStates<'_, RtPlatform>,
     ) -> Result<(), String> {
-        super::icb::keep_again(self, icb, kept, pipeline)
+        super::icb::keep_again(self, icb, kept, live)
     }
 
     /// rt's buffer (`super::icb`); nil where rt refuses it, counted.
@@ -2784,6 +2953,22 @@ fn identity_of(device: &RtObj<RtDevice>) -> IdentityCaps {
 mod tests {
     use super::*;
     use crate::core::platform::values::{OptionSet, TextureDesc};
+
+    /// A device is opened with FIFO_LATEST_READY's extension, the later name first, where it lists
+    /// one, and on Windows with none
+    #[test]
+    fn no_device_on_windows_is_opened_with_fifo_latest_ready() {
+        let [khr, ext] = FIFO_LATEST_READY;
+        for (listed, expected) in [
+            (vec![ext, khr], Some(khr)),
+            (vec![ext], Some(ext)),
+            (vec![], None),
+        ] {
+            let lists = |name: &std::ffi::CStr| listed.contains(&name);
+            assert_eq!(latest_ready_extension(false, lists), expected);
+            assert_eq!(latest_ready_extension(true, lists), None);
+        }
+    }
 
     /// On a GPU that shares the host's memory, a guest of 8 GiB is left 5 on a host of 16 and its
     /// own 8 from 19.2 on; never less than 3.25, but where its RAM is less, and its RAM where the
@@ -3122,6 +3307,19 @@ mod tests {
         assert_eq!(places, rt::OverCause::ALL.map(rt::OverCause::index));
     }
 
+    /// rt's allocations made again after an idle free of their length count by class, so a counts
+    /// line tells a program's Shared blocks let go of between its takes from its Private ones.
+    #[test]
+    fn the_remakes_after_idle_frees_count_by_class() {
+        let mut m = rt::Metrics::default();
+        m.shared_remade_after_frees = 3;
+        m.private_remade_after_frees = 4;
+        let now = folded_counts(&m);
+        let of = |code: &str| (now.iter()).find(|f| f.code == code).map(|f| f.now);
+        assert_eq!(of("rt-shared-remade-after-frees"), Some(3));
+        assert_eq!(of("rt-private-remade-after-frees"), Some(4));
+    }
+
     /// The figures rt answers as a row of fields go to the codes of their row in its order
     /// ([`folded_counts`]): the idle frees by their age and by their cause.
     #[test]
@@ -3416,18 +3614,61 @@ mod tests {
         assert!(!device.write_standalone_buffer(&private, &[0; 16]));
     }
 
+    /// On the GPU the test holds, the wait a snapshot's save makes before it reads the guest's
+    /// memory answers false while a command buffer has not ended, one held for an event's value,
+    /// after the time it was given, and true once it has ended, its bytes in place.
+    #[test]
+    fn a_wait_for_the_gpu_s_work_tells_work_that_has_not_ended_on_vulkan() {
+        use crate::core::platform::device::GpuDevice as _;
+        use crate::core::platform::os::Clock as _;
+        use crate::core::platform::resource::Buffer as _;
+        use std::time::Duration;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        assert!(device.wait_idle(Duration::from_secs(20)), "no work yet");
+
+        let out = device.new_buffer_of_length(64, 0);
+        let out = out.expect("a Shared buffer");
+        let event = device.rt().new_event().expect("an event");
+        let queue = device.rt().new_command_queue(1).expect("a command queue");
+        let held = queue.command_buffer().expect("a command buffer");
+        (held.encode_wait_for_event(&event, 1)).expect("a wait for the event");
+        let mut blit = held.blit_command_encoder().expect("a blit encoder");
+        (blit.fill_buffer(out.rt(), 0..64, 0x5a)).expect("a fill");
+        blit.end_encoding();
+        held.commit().expect("committed");
+
+        let within = Duration::from_millis(50);
+        let clock = crate::os::OsClock::new();
+        let began = clock.now_mono();
+        let idle = device.wait_idle(within);
+        let waited = clock.now_mono().saturating_duration_since(began);
+        // Let go before the asserts, so that a wait that fails them leaves no work held.
+        event.restore_signaled_value(1);
+        assert!(!idle, "the held command buffer has not ended");
+        assert!(waited >= within, "{waited:?}");
+
+        assert!(device.wait_idle(Duration::from_secs(20)), "it has ended");
+        // SAFETY: the buffer's 64 bytes are mapped, and no work that writes them is left.
+        let bytes = unsafe { out.contents().as_ptr::<[u8; 64]>().read() };
+        assert_eq!(bytes, [0x5a; 64]);
+    }
+
     /// The threads the runtime starts with a device are those whose panic ends the process
     /// ([`RUNTIME_THREADS`]): one it renames or adds is to be named there too, or left out with its
-    /// reason, as the one that empties a removed store's directory is, which nothing waits for
+    /// reason
     #[test]
     fn the_runtime_s_threads_are_the_ones_named_on_vulkan() {
         let platform = RtPlatform::new();
         let _device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
         let mut named: Vec<String> = (crate::os::thread_times().into_iter())
             .map(|thread| thread.name)
-            .filter(|name| name.starts_with("m2v-") && !name.starts_with("m2v-store-"))
+            .filter(|name| name.starts_with("m2v-"))
             .collect();
         named.sort_unstable();
+        // A thread the driver starts from one of them has its name until it sets one of its own.
+        named.dedup();
         let mut known = RUNTIME_THREADS;
         known.sort_unstable();
         assert_eq!(named, known);

@@ -29,9 +29,9 @@ them; its `manual` checks are on a Linux host's guest boot.
 | `resolution=16:9` | the shape the window keeps ("A shape kept" below; reims-ctl's `--resolution 16:9`, the C API's `ratio_width` and `ratio_height`); with several displays one for each, sizes and shapes mixed (`resolution=16:9,,2560x1440` keeps display 0's window at 16:9 and leaves display 1's free) |
 | `displays=2` | the reims-graphics device's displays, 1 to 4, a window each (QEMU's reims-graphics-pci property; 1 by default) |
 | `connected=1` | the displays plugged in, display i at bit i, on a device whose displays have a connected state (x86-64 guests; QEMU's reims-graphics-pci property, also set while the VM runs; 0, no connected state, by default): a window each only while plugged in ("Opening") |
-| `REIMS_VGPU_WINDOW_HOST_DRAG_URL=http://127.0.0.1:7311/host-drag` | a Windows window with its own OLE drop target reports live drag enter/over/leave/drop events there; the literal loopback URL and nothing else, off when unset |
+| `REIMS_VGPU_WINDOW_HOST_DRAG_URL=http://127.0.0.1:7311/host-drag` | a Windows window with its own OLE drop target, a Linux X11 window with its own XDND drop target, or a Linux Wayland window with its own `wl_data_device` drop target, reports live drag enter/over/leave/drop events there; the literal loopback URL and nothing else, off when unset |
 | `REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN=…` | the bearer token such drag events carry; none when unset or empty |
-| `REIMS_VGPU_WINDOW_DRAG_OUT_DIR=C:\Users\me\staged` | on a Windows host, a hook for launchers: files and folders a launcher stages there for a drag that leaves the guest go out as the host's own drag ("Files and folders dragged out of the guest" below); a full path, off when unset. Nothing in this repository stages files or writes requests there |
+| `REIMS_VGPU_WINDOW_DRAG_OUT_DIR=C:\Users\me\staged` | on a Windows host, an X server or a Wayland compositor, a hook for launchers: files and folders a launcher stages there for a drag that leaves the guest go out as the host's own drag ("Files and folders dragged out of the guest" below); a full path, off when unset. Nothing in this repository stages files or writes requests there |
 
 Unset or unparsable values give the defaults below.
 `test: env::unset_or_unparsable_values_are_the_defaults`,
@@ -606,57 +606,97 @@ Unset or unparsable values give the defaults below.
   `manual` (a VM with two displays: a Finder window dragged across and back,
   display 1 right of display 0 and left of it)
 - In a game: while the window is key and the pointer is over the image, once
-  the guest has hidden its cursor on every display
-  and kept it hidden for 50 ms past the hide's first move, which the absolute
-  pointer takes (a hide while the guest has yet to show the cursor on the
-  display a crossing moves it to counts from a second after the crossing
-  began), as a game does that turns its camera by the mouse's motion, the
-  pointer drives the guest's own mouse (`POINTER_MOTION`,
-  docs/graphics-kext/design.md, "A pointer for games"), so the camera turns
-  however far the mouse moves, past the image's edge. Where the guest's kext
-  reports where its hidden cursor goes (`HIDDEN_PLACES`: an x86-64 guest's),
-  a hide counts only once that hidden cursor has followed the absolute
-  pointer to a new place, as a game's does ("The hidden cursor's place");
-  the cursor macOS hides while it records the guest's screen stays where it
-  was, so the pointer stays the absolute one through a recording, a game in
-  it included. A game's camera turns by the absolute pointer for its first
-  moves. Measured on Linux with an x86-64 macOS 26.7.2 guest, moves of 25
-  reports 8 ms apart: the pointer drove the guest's mouse on the hide's
-  second move, 17 to 381 ms after that move's first report, in 8 games of
-  8, never on its first; a game that shows its cursor and hides it again
-  needs two moves again after each hide, where a guest that reports no
-  hidden places needs one (the pointer drove its mouse 57 ms after a move's
-  first report, at its 8th report). Through a system recording it never
-  drove the guest's mouse, and macOS's Screen Sharing hid no cursor, so the
-  pointer stayed the absolute one through it too. The hide is the one sign:
-  nothing in the guest's kernel tells a game's pointer lock from any other
-  hide (measured on an x86-64 26.7.2 guest, potluck job 85480). A cursor
-  hidden until the mouse moves, as macOS hides it while text is typed, shows
-  at that first move, so the pointer never drives the guest's mouse for it
-  and no move is lost. The window holds the
-  host's pointer still (`CGAssociateMouseAndMouseCursorPosition`) and hands
-  the guest's mouse its unaccelerated motion, the buttons pressed meanwhile
-  and a mouse wheel's notches; the guest accelerates the motion once, as its
-  own mouse settings say. Once the guest shows its cursor again (the game's
-  menu), the pointer is the absolute one again, the host's pointer let go over the guest's cursor where it shows
-  on the window's display, else where it was held. A button comes up by the
-  route it went down by, so one held across either switch is never left
-  down. The title names the release chord, ⌃⌥⌘, while the pointer drives the
-  guest's mouse. The release chord, losing the keyboard and closing let the
-  pointer go where it was held. The release chord also keeps the absolute
-  pointer until the guest next shows its cursor, the window key again or
-  not: the way out of a hide that is not a game's, such as macOS's while
-  it records the screen of a guest whose kext reports no hidden places (an
-  arm64 guest's). So a player who presses it
-  mid-game gets the guest's mouse back only once the game shows its cursor and
-  hides it again, and switching away and back does not bring it back sooner.
-  Losing the keyboard keeps nothing: back in the window in a game's hide, the
-  pointer drives the guest's mouse as before. On the desktop, and with a guest
-  whose kext does not take `POINTER_MOTION` (one built before it, the option
-  ROM, Ambrosia's module), the pointer is the absolute one only.
+  the guest has hidden its cursor on every display and kept it hidden for 50
+  ms past the hide's first move, which the absolute pointer takes, and has
+  answered the device for 50 ms since that move (a guest that stands still
+  then, as one under emulation or on a loaded host does, has yet to show a
+  cursor the move is to show, so the pointer stays the absolute one until the
+  guest goes on; a hide that began within 2 s of a key that types (no
+  modifier, Escape or function key, and neither Command nor Control held)
+  waits for 1 s of moving and answering, as an emulated guest shows the cursor
+  typing hid up to 646 ms into a slow move, so a game that hides the cursor at
+  such a key gets the pointer a second of motion later; a hide that began while
+  the person shook the pointer to and fro or round, or within 2 s after, waits
+  until the shake is over and then as long as after a key, since macOS hides
+  its cursor too where it draws a large one for a person who shakes the mouse
+  to find it: so a game that hides the pointer right after a hard shake gets
+  it about a second later, and its camera turns by the absolute pointer until
+  then; a hide while the guest has yet to show the cursor on the display a crossing moves it to counts from
+  a second after the crossing began), as a game does that turns its camera by
+  the mouse's motion, the pointer drives the guest's own mouse
+  (`POINTER_MOTION`, docs/graphics-kext/design.md, "A pointer for games"), so
+  the camera turns however far the mouse moves, past the image's edge. Where
+  the guest's kext reports where its hidden cursor goes (`HIDDEN_PLACES`: an
+  x86-64 guest's), a hide counts only once that hidden cursor has followed the
+  absolute pointer to a new place, as a game's does ("The hidden cursor's
+  place"); the cursor macOS hides while it records the guest's screen stays
+  where it was, so the pointer stays the absolute one through a recording, a
+  game in it included. A game's camera turns by the absolute pointer for its
+  first moves. Measured on Linux with an x86-64 macOS 26.7.2 guest, moves of
+  25 reports 8 ms apart: the pointer drove the guest's mouse on the hide's
+  second move, 17 to 381 ms after that move's first report, in 8 games of 8,
+  never on its first; a game that shows its cursor and hides it again needs
+  two moves again after each hide, where a guest that reports no hidden places
+  needs one (the pointer drove its mouse 57 ms after a move's first report, at
+  its 8th report). Through a system recording it never drove the guest's
+  mouse, and macOS's Screen Sharing hid no cursor, so the pointer stayed the
+  absolute one through it too. The hide is the one sign: nothing in the
+  guest's kernel tells a game's pointer lock from any other hide (measured on
+  an x86-64 26.7.2 guest, potluck job 85480). A cursor hidden until the mouse
+  moves, as macOS hides it while text is typed, shows at that first move, so
+  the pointer never drives the guest's mouse for it and no move is lost. The
+  window holds the host's pointer still
+  (`CGAssociateMouseAndMouseCursorPosition`) and hands the guest's mouse its
+  unaccelerated motion, the buttons pressed meanwhile and a mouse wheel's
+  notches; the guest accelerates the motion once, as its own mouse settings
+  say. Once the guest shows its cursor again (the game's menu), the pointer is
+  the absolute one again, the host's pointer let go over the guest's cursor
+  where it shows on the window's display, else where it was held. A button
+  comes up by the route it went down by, so one held across either switch is
+  never left down. The title names the release chord, ⌃⌥⌘, while the pointer
+  drives the guest's mouse. The release chord, losing the keyboard and closing
+  let the pointer go where it was held. The release chord also keeps the
+  absolute pointer until the guest next shows its cursor, the window key again
+  or not: the way out of a hide that is not a game's, such as macOS's while it
+  records the screen of a guest whose kext reports no hidden places (an arm64
+  guest's). So a player who presses it mid-game gets the guest's mouse back
+  only once the game shows its cursor and hides it again, and switching away
+  and back does not bring it back sooner. Losing the keyboard keeps nothing:
+  back in the window in a game's hide, the pointer drives the guest's mouse as
+  before. A guest that takes nothing for 5 s while the pointer drives its
+  mouse has the pointer let go where it was held, so a guest that has stopped
+  keeps nobody's mouse; a shorter hitch does not. That hide is then the
+  absolute pointer's until the guest shows its cursor, as after the release
+  chord. However the lock ends, what the guest was not sent of the motion is
+  forgotten, so its cursor stays under the pointer. The log says when each of
+  the first ten locks of a run began and ended and why, and the counts how
+  many there were (`pointer-locks`), the longest one's time
+  (`pointer-lock-max-ns`) and how many a guest that took nothing lost
+  (`pointer-lock-unanswered`). On the desktop, and with a guest whose kext
+  does not take `POINTER_MOTION` (one built before it, the option ROM,
+  Ambrosia's module), the pointer is the absolute one only.
   `test: game::the_guest_s_mouse_is_driven_once_its_cursor_stays_hidden`,
   `test: game::a_hide_a_move_ends_drives_nothing`,
   `test: game::a_new_hide_starts_the_count_over`,
+  `test: game::a_guest_that_stands_still_at_the_first_move_gets_no_lock`,
+  `test: game::a_guest_that_stops_answering_has_the_pointer_let_go`,
+  `test: game::a_hide_typing_began_waits_for_longer`,
+  `test: game::a_game_begun_by_a_key_locks_after_the_longer_settle`,
+  `test: game::a_hide_in_a_shake_drives_nothing`,
+  `test: game::a_game_begun_in_or_after_a_shake_locks_after_the_longer_settle`,
+  `test: game::a_hide_no_shake_began_locks_after_the_settle`,
+  `test: shake::a_quick_sweep_or_circle_is_a_shake`,
+  `test: shake::slow_turns_and_trembling_are_no_shake`,
+  `test: shake::a_shake_ends_and_its_hides_with_it`,
+  `test: input::a_shaken_pointer_stays_the_tablet_s`,
+  `test: input::a_key_that_types_makes_the_hide_after_it_wait`,
+  `test: input::a_guest_gone_for_seconds_after_typing_takes_no_pointer`,
+  `test: input::a_guest_gone_for_seconds_in_a_lock_gives_the_pointer_back`,
+  `test: input::every_end_of_a_lock_ends_the_motion`,
+  `test: reims-vgpu-graphics::device::tests::motion::motion_ended_moves_a_guest_that_goes_on_no_further`,
+  `test: reims-vgpu-graphics::device::tests::motion::held_back_motion_keeps_its_order_against_clicks_and_the_wheel`,
+  `test: reims-vgpu-graphics::device::tests::motion::held_back_motion_goes_with_no_further_move`,
+  `test: game::locks_are_counted_and_the_first_logged`,
   `test: game::the_person_s_release_leaves_the_rest_of_that_hide_to_the_tablet`,
   `test: game::moves_go_to_the_guest_s_mouse_until_it_shows_its_cursor`,
   `test: game::a_button_comes_up_by_the_route_it_went_down_by`,
@@ -673,6 +713,10 @@ Unset or unparsable values give the defaults below.
   `test: reims-vgpu-graphics::device::tests::motion::a_guest_that_did_not_take_pointer_motion_gets_none`,
   `test: reims-vgpu-graphics::device::tests::motion::the_cursor_is_hidden_once_every_display_it_sees_hides_it`,
   `test: reims-vgpu-graphics::device::tests::motion::owed_motion_joins_and_a_press_never_does`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_mouse_never_fills_the_ring_of_a_guest_that_takes_nothing`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_settle_counts_the_time_the_guest_answers`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_settle_waits_for_a_guest_that_takes_nothing`,
+  `test: reims-vgpu-graphics::device::tests::motion::how_long_the_guest_takes_no_motion_is_counted_from_the_motion`,
   `test: reims-vgpu-graphics::device::tests::motion::a_hide_whose_cursor_follows_the_tablet_is_a_games`,
   `test: reims-vgpu-graphics::device::tests::motion::a_hide_whose_cursor_stays_put_under_the_tablet_is_no_games`,
   `test: reims-vgpu-graphics::device::tests::motion::a_guest_that_reports_no_hidden_places_hides_as_before`,
@@ -680,7 +724,8 @@ Unset or unparsable values give the defaults below.
   `manual` (a game, or a probe that hides the cursor and reads its deltas:
   the camera turns past the image's edge; a drag on the desktop lands where
   the pointer is; typing in TextEdit hides the cursor, and the next move
-  shows it under the host's pointer, the guest's mouse never driven; in an
+  shows it under the host's pointer, the guest's mouse never driven; the mouse
+  shaken over the desktop shows macOS's large pointer, which follows it; in an
   x86-64 guest, the moves during a system recording and a Screen Sharing
   session move the guest's cursor, the guest's mouse never driven)
 
@@ -835,11 +880,11 @@ and QEMU's `usb-tablet`, which has no sideways wheel, gets none of it:
   yet that its fingers lift has its gesture ended by a second without a
   scroll. A sideways gesture moves pages and coasts, but the guest gets it as
   no gesture, so a page doesn't stretch sideways and a browser doesn't go
-  back. Through XWayland, on an X server's other touchpad drivers and on
-  Windows the guest's scrolling is the distance alone, Windows' own coasting
-  included (docs/known-issues.md; design.md, "Scrolling", has each host's
-  source). On Windows and on an X server this is read from the code: no
-  touchpad has been tried on either.
+  back. Through XWayland, on an X server's other touchpad drivers and on a
+  Windows without the touchpad's calls the guest's scrolling is the distance
+  alone, Windows' own coasting included (docs/known-issues.md; design.md,
+  "Scrolling", has each host's source). On an X server this is read from the
+  code: no touchpad has been tried there.
   `test: native::linux::fingers::the_fingers_lift_once_all_they_scrolled_has_stopped`,
   `test: native::linux::fingers::fingers_that_scroll_again_have_not_lifted`,
   `test: native::linux::fingers::a_pointer_that_left_leaves_no_gesture_behind`,
@@ -853,6 +898,67 @@ and QEMU's `usb-tablet`, which has no sideways wheel, gets none of it:
   `test: reims-vgpu-graphics::device::tests::motion::a_gesture_coasts_only_where_the_guest_takes_phases`,
   `test: reims-vgpu::graphics::tests::displays::a_window_s_device_offers_pointer_motion_and_drives_the_guest_s_mouse`,
   `manual` (a touchpad on a Linux host)
+- On Windows 11, where it gives a window a precision touchpad's gestures, the
+  fingers of one that began over the image go on a trackpad of the guest's own,
+  and macOS makes of them what the guest's Trackpad settings say: scrolling that
+  stretches past a page's edge and coasts, a pinch, a twist, and a sideways
+  swipe back and forward.
+  They stay on it to the gesture's end, wherever the pointer goes. A finger that
+  touches the touchpad as the guest coasts stops it. A drag's beginning, the
+  window's move or resize, and its end lift them. One finger, a tap and a click
+  stay Windows', and move and click the guest's pointer as before. A gesture off
+  the image, over a guest without such a trackpad, or while a game has the
+  pointer, and the first on a touchpad plugged in while the window is open, stay
+  Windows' and scroll as before.
+  `test: native::sdl_thread::input::a_gesture_over_the_image_is_the_guest_s_trackpad_s`,
+  `test: native::sdl_thread::input::no_finger_stays_on_the_guest_s_trackpad`,
+  `test: native::sdl_thread::input::a_finger_stops_what_the_guest_coasts`,
+  `test: touch::a_gesture_goes_as_far_in_the_guest`,
+  `test: touch::a_gesture_begins_as_near_the_guest_s_edge`,
+  `test: touch::a_finger_alone_is_no_gesture`,
+  `test: touch::a_gesture_coasts_as_long_as_the_guest_does`,
+  `test: reims-vgpu-graphics::device::tests::motion::fingers_go_to_a_guest_with_a_trackpad_alone`,
+  `test: reims-vgpu-graphics::device::tests::motion::owed_fingers_keep_every_touch_and_lift`,
+  `manual` (`make -C guest test` runs the kext's own test,
+  `guest/kext/tests/trackpad_test.cpp`; an x86-64 guest on a Windows host: a
+  pinch and a swipe in Safari)
+- Such a gesture of three fingers or four goes to the guest's trackpad too, so macOS opens Mission
+  Control and changes spaces by it, wherever the pointer is, while the guest gets the shell's keys:
+  from the window's gaining the keyboard until the release chord or another program's window comes in
+  front. Windows' shell does nothing of it then. Its taps stay Windows'.
+  `test: native::sdl_thread::input::the_shell_s_gestures_follow_the_shell_s_keys`, `manual` (an
+  x86-64 guest on a Windows host: three fingers up open Mission Control, and Task View after the
+  release chord)
+- On Linux, under Wayland and on an X server that tells of a touchpad's pinch, one that begins over
+  the image is two fingers on the same trackpad of the guest's, as far apart as the host's have come,
+  so apps zoom by it. Scrolling goes to the scroller there as before, as Linux tells how far fingers
+  scroll and not where they are.
+  `test: native::sdl_thread::input::a_pinch_over_the_image_is_two_fingers_on_the_guest_s_trackpad`,
+  `test: touch::a_pinch_s_fingers_stay_on_the_trackpad`, `manual` (a touchpad on a Linux host)
+- On a Mac, a pinch and a twist that begin over the image are two fingers on the same trackpad, as far
+  apart and as far around each other as the Mac's have come, also where the pointer leaves the image.
+  Scrolling up and down goes to the guest's tablet as before. The window losing the keyboard lifts them.
+  `test: native::macos::input::a_pinch_and_a_twist_are_the_guest_s_trackpad_s`,
+  `test: native::macos::input::the_guest_hears_of_a_trackpad_by_its_fingers`,
+  `test: native::macos::view::the_view_takes_the_trackpad_s_events`,
+  `test: touch::a_pinch_and_a_twist_are_one_gesture`,
+  `test: touch::turned_fingers_stay_on_the_trackpad`, `manual` (a trackpad on a Mac)
+- On a Mac, a swipe of two fingers that begins over the image and more sideways than up or down is the
+  fingers' own on that trackpad, so a browser follows it back and forward, and the guest coasts by
+  itself, until a finger touches the Mac's trackpad. It scrolls nothing beside that. With a finger
+  more or less, the lift, or the window's loss of the keyboard, the fingers leave the guest's trackpad.
+  Where the guest has none, or the Mac doesn't tell where the fingers are, the swipe scrolls as before.
+  `test: native::macos::input::a_sideways_swipe_is_the_guest_s_fingers_and_no_scroll`,
+  `test: native::macos::input::a_sideways_swipe_scrolls_where_the_guest_can_t_have_its_fingers`,
+  `test: native::macos::input::a_swipe_leaves_no_finger_on_the_guest_s_trackpad`,
+  `test: native::macos::input::a_finger_stops_what_the_guest_coasts_from_a_swipe`,
+  `test: native::macos::view::the_view_takes_the_trackpad_s_events`,
+  `test: touch::a_mac_s_finger_is_where_its_trackpad_has_it`, `manual` (a trackpad on a Mac)
+- The guest has that trackpad, and its settings a Trackpad page, only where the
+  host has a touchpad: a precision touchpad on Windows, on Linux one that has scrolled or pinched
+  over the window, and on a Mac one that fingers rested on, pinched or twisted on there.
+  `test: native::sdl_thread::input::the_guest_hears_once_of_the_host_s_touchpad`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_host_s_touchpad_has_the_guest_make_its_trackpad`
 - Where the scroller is not up, a touchpad turns the mouse's wheel one notch
   per 10 points instead, counted the same way.
   `test: reims-vgpu-graphics::device::tests::motion::a_mouse_alone_gets_a_notch_per_10_points`
@@ -1022,10 +1128,12 @@ runtime's own device. The switches above apply, and `resolution=` too.
   connector's the other way round. Where none does, two do (two
   screens of one model at one mode), or a card cannot be opened or read, the
   guest is offered the screen's rate alone; a card whose driver sets no modes
-  has no connectors, and is passed over.
+  has no connectors, and is passed over. A card the kernel keeps no connected
+  screen of is not opened, so a second GPU that sleeps is not woken for it.
   `test: native::linux::connectors::a_screen_takes_the_rates_of_the_one_connector_listing_its_mode`,
   `test: native::linux::connectors::two_connectors_listing_the_mode_or_none_give_no_rates`,
   `test: native::linux::connectors::a_card_that_sets_no_modes_has_no_connectors`,
+  `test: native::linux::connectors::a_card_with_no_connected_connector_is_not_opened`,
   `test: native::linux::connectors::a_turned_screen_takes_its_connector_s_rates`,
   `test: native::sdl_thread::sdl::a_screen_is_turned_where_it_lies_and_its_panel_stands_or_the_other_way`,
   `test: native::sdl_thread::ui::a_scaled_screen_is_the_size_of_its_own_mode`,
@@ -1074,6 +1182,35 @@ runtime's own device. The switches above apply, and `resolution=` too.
   each image presented crosses to the compositor's GPU through the window
   system, once a present (an RTX 3090 on PCIe 3.0 x4 spends 16.4 ms of its
   link on a 3648 × 2039 present; reims-vgpu-vulkan's `swapchain`). `manual`
+- On a Windows host whose GPU driver copies a Vulkan window's frames into
+  the window (Intel's does), the frames go through Direct3D 11 instead on a
+  screen of 60 Hz or less: the desktop then shows them with no draw of its
+  own, a refresh sooner (measured on one Intel GPU at 60 Hz). On a faster
+  screen, and on one whose rate Windows does not tell, the window stays with
+  Vulkan's swapchain on every GPU, as nothing is measured there and people
+  with a fast screen said that the pointer and a still desktop were less
+  smooth through Direct3D; why is inferred, not proven. A window that goes to
+  a screen of the other kind, or whose screen changes its rate, changes its
+  way with it, once. The
+  driver is asked once a process, as the first window opens, by two windows
+  of 64 pixels left of every screen, which take no focus and no place in
+  the taskbar; the window shows through Vulkan until the answer, and where
+  Direct3D fails, at its start or at any frame, from then on. Where the
+  answer cannot be read, as with the screen asleep, the window goes on
+  through Vulkan, and the driver is asked again as the screen wakes and
+  each time the window is shown again, gets the keyboard or changes its
+  size: in a Remote Desktop session too, where the answer may never be
+  readable, and the window then stays with Vulkan. The log says which way
+  the frames go, with the screen's rate where that decides.
+  `manual`,
+  `test: reims-vgpu-vulkan::rt_platform::screen_rate::a_window_goes_through_direct3d_on_a_screen_of_60_hz_or_less_alone`,
+  `test: reims-vgpu-vulkan::rt_platform::screen_rate::a_window_follows_its_screen_with_no_ask_at_a_draw`,
+  `test: reims-vgpu-vulkan::rt_platform::direct_window::a_window_s_frames_end_as_its_screen_s_way_changes_on_vulkan`,
+  `test: native::sdl_thread::ui::a_window_keeps_its_screen_and_layout_while_the_host_has_none`,
+  `test: reims-vgpu-vulkan::rt_platform::direct_window::asks::a_driver_that_could_not_be_read_is_asked_again_as_the_screen_wakes_on_vulkan`,
+  `test: reims-vgpu-vulkan::rt_platform::direct_window::a_window_s_frames_go_through_direct3d_on_vulkan`,
+  `test: reims-vgpu-vulkan::rt_platform::direct_window::a_failed_present_sends_the_windows_back_to_the_swapchain_on_vulkan`,
+  `test: reims-vgpu-vulkan::rt_platform::direct_window::asks::the_driver_is_asked_beside_the_screens_with_no_focus_taken_on_vulkan`
 - Until the guest's desktop first shows through its GPU driver, and after it
   goes (the firmware's and the boot's screens, and an x86-64 guest's
   installer and Recovery, which macOS draws there without the GPU), the
@@ -1083,15 +1220,25 @@ runtime's own device. The switches above apply, and `resolution=` too.
   changed, it is drawn that often whether or not the guest changed it.
   `test: reims-vgpu-graphics::device::tests::redraws::a_host_that_cannot_tell_has_the_scanout_redrawn_60_times_a_second`
 - It never tears and never makes the guest wait: MAILBOX with at least four
-  images where the compositor offers it, else FIFO; the render thread alone
-  waits for an image, and a window the compositor stops showing slows only
-  its own drawing. With FIFO, where the GPU's driver tells when a present
+  images where the compositor offers it, else FIFO_LATEST_READY with as many
+  where the GPU's driver and the compositor both have it (not on Windows for
+  now), else FIFO; the
+  render thread alone waits for an image, and a window the compositor stops
+  showing slows only its own drawing. With FIFO, where the GPU's driver tells when a present
   shows, two frames at most wait behind the one on the screen, and one once
   the screen has shown 16 s of frames in step; a frame shown late has two
   wait again. While the screen shows none of them, no more are presented,
   so none is held with the guest's work behind it. Until the driver has
   told of a first frame shown, the window waits for none, and on macOS it
-  never does. `manual`,
+  never does. Through Direct3D, on Windows, one frame at most waits, and
+  where a frame's draw takes more than half a refresh, as on a GPU the
+  guest keeps full, the ones after it are drawn meanwhile and shown in
+  turn, so that the window shows every frame the guest makes there.
+  `manual`,
+  `test: reims-vgpu-vulkan::rt_platform::direct_window::a_frame_drawn_ahead_of_its_turn_has_the_other_texture_on_vulkan`,
+  `test: reims-vgpu-vulkan::swapchain::mailbox_is_taken_where_offered_then_fifo_latest_ready_then_fifo`,
+  `test: reims-vgpu-vulkan::rt_platform::swapchain::a_window_presents_with_fifo_latest_ready_on_vulkan`,
+  `test: reims-vgpu-vulkan::rt_platform::device::no_device_on_windows_is_opened_with_fifo_latest_ready`,
   `test: reims-vgpu-vulkan::swapchain::a_window_s_draws_take_turns_with_fifo_and_not_on_macos`,
   `test: reims-vgpu-vulkan::swapchain::a_fifo_window_draws_its_next_frame_as_the_last_one_shows`,
   `test: reims-vgpu-vulkan::swapchain::a_fifo_window_keeps_two_frames_waiting_where_one_shows_late`,
@@ -1233,12 +1380,18 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: surface::an_expose_of_a_shown_window_asks_a_draw`,
   `manual` (X11 with no compositing manager: cover part of the window with
   another during a boot's still screen and uncover it)
-- Files dragged from the host's file manager onto a Windows window are a
-  live OLE drop target of the window's own, for a launcher that names an
-  endpoint: `IDropTarget` reads `CF_HDROP` on enter (at most 64 files) and
-  reports enter (with the paths), over, leave and drop as JSON to the
-  loopback endpoint `REIMS_VGPU_WINDOW_HOST_DRAG_URL`
-  (`http://127.0.0.1:<port>/<path>`), with
+- Files dragged from the host's file manager onto a window on a Windows host,
+  an X server or a Wayland compositor, for a launcher that names an endpoint:
+  the window is a live drop target of its own, on Windows OLE's (`IDropTarget`,
+  which reads `CF_HDROP`), on an X server XDND's (version 5, with sources of 3
+  up; `text/uri-list`, asked for as the drag comes over the window: the local
+  `file://` paths in it, each once, with no wait for the source), and on
+  Wayland its own `wl_data_device`'s (`text/uri-list` and copy actions, read
+  at enter over a nonblocking pipe while the drag is still held: the local
+  `file://` paths in it, each once, and the offer finished only on a valid
+  drop). A drag of no file or more than 64 is refused. It reports enter (with
+  the paths), over, leave and drop as JSON to the loopback endpoint
+  `REIMS_VGPU_WINDOW_HOST_DRAG_URL` (`http://127.0.0.1:<port>/<path>`), with
   `REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN` as the bearer token. The pointer's
   place is its normalized position over the window's image. One worker
   thread sends the reports in order, each within 2 s and a drop within 10 s,
@@ -1253,8 +1406,16 @@ runtime's own device. The switches above apply, and `resolution=` too.
   alone: where a drop fails or its answer names none, the person saw the
   files taken and they do not arrive, and the log says so. Telling them is
   the launcher's part. The log never has the token or a path. SDL's own drop
-  events stay off, so SDL's drop target does not replace the window's; with
-  no endpoint, and on any other host, a window takes no files.
+  events stay off on X11 and Windows, so SDL's drop target does not replace
+  the window's; on Wayland they are on while a window takes files, as SDL has a
+  data device of its own there. A compositor that gives a drag to both has the
+  window's answer, and SDL's events of it are passed over. One that gives it to
+  SDL's alone (KWin before Plasma 6.7, and Mutter where one of the VM's windows
+  had the keyboard as the first of them opened) has SDL's: the launcher hears of
+  such a drag only as it drops, an enter and the drop at once, and the person
+  sees it accepted wherever it is over the window. A source that never gives its
+  files is waited for for 5 s after the drop. With no endpoint, and on any other
+  host, a window takes no files.
   Whatever listens on that port of the host gets the files' full paths and
   the token: a loopback address does not prove who is listening, and any
   program that takes the port before the launcher, another user's among
@@ -1269,21 +1430,41 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: host_drag::a_drop_is_posted_without_waiting_for_its_answer`,
   `test: host_drag::a_drops_answer_ends_at_its_effect_or_the_deadline`,
   `test: host_drag::a_non_finite_fraction_is_written_as_zero`,
+  `test: drag_uri::a_uri_list_round_trips_spaces_unicode_and_escaped_bytes`,
+  `test: drag_uri::comments_blank_lines_crlf_and_localhost_file_uris_are_accepted`,
+  `test: drag_uri::remote_malformed_relative_and_non_file_lines_are_skipped`,
+  `test: drag_uri::too_many_paths_refuses_the_whole_payload`,
+  `test: native::linux::x11_dnd::files_dragged_over_a_window_are_told_to_the_launcher`,
+  `test: native::linux::wayland_dnd::wayland_fixed_point_reads_pixels_and_fractions`,
+  `test: native::linux::wayland_dnd::an_offer_carries_uri_list_case_insensitively`,
+  `test: native::linux::wayland_dnd::a_pending_drop_finishes_after_leave_and_a_leave_before_drop_does_not`,
+  `test: native::linux::wayland_dnd::a_drag_is_offered_a_copy_over_the_image_alone`,
+  `test: native::linux::wayland_dnd::a_drop_whose_list_never_comes_is_given_up`,
+  `test: native::linux::wayland_dnd::sdls::a_drop_that_sdl_alone_has_reaches_the_launcher`,
   `test: native::windows::drop::a_source_is_told_of_a_copy_or_nothing`,
   `test: env::the_host_drag_url_is_the_loopback_url_or_off`,
   `test: env::the_host_drag_token_is_the_trimmed_value_or_none`,
   `test: env::the_token_never_shows_in_debug`,
-  `manual` (a drag from Explorer onto a VM window: enter/over/leave/drop
-  over the image, a cancelled drag, a drop whose launcher answers late, and
-  a drag with no launcher at the endpoint; still to do: no drag from Explorer
-  has been made since the window stopped waiting for the drop's answer)
-- Files and folders dragged out of the guest, on a Windows host, for a
-  launcher that names a directory in `REIMS_VGPU_WINDOW_DRAG_OUT_DIR`: the
-  window takes the guest's drag over as the host's own (OLE's, `CF_HDROP`, a
-  copy) of files and folders the launcher staged for it, and drops them where
-  the person lets go. A folder goes out whole with its tree, empty folders
-  included. The launcher writes `request` (`gen=<number>`, then a full path a
-  line) and, once the files are whole, `ready` (`gen=<number>`); the window
+  `manual` (a drag from Explorer, and on a Linux desktop from its file manager
+  onto a VM window: enter/over/leave/drop over the image, a cancelled drag, a
+  drop whose launcher answers late, and a drag with no launcher at the
+  endpoint; on GNOME Wayland verified with Nautilus for text, PNG, nested
+  folders and a 32 MiB file; on compositors with no screen, sway 1.12 and KWin
+  6.6 and 6.8, drags of a GTK 4 window's were taken, refused and left; still to
+  do: no drag from Explorer has been made since the window stopped waiting for
+  the drop's answer, on Linux X11 drags of GTK 3's and of Dolphin alone have
+  come, and no drag of a file manager's on a KDE Plasma Wayland desktop)
+- Files and folders dragged out of the guest, on a Windows host, an X server
+  or a Wayland compositor, for a launcher that names a directory in
+  `REIMS_VGPU_WINDOW_DRAG_OUT_DIR`: the window takes the guest's drag over as
+  the host's own (on Windows OLE's, `CF_HDROP`; on an X server XDND's,
+  `text/uri-list`; on Wayland a `wl_data_source` of `text/uri-list`, started
+  from the window's surface with the left pointer press serial, its events
+  arriving over later UI passes; a copy) of files and folders the launcher
+  staged for it, and drops them where the person lets go. A folder goes out
+  whole with its tree, empty folders included. The launcher writes `request`
+  (`gen=<number>`, then a full path a line) and, once the files are whole,
+  `ready` (`gen=<number>`); the window
   writes `taken` as it takes the request and `result`, `dropped` or `cancelled`
   (`src/drag_out.rs` has the format). Nothing in this repository writes
   requests, so with no launcher that does, the variable does nothing.
@@ -1297,19 +1478,28 @@ runtime's own device. The switches above apply, and `resolution=` too.
   go out once the drag is at the edge then, with the button still down.
   A request that waits as the button goes down or up is answered
   `cancelled`, and so is a taken one whose button went up before its files
-  went out, once that thread is done with them. A request goes out whole or not at
-  all: at most 64 top-level files or folders, 4096 entries and 16 GiB
+  went out, once that thread is done with them. A request goes out whole or
+  not at all: at most 64 top-level files or folders, 4096 entries and 16 GiB
   together, that lie in the directory and are reached through no link, each
-  regular file marked as from the internet (the Mark of the Web) before the
-  drag starts, including the files inside a folder. In the guest the drag ends
-  with nothing dropped: Escape is pressed there as the host's drag starts, and
-  the button goes up after it. The VM's own windows take no drop of the
-  host's drag. Escape cancels the host's drag,
-  and so does the window's end. While the host's drag runs, the guest runs
-  and its picture goes on, and the input of the VM's windows waits, as
-  while a window is moved.
-  With the variable unset, and on a Linux or macOS host, which has no such
-  drag, a drag ends in the guest as ever.
+  regular file, those inside a folder too, marked on Windows as from the
+  internet (the Mark of the Web) before the drag starts, and left as it is on
+  Linux. In the guest the drag
+  ends with nothing dropped: Escape is pressed there as the host's drag
+  starts, and the button goes up after it. The VM's own windows take no drop
+  of the host's drag (on Wayland SDL's drop events are off while the drag
+  runs). Escape cancels the host's drag, and so does the
+  window's end. While the host's drag runs, the guest runs
+  and its picture goes on; X11 and Windows hold the window's input loop,
+  while Wayland's continues across passes. On an X server no other program
+  gets the pointer
+  until the button goes up; then a target has 5 s to answer, and 5 s more to
+  take the files. The pointer's shape does not say there whether a target
+  takes them; the target's own window may. On Wayland the input is the guest's
+  again as the person lets go, and the target has 60 s to say that it has the
+  files.
+  With the variable unset, and on a macOS host, a drag ends in the guest as
+  ever; on a compositor with no `wl_data_device_manager` of version 3 a
+  launcher's request is answered `cancelled`.
   `test: drag_out::a_request_is_taken_once_its_files_are_ready`,
   `test: drag_out::a_request_left_behind_is_cancelled`,
   `test: drag_out::a_refused_request_goes_nowhere`,
@@ -1328,11 +1518,22 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: env::the_drag_out_directory_is_a_full_path_or_off`,
   `test: native::windows::drop::a_window_takes_no_drag_out_of_the_vm`,
   `test: native::windows::drag::the_hdrop_payload_is_the_header_then_wide_paths_and_a_last_nul`,
+  `test: native::linux::x11_dnd::files_dragged_out_of_a_window_drop_on_another_program_s`,
+  `test: native::linux::wayland_dnd::only_a_left_press_on_a_surface_starts_its_drag`,
+  `test: native::linux::wayland_dnd::source::writing_a_uri_list_closes_the_pipe`,
+  `test: native::linux::wayland_dnd::source::a_long_uri_list_goes_whole_through_a_non_blocking_pipe`,
+  `test: native::linux::wayland_dnd::source::a_drag_out_ends_as_it_is_let_go_and_never_while_it_is_held`,
+  `test: native::sdl_thread::input::a_drag_out_has_the_input_until_it_ended`,
   `manual` (on a Windows host: files staged by hand, dragged from the guest
   to an Explorer window and to the desktop, a folder of thousands of files,
   one let go before they are marked, cancelled with Escape, and the VM
-  turned off in a drag; still to do: no drag out has been made by hand since
-  folders go out and a thread of the request's own marks the files)
+  turned off in a drag; on a Linux desktop: the same to its file manager and
+  the desktop; on GNOME Wayland verified with Nautilus for text, a nested
+  folder, a PNG and a 32 MiB file; a GTK 4 window took one on sway 1.12 and on
+  KWin 6.6 and 6.8 with no screen; still to do: none has been made by hand on
+  Windows since folders go out and a thread of the request's own marks the
+  files, on Linux X11 GTK 3 and Dolphin alone have taken a drop, and no file
+  manager on a KDE Plasma Wayland desktop has)
 - Nothing is presented while the compositor suspends the window (Wayland's
   suspended state, as KWin and Mutter set it for a covered window or one on
   another desktop): from SDL's occluded event until it is exposed again, the
@@ -1435,7 +1636,8 @@ runtime's own device. The switches above apply, and `resolution=` too.
   it; a button comes up by the route it went down by; the release chord
   (Ctrl+Alt+Super), losing the keyboard and closing let it go where it was held,
   and the release chord keeps the absolute pointer until the guest next shows
-  its cursor (Pointer). The title names the chord while the lock holds. Gone
+  its cursor (Pointer). A guest that takes nothing for 5 s has the pointer let
+  go too (Pointer). The title names the chord while the lock holds. Gone
   past a shared edge when the guest hides its cursor, the pointer drives the
   guest's mouse from there. Where the compositor refuses the lock, the pointer
   stays the absolute one until the window has lost the keyboard.
@@ -1541,8 +1743,11 @@ runtime's own device. The switches above apply, and `resolution=` too.
   pixel to a screen pixel has its cursor at its own pixels, not half as
   large again); its pixels its own at a whole scale up, and averaged by area
   at any other, so no row or column of it is dropped or drawn wider than the
-  next; hidden when the guest hides its own; the host's arrow over the bars
-  and the title bar. Where the guest's
+  next; without its clear margins on Windows, X11 and a Wayland screen at 100%,
+  so macOS' arrow for a 2x screen, an image of 56 x 80 pixels, is at most 64 a
+  side, as much as some displays show themselves with no wait for the
+  compositor; an enlarged pointer keeps its size; hidden when the guest hides
+  its own; the host's arrow over the bars and the title bar. Where the guest's
   cursor position changes with no pointer move of the window's in the second
   before, the window draws the cursor into the image where the guest puts it,
   and hides the host's over the image, as on macOS, its changes alone at most
@@ -1552,6 +1757,7 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: sdl::cursor::a_glyph_at_a_whole_scale_keeps_its_pixels`,
   `test: sdl::cursor::a_glyph_between_whole_scales_is_averaged_by_area`,
   `test: sdl::cursor::a_short_or_empty_glyph`,
+  `test: sdl::cursor::a_cursor_s_clear_margins_go`,
   `test: handle::a_cursor_the_guest_moves_on_its_own_is_the_window_s_to_draw`,
   `test: reims-vgpu::graphics::tests::the_window_draws_the_cursor_the_guest_moves_on_its_own`,
   `test: reims-vgpu::graphics::sink::on_vulkan_the_cursor_s_pass_blends_the_glyph_over_the_frame`,
@@ -1711,6 +1917,12 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: native::sdl_thread::question::a_full_disk_s_question_offers_resume_and_turn_off`,
   `manual` (a boot with the VM's disk on a small file system, filled from the host: the title and the
   dialog, then room, Resume, and the title back)
+- A VM that stands still because this computer's disk has not answered it for 25 s: the title gains
+  " - this computer's disk does not answer, the VM waits", on every host OS, and loses it as the VM
+  runs again, which it does by itself. No dialog comes, and Turn Off in a close's cuts the VM's power
+  meanwhile: QEMU gives the disk 10 s more, and ends without it.
+  `test: close::a_vm_that_waits_for_the_disk_is_told_in_the_title`,
+  `test: reims-vgpu::graphics::tests::what_stands_the_vm_still_is_in_the_title`
 - A VM the hypervisor gave up on (QEMU's `internal-error`): nothing resumes it, and the window keeps
   its last frame. The title gains " - the VM has stopped", and the dialog a close asks in comes by
   itself, "The VM has stopped": that this computer's hypervisor could not go on with it, and to turn

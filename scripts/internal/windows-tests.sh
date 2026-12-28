@@ -8,11 +8,20 @@
 # until the script says the tests are queued (potluck refuses to dispatch from a dirty tree).
 #
 #   scripts/internal/windows-tests.sh [-p PACKAGE]... [-- NEXTEST-ARGS...]
+#   scripts/internal/windows-tests.sh ctl [-- NEXTEST-ARGS...]
 #
 #   -p PACKAGE     a crate whose tests run (default: the library's crates, reims-vgpu-graphics,
 #                  reims-vgpu-vulkan, reims-vgpu-window, reims-vgpu, reims-vgpu-c,
 #                  reims-vgpu-video and reims-vgpu-wireless)
 #   NEXTEST-ARGS   more arguments for the tests' `cargo nextest run`, as a filter (`-E EXPR`)
+#   ctl            the tests of reims-ctl, reims-ctl-gui and reims-restore, workspaces of their own, in
+#                  one job that builds them from nothing and holds no GPU. REIMS_CTL_TEST_QEMU_IMG names
+#                  a qemu-img.exe on the machine; without one the tests that need it are left out
+#
+# Every temporary directory of the tests is in the job's own: %TEMP%, and the user's, which a test of
+# reims-ctl's copies writes to as well where it is another. So is the user's local application data,
+# where the library keeps its caches. Nothing goes to the machine's system drive so. A run whose tests
+# pass and leave a file or directory in a temporary directory fails, and names it.
 #
 # Both jobs build for x86_64-pc-windows-gnullvm in MSYS2 CLANG64, whose clang the gnullvm target
 # links with and SDL3's CMake build compiles with. They carry metal2vulkan at the commit
@@ -26,9 +35,16 @@
 # test job that fails says so in its last lines, naming the base, for a run again with MINIBASE=0
 # to tell a seed's fault from a compile error.
 #
+# The base renews itself. A run of every crate at a commit of development, as origin has it, publishes
+# its workspace as the next base once its tests ended, whatever they found, as the build has passed; it is
+# held for 24 hours, the longest that potluck holds, and the base before it for 30 minutes more, for a
+# job that still copies it. Any other run holds the base it started from for another 24 hours. A run
+# whose build found no base to start from says why in its last line.
+#
 # Environment: PRIORITY (the jobs' potluck priority, default 4), LANE (their `lane` label, default
 # windows-tests), BUILD_RAM and TEST_RAM (GiB each job reserves, its commit charge's limit on
-# Windows: default 12 and 26), OUT (where the jobs' logs go, default target/windows-tests),
+# Windows: default 12 for the build, and 26 for the tests, or 8 where NEXTEST-ARGS have a filter,
+# -E or --filterset), OUT (where the jobs' logs go, default target/windows-tests),
 # MINIBASE (0: the build does not start from the base), KEY (the jobs' potluck key, below). The
 # workspace stays held for an hour after the tests, for a run again with `potluck dispatch
 # --workspace`; the script prints it.
@@ -46,11 +62,15 @@
 #
 # The tests' job keeps the machine's screen on while it runs (scripts/internal/windows-screen.ps1).
 #
-# TEST_RAM's default is 1.25 times the largest commit charge the tests' job was measured at: runs
-# peaked at 14.7 to 18.1 GiB, then one at 20.7 GiB (potluck job 56017), and a job that
-# reserved 20 was ended over memory at 20.1 GiB (job 61085).
+# TEST_RAM's default for a run of every test is 1.25 times the largest commit charge the tests' job
+# was measured at: runs peaked at 14.7 to 18.1 GiB, then one at 20.7 GiB (potluck job 56017), and a
+# job that reserved 20 was ended over memory at 20.1 GiB (job 61085). Runs of a few tests by a filter
+# peaked at 0.4 GiB (job 167257) and, reims-vgpu-c's c_harness ten times over, at 4.4 GiB
+# (job 167044), so they reserve 8 and leave the machine's memory to other jobs. A filter that keeps
+# most of the tests needs TEST_RAM=26.
 #
-# In a job, on Windows, it runs as `windows-tests.sh --job build|test [-p PACKAGE]... [-- ARGS]`.
+# In a job, on Windows, it runs as `windows-tests.sh --job build|test|ctl [--publish] [-p PACKAGE]...
+# [-- ARGS]`.
 set -u
 
 node=homelab-mac-mini-2018
@@ -60,15 +80,25 @@ default_packages="reims-vgpu-graphics reims-vgpu-vulkan reims-vgpu-window reims-
 
 job=
 if [ "${1:-}" = --job ]; then
-  job=${2:?--job build|test}
+  job=${2:?--job build|test|ctl}
   shift 2
+fi
+ctl=
+publish=
+if [ "${1:-}" = --publish ]; then
+  publish=1
+  shift
+fi
+if [ "${1:-}" = ctl ]; then
+  ctl=1
+  shift
 fi
 packages=()
 while [ $# -gt 0 ]; do
   case $1 in
     -p) packages+=("${2:?-p PACKAGE}"); shift 2 ;;
     --) shift; break ;;
-    *) echo "usage: scripts/internal/windows-tests.sh [-p PACKAGE]... [-- NEXTEST-ARGS...]" >&2; exit 2 ;;
+    *) echo "usage: scripts/internal/windows-tests.sh [ctl | -p PACKAGE...] [-- NEXTEST-ARGS...]" >&2; exit 2 ;;
   esac
 done
 [ ${#packages[@]} -gt 0 ] || read -r -a packages <<< "$default_packages"
@@ -78,6 +108,32 @@ done
 if [ -n "$job" ]; then
   export PATH="/c/msys64/clang64/bin:$PATH" CMAKE_GENERATOR=Ninja
   . scripts/internal/dev-env.sh
+  # own_temp: gives the tests run after it temporary directories of their own, in the job's.
+  own_temp() {
+    # Short names, as a socket's path has at most 107 bytes and some are made in these.
+    temp=$(cygpath -u "${TMPDIR:-${TEMP:?}}")/t
+    rm -rf -- "$temp"
+    mkdir -p "$temp/t" "$temp/u/AppData/Local/Temp" || exit 1
+    # Cargo's and rustup's own directories stay the user's.
+    export CARGO_HOME="${CARGO_HOME:-$USERPROFILE\\.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$USERPROFILE\\.rustup}"
+    USERPROFILE=$(cygpath -w "$temp/u") TEMP=$(cygpath -w "$temp/t")
+    export USERPROFILE TEMP TMP="$TEMP" TMPDIR="$TEMP"
+    # Windows' own answer for the folder follows USERPROFILE, and the two are to agree.
+    export LOCALAPPDATA="$USERPROFILE\\AppData\\Local"
+  }
+  # left_none RC: RC, or 1 where the tests passed and left something in their directories, or where those
+  # cannot be searched. A test that fails or is ended may leave what it made. Windows' own find comes first
+  # on a job's PATH.
+  left_none() {
+    local left
+    left=$(cd "$temp" && /usr/bin/find t u/AppData/Local/Temp -mindepth 1 -maxdepth 1) ||
+      left="unknown, as they cannot be searched $left"
+    [ -z "$left" ] || echo "== windows-tests: left in the tests' temporary directories:" $left
+    cd "$root" && rm -rf -- "$temp"
+    [ "$1" != 0 ] && return "$1"
+    [ -z "$left" ]
+  }
+  root=$PWD
   echo "== windows-tests $job on $(hostname) at $(git rev-parse --short HEAD), workspace $(basename "$PWD"), gpus ${POTLUCK_GPUS:-none}"
   rev=$(grep -E '^metal2vulkan(-runtime)? *=' Cargo.toml | grep -oE 'rev = "[0-9a-f]{40}"' | head -1 | cut -d'"' -f2)
   if [ -n "${POTLUCK_MIRROR_metal2vulkan:-}" ]; then
@@ -90,14 +146,19 @@ if [ -n "$job" ]; then
   fi
   args=()
   for p in "${packages[@]}"; do args+=(-p "$p"); done
-  # The build's mark, which the tests' job needs: it holds the GPU, and builds nothing.
+  # The build's mark, which the tests' job needs: it holds the GPU, and builds nothing. Nextest runs the
+  # programs that the build lists, and never asks cargo whether they are current: git's index has another
+  # time by then, for which reims-vgpu-c's build script, and the crate with it, would be built again.
   built=target/windows-tests.built
+  programs=target/windows-tests.programs.json metadata=target/windows-tests.metadata.json
   start=$(date +%s)
   case $job in
     build)
-      bash scripts/internal/mini-base.sh seed
       rm -f "$built"
-      cargo nextest run --target "$target" "${args[@]}" --no-run && git rev-parse HEAD > "$built"
+      bash scripts/internal/mini-base.sh seed || exit 1
+      cargo nextest list --target "$target" "${args[@]}" --list-type binaries-only --message-format json > "$programs" &&
+        cargo metadata --format-version 1 > "$metadata" &&
+        bash scripts/internal/mini-base.sh built && git rev-parse HEAD > "$built"
       ;;
     test)
       [ -n "${POTLUCK_GPUS:-}" ] || { echo "windows-tests: the tests' job holds no GPU" >&2; exit 1; }
@@ -112,21 +173,46 @@ if [ -n "$job" ]; then
       screen=$!
       for _ in $(seq 1 60); do [ -s "$mark" ] && break; sleep 1; done
       echo "== windows-tests: the screen is $(cat "$mark" 2>/dev/null || echo unknown)"
-      cargo nextest run --target "$target" "${args[@]}" --no-fail-fast "$@"
+      own_temp
+      tests=(cargo nextest run --cargo-metadata "$metadata" --binaries-metadata "$programs" --no-fail-fast)
+      "${tests[@]}" "$@"
       rc=$?
       if [ $# = 0 ]; then
         echo "== windows-tests: the Vulkan tests again, on the shaders the driver kept"
-        cargo nextest run --target "$target" "${args[@]}" --no-fail-fast --no-tests=pass \
-          -E 'test(/vulkan/)' || rc=$?
+        "${tests[@]}" --no-tests=pass -E 'test(/vulkan/)' || rc=$?
       fi
       kill "$screen" 2>/dev/null
+      left_none "$rc"
+      rc=$?
+      [ -z "$publish" ] || bash scripts/internal/mini-base.sh publish || rc=1
       (exit "$rc")
       ;;
-    *) echo "windows-tests: --job build|test" >&2; exit 2 ;;
+    ctl)
+      # C for ring, under ureq's rustls, as on GitHub's Windows runner (.github/workflows/ci.yml).
+      export CC=clang CXX=clang++ AR=llvm-ar
+      export CC_x86_64_pc_windows_gnullvm=clang AR_x86_64_pc_windows_gnullvm=llvm-ar
+      export REIMS_CTL_TEST_QEMU_IMG="${REIMS_CTL_TEST_QEMU_IMG:-none}"
+      ctl_tests() {
+        cargo nextest run --config-file .config/nextest-ctl.toml --profile default \
+          --manifest-path "crates/$1/Cargo.toml" --workspace "${@:2}"
+      }
+      rc=0
+      for w in reims-ctl reims-ctl-gui reims-restore; do ctl_tests "$w" --no-run || rc=$?; done
+      if [ "$rc" = 0 ]; then
+        own_temp
+        for w in reims-ctl reims-ctl-gui reims-restore; do
+          ctl_tests "$w" --no-fail-fast --no-tests=pass "$@" || rc=$?
+        done
+        left_none "$rc"
+      else
+        (exit "$rc")
+      fi
+      ;;
+    *) echo "windows-tests: --job build|test|ctl" >&2; exit 2 ;;
   esac
   rc=$?
   git checkout -- Cargo.lock
-  [ $rc = 0 ] || bash scripts/internal/mini-base.sh failed
+  [ $rc = 0 ] || [ "$job" = ctl ] || bash scripts/internal/mini-base.sh failed
   echo "== windows-tests $job exit $rc in $(( $(date +%s) - start )) s"
   exit $rc
 fi
@@ -157,7 +243,17 @@ fi
 job_args=()
 for p in "${packages[@]}"; do job_args+=(-p "$p"); done
 sum=$(printf '%s\n' "${packages[@]}" -- "$@" "MINIBASE=${MINIBASE:-}" | git hash-object --stdin | cut -c1-12)
+# A run that a filter narrows needs far less memory than one of every test (above).
+test_ram=26
+for a in "$@"; do
+  case $a in -E* | --filterset | --filterset=* | --filter-expr | --filter-expr=*) test_ram=8 ;; esac
+done
 key=${KEY:-windows-tests-$(git rev-parse --short=12 HEAD)-$sum}
+# What the tests' job does with its workspace: the next base, or one to look into.
+after=() hold=1h
+if [ "${packages[*]}" = "$default_packages" ] && git merge-base --is-ancestor HEAD refs/remotes/origin/development 2>/dev/null; then
+  after=(--publish) hold=24h
+fi
 
 # dispatch NAME OPTIONS... -- JOB-ARGS...: queues a job and prints its id. potluck's dispatch
 # returns once the job's workspace starts, so it runs in the background while the id is read.
@@ -196,6 +292,21 @@ build_failed() {
   exit 1
 }
 
+# results LOG: the lines of the tests' log that say how they went.
+results() {
+  grep -aE '^ +(FAIL|ABORT|SIGSEGV|SIGABRT|TIMEOUT) \[|^ +Summary|^mini-base: this|^== windows-tests' "$1" | tail -40
+}
+
+if [ -n "$ctl" ]; then
+  test=$(dispatch ctl --key "$key-ctl" --ram "${TEST_RAM:-8}" --timeout 60m --hold 1h \
+    --env "REIMS_CTL_TEST_QEMU_IMG=${REIMS_CTL_TEST_QEMU_IMG:-}" -- --job ctl -- "$@") || exit 1
+  echo "windows-tests: tests $test at $head, key $key-ctl (log $out/$head-ctl.log)"
+  wait_job "$test" "$out/$head-ctl.log"
+  rc=$?
+  results "$out/$head-ctl.log"
+  exit "$rc"
+fi
+
 build=$(dispatch build --key "$key-build" --ram "${BUILD_RAM:-12}" --timeout 45m --hold 2h \
   -- --job build "${job_args[@]}") || exit 1
 echo "windows-tests: build $build at $head, key $key-build (log $out/$head-build.log); keep this checkout clean until the tests are queued"
@@ -214,8 +325,8 @@ while [ -z "$workspace" ]; do
   fi
   sleep 15
 done
-test=$(dispatch test --key "$key-test-$build" --workspace "$workspace" --gpu "$gpu" --ram "${TEST_RAM:-26}" \
-  --timeout 20m --hold 1h -- --job test "${job_args[@]}" -- "$@") || exit 1
+test=$(dispatch test --key "$key-test-$build" --workspace "$workspace" --gpu "$gpu" --ram "${TEST_RAM:-$test_ram}" \
+  --timeout 20m --hold "$hold" -- --job test ${after[@]+"${after[@]}"} "${job_args[@]}" -- "$@") || exit 1
 echo "windows-tests: tests $test queued in $workspace, key $key-test-$build (log $out/$head-test.log)"
 if ! wait_job "$build" "$out/$head-build.log"; then
   potluck cancel "$test" > /dev/null 2>&1
@@ -223,7 +334,20 @@ if ! wait_job "$build" "$out/$head-build.log"; then
 fi
 wait_job "$test" "$out/$head-test.log"
 rc=$?
-grep -aE '^ +(FAIL|ABORT|SIGSEGV|SIGABRT|TIMEOUT) \[|^ +Summary|^mini-base: this|^== windows-tests' "$out/$head-test.log" | tail -40
+results "$out/$head-test.log"
 potluck why "$test" 2>&1 | grep -E 'peak memory'
-echo "windows-tests: exit $rc; workspace $workspace held for an hour (potluck release $workspace ends it)"
+echo "windows-tests: exit $rc; workspace $workspace held for $hold (potluck release $workspace ends it)"
+
+# hold WORKSPACE DURATION WHAT: from now, longer or shorter than it was held.
+hold() { potluck hold "$1" "$2" > /dev/null 2>&1 || echo "windows-tests: $3, $1, could not be held for $2" >&2; }
+base=$(sed -n 's/^mini-base: seeded from \([^ ]*\) .*/\1/p' "$out/$head-build.log" | tail -1)
+none=$(sed -n 's/^mini-base: \(.*\): a fresh build$/\1/p' "$out/$head-build.log" | tail -1)
+if grep -q "^mini-base: published $workspace:" "$out/$head-test.log"; then
+  next="the next base is this run's, $workspace"
+  [ -z "$base" ] || hold "$base" 30m "the base before"
+else
+  next="run this script on development's tip, with no arguments, to publish one"
+  [ -z "$base" ] || hold "$base" 24h "the base"
+fi
+[ -z "$none" ] || echo "windows-tests: THE BUILD STARTED FROM NOTHING, as $none; $next"
 exit "$rc"

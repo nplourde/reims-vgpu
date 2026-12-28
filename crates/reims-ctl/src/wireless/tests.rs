@@ -1324,7 +1324,7 @@ fn the_warnings_of_a_start_tell_of_the_service_that_stand() {
     let arbiter_units = units(arbiter, "inactive", "disabled");
     let fake = format!(
         "#!/bin/sh\n\
-         echo \"$*\" >> '{record}'\n\
+         echo \"$*\" >> {record}\n\
          case \"$4\" in\n\
          {awdl}.service)\n\
              cat <<'AWDL'\n{awdl_units}\nAWDL\n\
@@ -1336,7 +1336,7 @@ fn the_warnings_of_a_start_tell_of_the_service_that_stand() {
              exit 1\n\
              ;;\n\
          esac\n",
-        record = record.display()
+        record = crate::testenv::sh(&record)
     );
     crate::testenv::program(&env.root.join("stand-ins/systemctl"), &fake);
     let vm = radios(&env, "wireless-warnings-start", true, true);

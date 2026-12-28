@@ -205,6 +205,18 @@ impl AnnexBDecoder {
         }
     }
 
+    /// Lets go of the frames an AV1 or VP9 stream's next ones may predict from, as one of the
+    /// stream won't come: each that does is refused as one whose reference is missing until the
+    /// next key frame. An H.264 or HEVC decoder is left as it is, as each picture of theirs names
+    /// what it predicts from.
+    pub fn forget_pictures(&mut self) {
+        match &mut self.codec {
+            Codec::H264(_) | Codec::Hevc(_) => {}
+            Codec::Av1(decoder) => decoder.reset(),
+            Codec::Vp9(decoder) => decoder.reset(),
+        }
+    }
+
     /// Takes parameter sets (H.264's SPS and PPS, HEVC's VPS, SPS and PPS),
     /// units in Annex B form; AV1's sequence header OBUs, a record's
     /// `configOBUs`; units that make a picture are an error, as is any byte
@@ -597,6 +609,14 @@ impl AnnexBPicture {
             height: height.min(self.crop.height.max(self.rows)),
             ..self.crop
         }
+    }
+
+    /// The luma rows a write or a read back of `size` takes of the picture,
+    /// from its crop's first ([`Self::crop_at`]): as many as the picture has.
+    pub fn rows_at(&self, size: (u32, u32)) -> u32 {
+        let crop = self.crop_at(size);
+        let (_, height) = self.picture.size();
+        crop.height.min(height.saturating_sub(crop.y))
     }
 
     /// Waits for the picture's decode and writes `size` of its crop (and of

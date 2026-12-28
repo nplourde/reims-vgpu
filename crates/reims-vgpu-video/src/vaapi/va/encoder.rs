@@ -55,7 +55,9 @@ mod accelerator;
 mod caps;
 mod kept;
 mod params;
+mod picture_qp;
 mod surfaces;
+mod trial;
 
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
@@ -78,6 +80,8 @@ use crate::codec::encode::{
 };
 pub use accelerator::QualityLevel;
 use accelerator::{Input, VaAccelerator};
+pub(crate) use picture_qp::PictureQp;
+pub use trial::{HEVC_TRIAL, hevc_to_try, hevc_trial};
 
 impl From<Unsupported> for Error {
     fn from(e: Unsupported) -> Self {
@@ -267,6 +271,19 @@ impl VideoEncoder {
     /// An encoder for `settings`, refused with [`Error::Unsupported`] when
     /// the driver lacks the profile, size or rate control they ask for.
     pub fn new(display: &Display, settings: EncoderSettings) -> Result<Self, Error> {
+        let picture_qp = match settings.profile.codec() {
+            Codec::Hevc => picture_qp::learn(display, settings.profile),
+            Codec::H264 => PictureQp::Own,
+        };
+        Self::made(display, settings, picture_qp)
+    }
+
+    /// [`Self::new`], on a driver known to code an HEVC picture at `picture_qp`.
+    fn made(
+        display: &Display,
+        settings: EncoderSettings,
+        picture_qp: PictureQp,
+    ) -> Result<Self, Error> {
         let caps = find(display, settings.profile)?.ok_or_else(|| {
             Error::Unsupported(format!("the driver does not encode {:?}", settings.profile))
         })?;
@@ -278,6 +295,7 @@ impl VideoEncoder {
             caps.entrypoint,
             packed,
             caps.quality_range,
+            picture_qp,
         );
         Ok(Self {
             inner: Encoder::new(accelerator, settings, &limits)?,

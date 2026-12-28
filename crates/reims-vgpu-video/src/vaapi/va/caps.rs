@@ -1,6 +1,5 @@
 //! What a VA driver says it can do: its profiles and entrypoints, and for
-//! each pair the render-target formats, sizes, surface formats and, for
-//! video processing, filters.
+//! each pair the render-target formats, sizes and surface formats.
 //!
 //! A display keeps the driver's first answer to each of these queries
 //! ([`Answers`]), and `Display::open` asks them all on the thread that
@@ -18,6 +17,7 @@ use crate::core::sync::MutexGuard;
 use super::display::{Display, Error, Teardown, check};
 use super::ffi;
 use super::ffi::encode as enc;
+use super::losses::Era;
 use super::surface::{SurfaceFormat, SurfacePool, made_with_context};
 
 /// A `VAProfile`. Drivers may report profiles newer than this crate, so
@@ -254,8 +254,6 @@ pub struct ConfigCapabilities {
     /// The surface attributes of a config of this pair, or the error
     /// making one gave.
     pub surfaces: Result<SurfaceCapabilities, String>,
-    /// For video processing, `vaQueryVideoProcFilters`.
-    pub proc_filters: Option<Result<Vec<i32>, String>>,
 }
 
 /// `vaQuerySurfaceAttributes` of one config.
@@ -531,9 +529,10 @@ impl Display {
     }
 
     /// Everything the driver reports: each profile's entrypoints with
-    /// their attributes, surface formats and filters, and the image
-    /// formats. Makes and destroys a config (and, for video processing, a
-    /// context) per pair.
+    /// their attributes and surface formats, and the image formats. Makes and
+    /// destroys a config per pair, and no context: a video-processing one makes
+    /// the driver's whole processor, which nothing here asks for
+    /// ([`Display::proc_filters`]).
     pub fn capabilities(&self) -> Result<Capabilities, Error> {
         let mut configs = Vec::new();
         for profile in self.profiles()? {
@@ -542,10 +541,6 @@ impl Display {
                 let surfaces = self
                     .surface_capabilities(profile, entrypoint)
                     .map_err(|e| e.to_string());
-                let proc_filters = (entrypoint == Entrypoint::VIDEO_PROC).then(|| {
-                    self.proc_filters(profile, entrypoint)
-                        .map_err(|e| e.to_string())
-                });
                 configs.push(ConfigCapabilities {
                     profile,
                     entrypoint,
@@ -558,7 +553,6 @@ impl Display {
                     max_ref_frames: values[6],
                     max_slices: values[7],
                     surfaces,
-                    proc_filters,
                 });
             }
         }
@@ -624,8 +618,12 @@ impl Display {
         Ok(caps)
     }
 
-    fn proc_filters(&self, profile: Profile, entrypoint: Entrypoint) -> Result<Vec<i32>, Error> {
-        let config = Config::new(self, profile, entrypoint, &mut [])?;
+    /// The driver's video-processing filters (`vaQueryVideoProcFilters`), as
+    /// `VAProcFilterType`s. It makes a video-processing context to ask, which
+    /// no device's open does: the arm uses no filter, and only the probe
+    /// (`examples/vaapi-probe.rs`) lists them.
+    pub fn proc_filters(&self) -> Result<Vec<i32>, Error> {
+        let config = Config::new(self, Profile::NONE, Entrypoint::VIDEO_PROC, &mut [])?;
         let context = Context::new(self, config, 1920, 1080, &mut [])?;
         // va_vpp.h: VAProcFilterCount entries are enough.
         let mut filters = vec![0; 16];
@@ -702,6 +700,8 @@ impl Drop for Config {
 pub(crate) struct Context {
     display: Display,
     pub(crate) id: ffi::VAContextID,
+    /// When it was made: once past, the driver has lost it (`super::losses`).
+    pub(super) era: Era,
     /// Held so that the config outlives the context: it drops after
     /// [`Context`]'s `drop` has destroyed the context. Read on Windows alone, where a decoder's
     /// context kept takes it along.
@@ -754,18 +754,29 @@ pub(crate) struct KeptContext {
 impl KeptContext {
     /// Destroys the context, as [`Context`]'s drop does, behind the releases asked for before,
     /// and lets go of its config and its pool, whose teardowns are asked for behind it.
-    pub(super) fn destroy(self, display: &Display) {
+    pub(super) fn destroy(self) {
         let KeptContext {
             id, config, pool, ..
         } = self;
         // SAFETY: made by vaCreateContext on this display, destroyed once, here, before its
         // config and its pool's surfaces, whose teardowns are asked for behind this as they drop.
-        display.release(move |raw| unsafe {
+        config.display.end(move |raw| unsafe {
             ffi::vaDestroyContext(raw, id);
         });
         drop(config);
         drop(pool);
     }
+
+    /// The display it was made on.
+    pub(super) fn display(&self) -> &Display {
+        &self.config.display
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many contexts this thread asked a driver for.
+    static MADE_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Context {
@@ -778,7 +789,10 @@ impl Context {
         height: u32,
         render_targets: &mut [ffi::VASurfaceID],
     ) -> Result<Self, Error> {
+        #[cfg(test)]
+        MADE_HERE.with(|made| made.set(made.get() + 1));
         let config = config.into();
+        let era = display.era();
         let mut id = ffi::VA_INVALID_ID;
         let size = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
         let count = i32::try_from(render_targets.len()).unwrap_or(0);
@@ -804,6 +818,7 @@ impl Context {
         Ok(Self {
             display: display.clone_ref(),
             id,
+            era,
             config,
             ended: AtomicBool::new(false),
             #[cfg(windows)]
@@ -855,11 +870,14 @@ impl Context {
             references,
         };
         #[cfg(windows)]
+        let era = display.era();
+        #[cfg(windows)]
         if let Some(kept) = display.take_context(&shape) {
             let pool = kept.pool.clone();
             let context = Self {
                 display: display.clone_ref(),
                 id: kept.id,
+                era,
                 config: kept.config,
                 ended: AtomicBool::new(kept.ended),
                 decoder: Some((shape, kept.pool)),
@@ -883,6 +901,16 @@ impl Context {
             context.decoder = Some((shape, pool.clone()));
         }
         Ok((context, pool))
+    }
+
+    /// Whether the driver has lost the context (`super::losses`): each call on it fails.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.display.is_past(self.era)
+    }
+
+    /// Whether a picture of the context was ended ([`Self::first_end`]).
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
     }
 
     /// Whether no picture of the context was ended before: `true` once,
@@ -914,7 +942,7 @@ impl Drop for Context {
                 });
                 return;
             }
-            // A stalled pool's: destroyed, as no decoder decodes into the pool again.
+            // A stalled or lost pool's: destroyed, as no decoder decodes into the pool again.
             decoder => decoder.map(|(_, pool)| pool),
         };
         // SAFETY: made by vaCreateContext on this display, destroyed once,
@@ -927,5 +955,30 @@ impl Drop for Context {
         // context's.
         #[cfg(windows)]
         drop(pool);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a device's open asks of the driver's capabilities makes no context, so it neither
+    /// waits for the driver to make a video processor nor meets what the driver does wrong there
+    /// (docs/video/bugs.md, U46). The probe's question makes one, and is answered.
+    #[test]
+    #[ignore = "needs a VA-API GPU: run on the VA-API host"]
+    fn asking_what_the_driver_does_makes_no_context() {
+        let display = crate::vaapi::va::teardown::display();
+        let made = || MADE_HERE.with(std::cell::Cell::get);
+        let before = made();
+        let capabilities = display.capabilities().expect("the driver's capabilities");
+        assert_eq!(made(), before, "the capabilities made a context");
+        if capabilities
+            .find(Profile::NONE, Entrypoint::VIDEO_PROC)
+            .is_some()
+        {
+            display.proc_filters().expect("the driver's filters");
+            assert_eq!(made(), before + 1);
+        }
     }
 }

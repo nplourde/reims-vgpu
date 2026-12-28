@@ -8,7 +8,7 @@
 //! decoded into again while the stream still predicts from the picture (the wire's
 //! `DECODE_H264`). So for each codec and format the driver decodes (H.264 into NV12, HEVC Main
 //! into NV12, HEVC Main 10 into P010), the check decodes one of its streams
-//! (`target_check::streams`: an IDR picture of PCM, then pictures that copy the one before) into
+//! (`crate::known_streams`: an IDR picture of PCM, then pictures that copy the one before) into
 //! targets over memory of its own, laid out as the caller's must be (below), and checks every
 //! byte of that memory after each picture:
 //! 1. The IDR picture into target A: each plane's samples, and every byte around them left as it
@@ -23,7 +23,7 @@
 //!    processing), into target A, which the decoder let go of: exact.
 //!
 //! Steps 1 to 4 leave out the stream's picture that no later one predicts from
-//! (`streams::Stream::non_reference`). Then, in a decoder of its own:
+//! (`known_streams::Stream::non_reference`). Then, in a decoder of its own:
 //! 5. The pictures before that one into the decoder's own surfaces, and that one into a new
 //!    target over memory of its own, C, as a decoder is handed targets some of whose pictures'
 //!    outputs lie in no device cache: exact. Where it is not, no decode of the codec and format
@@ -46,9 +46,6 @@
 //! beside it renamed over it. Until a check passes, nothing is imported. A file of an older check
 //! ([`HEADER`]'s) is not read: one without step 5 answered for a picture no target is given now.
 
-/// Also the decoder cache's hardware tests' streams (`super::display::idle`).
-pub(super) mod streams;
-
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -59,6 +56,7 @@ use super::host_memory::HostMemory;
 use super::target::{Target, TargetFormat, TargetPlane, TargetShape};
 use super::{Entrypoint, H264Decoder, HevcDecoder, Profile};
 use crate::codec::PictureRole;
+use crate::known_streams as streams;
 
 /// What a caller's target memory is aligned to (module docs): the bytes from one row of a plane to
 /// the next, and each plane's first byte from the dma-buf's, are multiples of it.
@@ -397,7 +395,13 @@ impl Laid {
 
 /// Row `y` of `plane` (0 luma, 1 the interleaved chroma) of the check's pictures, as `format` lays
 /// it in memory.
-fn write_samples(line: &mut [u8], plane: usize, y: usize, bit_depth: u32, format: TargetFormat) {
+pub(super) fn write_samples(
+    line: &mut [u8],
+    plane: usize,
+    y: usize,
+    bit_depth: u32,
+    format: TargetFormat,
+) {
     let y = u32::try_from(y).unwrap_or(u32::MAX);
     let bytes = usize::try_from(format.bytes_per_sample()).unwrap_or(1);
     for (i, out) in line.chunks_exact_mut(bytes).enumerate() {
@@ -607,6 +611,7 @@ mod tests {
     use crate::vaapi::va::encoder::VideoEncoder;
     use crate::vaapi::va::frame::PlaneRows;
     use crate::vaapi::va::gated::GatedRuntime;
+    use crate::vaapi::va::main10_check::first_wrong;
 
     /// The encoded streams' size: rows of a multiple of 256 bytes.
     const SIZE: (u32, u32) = (1280, 720);
@@ -838,12 +843,14 @@ mod tests {
                     Decoder::Hevc(HevcDecoder::new_annex_b(&display)),
                 ),
             };
-            let (w, h) = (stream.width as usize, stream.height as usize);
-            let bytes = format.bytes_per_sample() as usize;
-            for (n, unit) in stream.units.iter().enumerate() {
+            if format == TargetFormat::P010 && display.declines_main10(HEVC_SIZE).is_some() {
+                eprintln!("{name}: refused: the driver decodes it wrong (super::main10_check)");
+                continue;
+            }
+            for (n, unit) in (0u64..).zip(&stream.units) {
                 let frames = match &mut decoder {
-                    Decoder::H264(d) => d.decode(unit, n as u64),
-                    Decoder::Hevc(d) => d.decode(unit, n as u64),
+                    Decoder::H264(d) => d.decode(unit, n),
+                    Decoder::Hevc(d) => d.decode(unit, n),
                 };
                 let frames = match frames {
                     Ok(frames) => frames,
@@ -853,34 +860,8 @@ mod tests {
                     }
                 };
                 for frame in frames {
-                    let row = w * bytes;
-                    let mut luma = vec![0u8; row * h];
-                    let mut chroma = vec![0u8; row * h.div_ceil(2)];
-                    let rows = |bytes, rows| PlaneRows {
-                        bytes,
-                        bytes_per_row: row,
-                        rows,
-                        row_bytes: row,
-                    };
-                    (frame.read_back().expect("a read back"))
-                        .copy_into(rows(&mut luma, h), rows(&mut chroma, h.div_ceil(2)))
-                        .expect("a copy");
-                    let mut first = None;
-                    for (plane, data, count) in [(0, &luma, h), (1, &chroma, h.div_ceil(2))] {
-                        for y in 0..count {
-                            let mut expected = vec![0u8; row];
-                            write_samples(&mut expected, plane, y, stream.bit_depth, format);
-                            let got = &data[y * row..(y + 1) * row];
-                            if let Some(x) = (0..row).find(|&x| got[x] != expected[x]) {
-                                first.get_or_insert(format!(
-                                    "{name} picture {n}: plane {plane} row {y} byte {x} is {:#04x}, not {:#04x}",
-                                    got[x], expected[x]
-                                ));
-                            }
-                        }
-                    }
-                    match first {
-                        Some(why) => wrong.push(why),
+                    match first_wrong(&frame, &stream).expect("a read back") {
+                        Some(why) => wrong.push(format!("{name} picture {n}: {why}")),
                         None => eprintln!("{name} picture {n}: every sample right"),
                     }
                 }

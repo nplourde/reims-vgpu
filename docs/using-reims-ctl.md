@@ -11,7 +11,14 @@ Apple and sets the VM up for you, or uses a disk that already has macOS on it.
 Open `reims-ctl` from your apps, or run `reims-ctl-gui`: press **New VM**, pick a macOS, go through
 the steps and press **Create**. It downloads the installer from Apple and makes the VM's OpenCore
 image and disk; then press **Start VM**. In a terminal, `reims-ctl` does the same: press `n`, pick a
-macOS version and press Ctrl-S, then `s` to start it. Or from a shell:
+macOS version and press Ctrl-S, then `s` to start it.
+
+Everything a new VM needs is filled in already. Only a file you bring yourself is asked for: an
+installer, a disk or an IPSW of your own says **Required** until you choose it. A field that says
+**Optional** can stay empty, and what hardly anyone changes is under **More options (all optional)**.
+You don't need an OpenCore image: reims-ctl makes one for each VM.
+
+Or from a shell:
 
 ```sh
 # About 1 GB; installs the newest Tahoe
@@ -27,9 +34,11 @@ instead. A new VM's disk comes formatted for macOS, so there is no need to erase
 Should an installer show no disk to install onto, erase the VM's disk there as APFS (the QEMU NVMe
 Ctrl Media; the others are the installer and OpenCore's).
 
-At the first login macOS says that it can't identify your QEMU device, as it does on a Mac with a
-keyboard not made by Apple. The keyboard works all the same. Click Continue and press the two keys
-it asks for, so that macOS knows which layout yours has: quit instead, and it asks at every login.
+macOS takes the VM's keyboard for one like yours: ANSI, as in the US, ISO, as in most of Europe, or
+JIS, as in Japan. A Mac says which its keyboard is; on Linux and Windows reims-ctl goes by the
+keyboard layout the computer is set to. If the key left of 1 and the one right of left Shift write
+each other's characters, click Change Keyboard Type at the bottom of the guest's System Settings >
+Keyboard and press the keys it asks for. macOS keeps what you choose there.
 
 Once macOS is installed,
 `reims-ctl eject mac` takes the installer out at the VM's next start, so there's no need to stop
@@ -72,14 +81,44 @@ longer on an x86-64 host), then restarts the VM on its own to finish it. Keep
 `reims-ctl start` (or the interface) open until then; if it's closed first, `reims-ctl start`
 finishes the VM the next time.
 
+### From a VM you have in UTM
+
+A VM that UTM or another app runs on Apple's Virtualization framework becomes an Apple silicon VM
+here with its macOS, apps and files. Give its folder as the disk:
+
+```sh
+reims-ctl create mac --disk ~/VMs/Mac.utm
+```
+
+The interface's Create form has it too, as "A VM I have in UTM or a similar app". In UTM, "Show in
+Finder" in the VM's menu shows where Mac.utm is. For another app, give a folder with the VM's three
+files, named `Disk.img`, `AuxiliaryStorage` and `MachineIdentifier`.
+
+First shut its macOS down from its Apple menu; a VM that is running or suspended is refused, and so is
+one that UTM keeps snapshots of. It needs macOS 14 or later, with FileVault off. reims-ctl also
+refuses a macOS that its display driver doesn't know yet, and names those it knows.
+
+Your VM in UTM is only read. The new one has copies of its files. A raw disk takes no time and next to
+no space where both VMs are on one APFS, btrfs or XFS disk. Elsewhere, and where the disk is in ASIF,
+Apple's sparse format, which UTM 4.7 and later give a new VM on macOS 26 and later, what is on it is
+copied in full. To macOS the two are one Mac, so don't run both at once with the same Apple Account.
+
+To move such a VM to a newer macOS, update it in UTM and make a new VM of it, as `reims-ctl upgrade`
+doesn't take it yet.
+
+What we have tried is a VM with macOS 26.6.2 that Apple's framework had installed, in a folder like
+UTM's. We have not yet tried a VM made in UTM itself, or one whose macOS was updated there. If yours
+doesn't start, your VM in UTM is as it was, and we'd like to hear of it.
+
 ## Day to day
 
 `reims-ctl-gui` is a window, and `reims-ctl` with no command the same interface in a terminal. In
 either you create a VM, start it (each of its displays opens in a window), stop it (the guest shuts
-down, or is powered off after a timeout; before macOS is up, it is powered off once you say so), edit its CPUs, memory, displays (up to four), resolution,
-borderless windows, GPU, audio and logs, change its installer, print the exact QEMU command it runs,
-and zip its logs with the host's details into Downloads for a bug report. A VM asking for more vCPUs
-than the host has threads gets one for each thread.
+down, or is powered off after a timeout; before macOS is up, it is powered off once you say so),
+edit its CPU cores and their threads, memory, displays (up to four), resolution, borderless windows,
+GPU, audio and logs, change its installer, print the exact QEMU command it runs, and zip its logs
+with the host's details into Downloads for a bug report. A VM asking for more vCPUs than the host
+has threads gets one for each thread.
 
 Right-click a VM in the window's list to start or stop it, open its settings or delete it. **Create
 shortcut** there puts a shortcut with the VM's name on your desktop, which starts the VM without
@@ -92,18 +131,40 @@ reims-ctl list                  # the VMs and whether they run
 reims-ctl suspend mac           # save it to disk with its open apps and end it; start brings it back
 reims-ctl resume mac            # free space first: a VM pauses when this host's disk fills up
 reims-ctl set mac --memory 12G --resolution 1920x1080   # applies at the next start
+reims-ctl resize mac 256G       # make its disk larger, below
+reims-ctl rename mac work       # give it another name; it has to be shut down
+reims-ctl update-opencore mac --sip off   # turn off System Integrity Protection, below
 reims-ctl command mac           # a script that starts it as start does, with the QEMU command it runs; on Windows add -o mac.cmd
 reims-ctl screenshot mac        # save what its screen shows as a PNG
 reims-ctl mcp-server mac        # let an AI client use its screen, mouse and keyboard: docs/mcp-server.md
-reims-ctl report mac            # logs, settings, the host's details and its vulkaninfo, zipped, for a bug report
+reims-ctl report mac            # logs, settings, the host's details, a check of its GPU and its vulkaninfo, zipped, for a bug report
 reims-ctl update                # see install.md, "Update"
 ```
 
 `reims-ctl help` lists every command; every option takes `--name value` or `--name=value`.
 
+Where your computer doesn't have a VM's disk in its memory, as after a restart of the computer, a
+start reads it from the drive ahead of macOS. For that, reims-ctl keeps a small file, `disk.starts`,
+in the VM's directory, which names what macOS read in the first minute of its last start. So the
+first start of a VM only makes the file, as does the first start of a VM you already had, and later
+starts gain from it. A macOS 26 VM on a laptop with an NVMe drive came to its login window in
+10.5 s in place of 12.1.
+
+`csrutil disable` in Recovery lasts only until an x86-64 VM's next start.
+`reims-ctl update-opencore mac --sip off` turns System Integrity Protection off for good, and
+`--sip on` turns it on again, each from the next start of a VM that is shut down. While it's off,
+macOS no longer protects its own files and processes from programs with administrator rights,
+malware among them. `reims-ctl show mac` says so while it's off.
+
 On a Linux host, a VM can use your computer's Wi-Fi, and an x86-64 one its Bluetooth, and AirDrop
 and AirPlay to the VM where the Wi-Fi card can do them and, for now, your computer doesn't use that
 card itself. On a Windows host, an x86-64 VM can use your PC's Wi-Fi. See [wireless.md](wireless.md).
+
+On a Linux or Windows host, a VM can use your computer's USB devices: `reims-ctl usb` lists them, and
+`reims-ctl usb mac --add NUMBER` gives the VM one. Linux lets only root use most of them until a udev
+rule says otherwise. `scripts/install-ctl.sh` offers to add that rule where you build from a
+checkout; with a downloaded release or a system package, `reims-ctl usb` does, and shows the command
+to run yourself. `reims-ctl usb --help` says the rest.
 
 A VM can use a USB webcam of a Linux host's, a laptop's built-in one too where it is a USB device.
 It is off by default. `reims-ctl webcams` lists the webcams, and `reims-ctl set mac --webcam default`
@@ -145,6 +206,39 @@ mac --discard-suspended` boots the VM fresh, and what was unsaved in its open ap
 update of reims-vgpu alone doesn't matter: the VM keeps the version it was suspended with until its
 next boot. On Reims OS, `reims-ctl update` updates the graphics driver too, so it names the suspended
 VMs and asks before it goes on.
+
+### Make a VM's disk larger
+
+`reims-ctl resize` makes the disk of an x86-64 VM larger while the VM is shut down. A disk can't be
+made smaller again, except by going back to a snapshot from before, which has the old size.
+
+```sh
+reims-ctl resize mac 256G
+```
+
+macOS goes on using the old size until you tell it about the new one. Start the VM, open Terminal in
+macOS and run these three commands in one window, one at a time:
+
+```sh
+D=$(diskutil info / | awk '/Physical Store/ {print $NF}'); echo $D
+diskutil repairDisk ${D%s*}
+diskutil apfs resizeContainer $D 0
+```
+
+1. The first finds the partition macOS is on and prints it, such as `disk0s2`. The number can change
+   each time the VM starts.
+2. The second fits the disk's partition map to the new size. It warns that it might erase a small
+   partition, such as `disk0s1`, which the VM doesn't start from. Type `y` and press Return. In our
+   test nothing on that partition changed.
+3. The third gives macOS all the space. It checks the disk first, and ends with "Finished APFS
+   operation".
+
+`diskutil list` then shows the partition at its new size, and you don't need to restart macOS. Without
+the second command, the third says it finished but changes nothing. The disk's file on your computer
+grows only as macOS writes to it.
+
+We tried this with macOS 26.7.2, from 128 to 200 GB. The files on the disk were unchanged, and
+`diskutil verifyVolume` found nothing wrong.
 
 ## The window takes your keyboard shortcuts
 

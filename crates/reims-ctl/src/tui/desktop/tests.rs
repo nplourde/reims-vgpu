@@ -50,7 +50,19 @@ fn a_window_names_no_key_of_the_terminal() {
         ),
         (
             "suspended since noon: reims-ctl start my.mac brings it back where it was. Do",
-            "suspended since noon: Start VM brings it back where it was. Do",
+            "suspended since noon: Resume VM brings it back where it was. Do",
+        ),
+        (
+            "stopped, its first boot unfinished: reims-ctl start my.mac finishes it",
+            "stopped, its first boot unfinished: Start VM finishes it",
+        ),
+        (
+            "if it happens again, reims-ctl report mac zips what a bug report needs",
+            "if it happens again, Bug report, under Advanced, zips what one needs",
+        ),
+        (
+            "resume the VM (reims-ctl resume mac, or R in the interface): its guest carries on",
+            "resume the VM: its guest carries on",
         ),
         ("(x) at the start", "(x) at the start"),
         ("ends in (", "ends in ("),
@@ -71,9 +83,125 @@ fn the_details_of_a_suspended_vm_say_suspended() {
     std::fs::create_dir_all(vm.dir.join("suspended")).unwrap();
     let card = desk.board().vms.remove(0);
     assert_eq!((card.look, &*card.word), (Look::Suspended, "suspended"));
-    let state = card.more.unwrap().state;
-    assert!(state.starts_with("suspended"), "{state}");
-    assert!(!state.contains("reims-ctl start"), "{state}");
+    let more = card.more.unwrap();
+    assert!(more.state.starts_with("suspended since"), "{}", more.state);
+    assert_eq!(more.about, "Resume VM brings it back where it was.");
+    let warn = more.warn.unwrap();
+    assert!(warn.ends_with("or its unsaved work is lost."), "{warn}");
+}
+
+/// What a state says to do about it stands on the page, and what only explains it is behind the
+/// "?".
+#[test]
+fn a_state_that_asks_something_is_said_on_the_page() {
+    let of = |line, paused| {
+        let (state, heed) = state_in_words(line, paused);
+        (state.said, state.more, heed.unwrap_or_default())
+    };
+    let said = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    assert_eq!(of("running", false), said("running", "", ""));
+    assert_eq!(
+        of("stopped: its guest shut down", false),
+        said("stopped", "", "")
+    );
+    assert_eq!(
+        of(
+            "stopped, its first boot unfinished: Start VM finishes it",
+            false
+        ),
+        said(
+            "stopped, its first boot unfinished",
+            "Start VM finishes it.",
+            ""
+        )
+    );
+    assert_eq!(
+        of("stopped: QEMU crashed. Start it again", false),
+        said("stopped", "", "QEMU crashed. Start it again.")
+    );
+    assert_eq!(
+        of("paused: the disk is full", true),
+        said("paused", "", "The disk is full.")
+    );
+}
+
+/// A time is without its day where that is today, and without its seconds.
+#[test]
+fn a_time_of_today_has_no_day() {
+    let at = |stamp| when(stamp, "2026-12-25");
+    assert_eq!(at("2026-12-25 09:14:03"), "09:14");
+    assert_eq!(at("2026-12-24 21:00:59"), "2026-12-24 21:00");
+    assert_eq!(at("an unknown time"), "an unknown time");
+}
+
+/// What the page lists of a VM is a name or a value, and nothing twice.
+#[test]
+fn a_vms_settings_are_listed_by_their_values() {
+    let _env = Env::new("desktop-facts");
+    let more = samples::vm().vms.remove(0).more.unwrap();
+    let of = |k: &str| {
+        let found = more.facts.iter().find(|f| f.0 == k);
+        found.map(|f| f.1.as_str())
+    };
+    assert_eq!(of("kind"), Some("Intel macOS"));
+    assert_eq!(of("graphics"), Some("reims-vgpu"));
+    assert_eq!(of("gpu"), Some("automatic"));
+    assert_eq!(of("display"), Some("one, in a window opening at 1920x1080"));
+    assert_eq!(of("opencore"), Some("opencore.qcow2"));
+    assert_eq!((of("state"), of("cpus"), of("memory")), (None, None, None));
+
+    // The page's top has the count the VM asks for: one that gets fewer has a line.
+    let desk = samples::desk();
+    let four = crate::create::HostCores {
+        performance: 4,
+        efficiency: 0,
+    };
+    crate::create::on_a_host_of(four, 4, 16 << 10);
+    let more = desk.board().vms.remove(0).more.unwrap();
+    let cpus = more.facts.iter().find(|f| f.0 == "cpus").unwrap();
+    let said = "6 (this host gives reims-ctl 4 threads: the VM gets 4)";
+    assert_eq!(cpus.1, said);
+}
+
+/// What a field says behind its "?" is short, names no key of the terminal interface, and is no
+/// longer than what that interface says of it.
+#[test]
+fn what_a_field_explains_is_short() {
+    let _env = Env::new("desktop-tips");
+    let boards = [
+        samples::create("q35-x86_64"),
+        samples::create("vmapple-arm64"),
+        samples::settings_audio(),
+    ];
+    let mut seen = 0;
+    let mut labels = BTreeMap::new();
+    for board in boards {
+        let Some(Dialog::Form { form, .. }) = board.dialog else {
+            panic!("no form");
+        };
+        for f in &form.fields {
+            let told = f.told().unwrap_or_default();
+            assert!(told.split_whitespace().count() <= MOST, "{}: {told}", f.key);
+            assert!(!keyed(told), "{}: {told}", f.key);
+            assert!(told.is_empty() || told.ends_with('.'), "{}: {told}", f.key);
+            seen += usize::from(!told.is_empty());
+            // One label is explained the same way on every form; an arm64 VM's source is the list of
+            // its versions.
+            if f.key == "source" {
+                continue;
+            }
+            let first = labels
+                .entry(f.label.clone())
+                .or_insert_with(|| told.to_string());
+            assert_eq!(first, told, "{}", f.label);
+        }
+        // The label and the value say it all.
+        for key in ["name", "cores", "memory", "dir"] {
+            let f = form.fields.iter().find(|f| f.key == key);
+            assert!(f.is_none_or(|f| f.told().is_none() && !f.help.is_empty()));
+        }
+    }
+    assert!(seen > 20, "{seen}");
 }
 
 fn session(host: Host) -> (Desk, Receiver<Event>) {
@@ -148,7 +276,7 @@ fn a_form_opens_takes_its_values_and_says_what_is_wrong() {
         }
         let mut form = *form;
         form.set_text("name", "not a name");
-        form.set_text("cpus", "3");
+        form.set_text("cores", "3");
         desk.event(
             Event::Ask(Ask::Submit(form)),
             &mut (Box::new(|_| {}) as Sink),
@@ -165,7 +293,7 @@ fn a_form_opens_takes_its_values_and_says_what_is_wrong() {
         };
         assert_eq!((again, busy), (id, None));
         assert!(error.is_some());
-        assert_eq!(form.text("cpus"), "3");
+        assert_eq!(form.text("cores"), "3");
         desk.event(Event::Ask(Ask::Close), &mut (Box::new(|_| {}) as Sink));
         assert_eq!(desk.board().dialog, None);
     }
@@ -211,7 +339,7 @@ fn a_question_says_which_answer_loses_something() {
     let (mut desk, _rx) = session(linux());
     desk.app.overlay = Some(Overlay::Confirm {
         title: "Delete tahoe?".into(),
-        body: "Stop (x) first.".into(),
+        body: "Stop (x) first.\n\nIts files.".into(),
         options: vec![
             ("Cancel", Action::None),
             (
@@ -227,12 +355,16 @@ fn a_question_says_which_answer_loses_something() {
     let Some(Dialog::Question {
         title,
         body,
+        more,
         answers,
     }) = desk.board().dialog
     else {
         panic!("no question");
     };
-    assert_eq!(body, "Stop first.");
+    assert_eq!(
+        (body.as_str(), more.as_str()),
+        ("Stop first.", "Its files.")
+    );
     assert!(answers[0].cancels && !answers[0].grave);
     assert!(answers[1].grave && !answers[1].cancels);
     // One given to another question, which was there until just now, answers nothing.
@@ -292,12 +424,12 @@ fn the_doctor_s_lines_are_checks() {
     assert_eq!(checks[2].detail, "a: b");
 }
 
-/// This computer's page says what works and what doesn't in whole sentences, what doesn't first and
-/// with what to do, and none of reims-ctl's own names; doctor's lines keep those.
+/// This computer's page says what works by its name, and what doesn't in whole sentences, that first
+/// and with what to do, and none of reims-ctl's own names; doctor's lines keep those.
 #[test]
 fn what_doctor_finds_is_said_in_a_persons_words() {
     let said = |of: &[Check]| -> Vec<(bool, String, String)> {
-        let row = |c: &Check| (c.ok, c.what.clone(), c.detail.clone());
+        let row = |c: &Check| (c.ok, c.what.clone(), c.said.clone());
         of.iter().map(row).collect()
     };
     let fine = samples::checks(Os::Linux, &samples::doctor(&[]));
@@ -305,34 +437,19 @@ fn what_doctor_finds_is_said_in_a_persons_words() {
     let has = |all: &[Check], what: &str, detail: &str| {
         let found = all.iter().find(|c| c.what == what);
         assert_eq!(
-            found.map(|c| c.detail.as_str()),
+            found.map(|c| c.said.as_str()),
             Some(detail),
             "{:?}",
             said(all)
         );
     };
-    has(
-        &fine,
-        "macOS",
-        "It runs macOS for Intel Macs, and macOS for Macs with Apple silicon, several times \
-         slower.",
-    );
-    has(
-        &fine,
-        "QEMU",
-        "Version 11.2.0, the program that runs the VMs.",
-    );
-    has(&fine, "Virtualization", "On.");
-    has(
-        &fine,
-        "Graphics",
-        "AMD Radeon 780M Graphics (RADV PHOENIX).",
-    );
-    has(
-        &fine,
-        "USB devices",
-        "3 devices plugged in that a VM can have.",
-    );
+    has(&fine, "macOS", "Intel, Apple silicon (emulated)");
+    has(&fine, "QEMU", "11.2.0");
+    has(&fine, "Virtualization", "On");
+    has(&fine, "Graphics", "AMD Radeon 780M Graphics");
+    has(&fine, "USB devices", "3 devices");
+    has(&fine, "Linux", "7.2");
+    has(&fine, "reims-ctl", "Weekly releases");
 
     let kernel = format!("FAIL kernel: {}", runtime::kernel_problem((6, 8)).unwrap());
     let refused = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
@@ -354,12 +471,64 @@ fn what_doctor_finds_is_said_in_a_persons_words() {
     let missing = udmabuf(std::io::ErrorKind::NotFound, None);
     let speed = format!(
         "ok   vm.max_map_count: 65530: {}",
-        runtime::map_count_note(65530, 16384).unwrap()
+        runtime::map_count_note(65530, 16384, Profile::Q35X86_64).unwrap()
     );
     let memory = format!(
         "ok   lru_gen min_ttl_ms: {}",
         runtime::min_ttl_note(100).unwrap()
     );
+    let windows = samples::checks(
+        Os::Windows,
+        &[
+            r"ok   qemu: C:\q\qemu-system-x86_64.exe (QEMU emulator version 11.2.0)",
+            "ok   usb: you can't open 3 of the 4 devices plugged in (0a5c:22be, 05ac:8233, \
+             05ac:024f): install UsbDk",
+        ],
+    );
+    has(&windows, "QEMU", "11.2.0");
+    let usb = "A VM can't have 3 of the 4 devices plugged in.";
+    has(&windows, "USB devices", usb);
+    let more = &windows.iter().find(|c| c.said == usb).unwrap().more;
+    assert_eq!(more, "This account may not open them. Install UsbDk.");
+    // With no udev rule, a release's user copies the command that adds it, and a checkout's runs
+    // its script.
+    #[cfg(not(windows))]
+    {
+        use crate::{commands, update::Source};
+        let usb = |source: &Source| {
+            let fix = usb::fix_with(source, "");
+            let line = format!(
+                "ok   usb: you can't open 1 of the 1 device plugged in (/dev/bus/usb/003/003): \
+                 {fix}"
+            );
+            (samples::checks(Os::Linux, &[&line]).remove(0), fix)
+        };
+        for source in crate::install::tests::prebuilt_sources() {
+            let (check, fix) = usb(&source);
+            assert_eq!(
+                check.said,
+                "This account may not open 1 of the 1 device plugged in, so a VM can't have them. \
+                 To allow it, run this:"
+            );
+            assert_eq!(check.run, commands::of(&fix));
+            assert_eq!(check.run.len(), 1, "{fix}");
+            // Below the list of USB devices, the command is as whole.
+            let hint = plain(&fix);
+            assert_eq!(commands::of(&hint), check.run);
+            assert_eq!(
+                sentence(&hint),
+                "no udev rule gives you this computer's USB devices: to add it, run this:"
+            );
+        }
+        let (check, _) = usb(&Source::Checkout);
+        assert!(
+            check
+                .more
+                .contains("run scripts/install-ctl.sh in your reims-vgpu checkout"),
+            "{}",
+            check.more
+        );
+    }
     let of = |line: &str| {
         let mut c = samples::checks(Os::Linux, &[line]);
         assert_eq!(c.len(), 1, "{line}");
@@ -368,48 +537,81 @@ fn what_doctor_finds_is_said_in_a_persons_words() {
     for (line, detail) in [
         (
             &kernel,
-            "This computer has Linux 6.8, and VMs need Linux 7.2 or later to use the GPU. Install \
-             a newer kernel, and restart this computer.",
+            "This computer has Linux 6.8, and VMs need 7.2 or later. Install a newer kernel, and \
+             restart.",
         ),
         (
             &kvm,
-            "This account may not use this computer's virtualization, KVM, which VMs run on. Add \
-             yourself to the kvm group (sudo usermod -aG kvm $USER) and log in again.",
+            "This account may not use KVM, which VMs run on. Add yourself to the kvm group and log \
+             in again.",
         ),
         (
             &closed,
-            "At high resolutions macOS can crash, at 4K even at its desktop, as the GPU can't \
-             reach a VM's memory by itself. Add yourself to the kvm group (sudo usermod -aG kvm \
-             $USER) and log in again.",
+            "macOS can crash at high resolutions. Add yourself to the kvm group and log in again.",
         ),
         (
             &missing,
-            "At high resolutions macOS can crash, at 4K even at its desktop, as the GPU can't \
-             reach a VM's memory by itself. Run sudo modprobe udmabuf, and put the word udmabuf \
-             in a file in /etc/modules-load.d to keep it so after a restart.",
+            "macOS can crash at high resolutions. Run this, and put the word udmabuf in a file in \
+             /etc/modules-load.d to keep it so after a restart.",
         ),
     ] {
-        assert_eq!(of(line).detail, detail);
+        assert_eq!(of(line).said, detail);
         assert!(!of(line).ok);
     }
+    let join = "sudo usermod -aG kvm $USER".to_string();
+    assert_eq!(
+        (of(&kvm).run, of(&closed).run),
+        (vec![join.clone()], vec![join])
+    );
+    assert_eq!(of(&missing).run, ["sudo modprobe udmabuf"]);
     let speed = of(&speed);
     assert!(
-        speed
-            .detail
-            .contains("run sudo sysctl -w vm.max_map_count=")
+        speed.said.ends_with("Run this to mend that."),
+        "{}",
+        speed.said
     );
-    assert_eq!(commands(&speed.detail).len(), 1, "{}", speed.detail);
-    let memory = commands(&of(&memory).detail);
+    let [raise] = &speed.run[..] else {
+        panic!("{:?}", speed.run);
+    };
+    assert!(
+        raise.starts_with("sudo sysctl -w vm.max_map_count="),
+        "{raise}"
+    );
     assert_eq!(
-        memory,
+        of(&memory).run,
         [format!("echo 0 | sudo tee {}", runtime::MIN_TTL_FILE)]
     );
+
+    // A distribution's own way to a newer kernel, whose page is behind the "?".
+    let debian = "ID=debian\nVERSION_ID=\"13\"\n";
+    let way = runtime::newer_kernel(debian).unwrap();
+    let c = of(&format!("{kernel}. {way}"));
+    assert_eq!(
+        c.said,
+        "This computer has Linux 6.8, and VMs need 7.2 or later. Debian 13 has a newer kernel in its \
+         backports: add them to apt's sources, then run this, and restart."
+    );
+    assert!(
+        c.run[0].starts_with("sudo apt install -t trixie-backports"),
+        "{:?}",
+        c.run
+    );
+    assert!(
+        c.more.starts_with("https://backports.debian.org/"),
+        "{}",
+        c.more
+    );
+
+    // One command that mends two of them stands there once.
+    let both = samples::checks(Os::Linux, &[&kvm, &closed]);
+    assert_eq!(both.len(), 1, "{both:?}");
+    assert_eq!(both[0].what, "Virtualization");
 
     // What fails comes first, and no line has a name of reims-ctl's own.
     let gone = "FAIL vulkan: no GPU found: install your GPU's Vulkan driver";
     let all = samples::checks(Os::Linux, &samples::doctor(&[gone]));
     assert_eq!(
-        all[0].detail,
+        all[0].said,
         "No GPU was found. Install your GPU's Vulkan driver."
     );
     assert!(all[1..].iter().all(|c| c.ok));
@@ -423,9 +625,11 @@ fn what_doctor_finds_is_said_in_a_persons_words() {
         "arm64",
     ];
     for c in fine.iter().chain(&samples::checks(Os::Linux, &lines)) {
-        let text = format!("{} {}", c.what, c.detail);
+        let text = format!("{} {} {}", c.what, c.said, c.more);
         assert!(!inner.iter().any(|i| text.contains(i)), "{text}");
-        assert!(c.detail.ends_with('.'), "{text}");
+        assert!(c.said.ends_with('.') != c.ok, "{text}");
+        assert!(c.more.split_whitespace().count() <= MOST, "{text}");
+        assert!(!c.run.iter().any(|r| text.contains(r.as_str())), "{text}");
     }
 }
 
@@ -497,12 +701,12 @@ fn a_vm_without_a_name_is_not_refused_for_it() {
     };
     let mut form = *form;
     form.set_text("name", "");
-    form.set_text("cpus", "many");
+    form.set_text("cores", "many");
     told(&mut desk, Event::Ask(Ask::Submit(form)));
     let Some(Dialog::Form { form, error, .. }) = desk.board().dialog else {
         panic!("no form");
     };
-    assert!(error.is_some_and(|e| e.starts_with("CPU cores: a number")));
+    assert!(error.is_some_and(|e| e.starts_with("CPU cores: Give a number")));
     assert_eq!(form.text("name"), "");
 }
 
@@ -543,7 +747,8 @@ fn a_vm_shutting_down_says_how_long_there_is_to_save() {
     assert!(desk.stopping.is_empty());
 }
 
-/// A VM's start under way is told from other work of it, until it ends.
+/// A VM's start under way is told from other work of it, until it ends, and has no word of how its
+/// last run ended.
 #[test]
 fn a_vm_that_starts_says_so() {
     let env = Env::new("desktop-starting");
@@ -552,6 +757,10 @@ fn a_vm_that_starts_says_so() {
     let mut vm = super::super::tests::vm_row("tahoe").vm.unwrap();
     vm.dir = dir.clone();
     vm.save().unwrap();
+    std::fs::create_dir_all(vm.qemu_log().parent().unwrap()).unwrap();
+    let killed = "reims-ctl 0.1.0 started tahoe at now\nexec qemu \\\n  -trace \
+                  qemu_system_shutdown_request\n----\n";
+    std::fs::write(vm.qemu_log(), killed).unwrap();
     let mut reg = Registry::default();
     reg.add("tahoe", &dir).unwrap();
     reg.save().unwrap();
@@ -561,15 +770,22 @@ fn a_vm_that_starts_says_so() {
         let card = &desk.board().vms[0];
         (card.look, card.starting)
     };
+    let again = |desk: &Desk| {
+        let problems = desk.board().vms.remove(0).more.unwrap().problems;
+        (problems.iter()).any(|p| p.said.contains("Start it again"))
+    };
     (desk.app.activity).insert("tahoe".into(), "taking a snapshot".into());
     told(&mut desk, start());
     assert_eq!(card(&desk), (Look::Busy, false), "it has other work");
+    assert!(again(&desk), "its last run was killed");
     desk.app.activity.clear();
     told(&mut desk, start());
     assert_eq!(card(&desk), (Look::Busy, true));
+    assert!(!again(&desk), "it starts again");
     let ended = Msg::Done("tahoe".into(), 1, Err("no disk".into()));
     told(&mut desk, Event::Msg(ended));
     assert_eq!(card(&desk), (Look::Stopped, false));
+    assert!(again(&desk));
 }
 
 /// A device goes by what it is, not by its place in a list that is read again meanwhile.
@@ -701,7 +917,7 @@ fn a_macs_missing_packages_are_installed_from_the_window() {
     told(&mut desk, Event::Checks(checks::checks_of(mac(), &here)));
     told(&mut desk, Event::Ask(Ask::Focus(false)));
     told(&mut desk, Event::Ask(Ask::Focus(true)));
-    assert!(desk.checks.is_some(), "nothing was begun");
+    assert!(!desk.checking, "nothing was begun");
     told(&mut desk, Event::Ask(Ask::Mend));
     let said = desk.board().status.unwrap().0;
     assert!(
@@ -711,12 +927,13 @@ fn a_macs_missing_packages_are_installed_from_the_window() {
     for lines in [&here[..], &["ok   qemu: 11.1".to_string()]] {
         told(&mut desk, Event::Ask(Ask::Focus(false)));
         told(&mut desk, Event::Ask(Ask::Focus(true)));
-        assert!(desk.checks.is_none(), "it is checked again");
+        assert!(desk.checking, "it is checked again");
+        assert!(desk.checks.is_some(), "what was found stands meanwhile");
         told(&mut desk, Event::Checks(checks::checks_of(mac(), lines)));
     }
     told(&mut desk, Event::Ask(Ask::Focus(false)));
     told(&mut desk, Event::Ask(Ask::Focus(true)));
-    assert!(desk.checks.is_some(), "nothing is missing any more");
+    assert!(!desk.checking, "nothing is missing any more");
     assert_eq!(desk.board().status, None, "no command runs any more");
 }
 
@@ -734,10 +951,7 @@ fn old_services_are_updated_from_the_window() {
         put_off: false,
         busy: false,
     };
-    assert_eq!(
-        old.said,
-        "this computer's Bluetooth sharing service is out of date"
-    );
+    assert_eq!(old.said, "Bluetooth sharing service is out of date");
     let found = || Event::Services(Some(old.clone()));
     assert_eq!(desk.board().services, None);
     told(&mut desk, found());
@@ -860,7 +1074,10 @@ fn a_vm_without_audio_is_told_in_the_window_s_words() {
     let row = &mut desk.app.rows[0];
     let config = &mut row.vm.as_mut().unwrap().config;
     config.audio.hear(None);
-    row.problems = Some(config.incompatibilities());
+    let mut problems = config.incompatibilities();
+    // A PC without a microphone is no fault of the VM's.
+    problems.push(crate::qemu::NO_MICROPHONE.into());
+    row.problems = Some(problems);
     let board = desk.board();
     let more = board.vms[0].more.as_ref().unwrap();
     assert_eq!(
@@ -912,17 +1129,47 @@ fn the_window_turns_audio_on() {
     }
 }
 
-/// The window's choice to show every option, changed over and over faster than a disk takes it,
-/// is kept as it was last made.
+/// The window's choices, changed over and over faster than a disk takes them, are kept as they were
+/// last made.
 #[test]
-fn the_last_choice_of_every_option_is_kept() {
-    let _env = Env::new("desktop-every-option");
-    assert!(!every_option());
+fn the_last_choices_are_kept() {
+    let _env = Env::new("desktop-choices");
+    assert_eq!(choices(), Choices::default());
     for last in [true, false, true] {
-        let writes: Vec<_> = (0..20)
-            .map(|n| remember_every_option(last ^ (n % 2 == 0)))
-            .collect();
+        let of = |every_option| Choices {
+            every_option,
+            silent: vec!["tahoe".into()],
+        };
+        let writes: Vec<_> = (0..20).map(|n| remember(of(last ^ (n % 2 == 0)))).collect();
         writes.into_iter().for_each(|w| w.join().unwrap());
-        assert_eq!(every_option(), last);
+        assert_eq!(choices(), of(last));
     }
+}
+
+/// The question of a snapshot's name goes back to the list it was asked over.
+#[test]
+fn a_snapshots_name_not_given_goes_back_to_the_list() {
+    let env = Env::new("desktop-snapshot-name");
+    let dir = env.root.join("vms/tahoe");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut vm = super::super::tests::vm_row("tahoe").vm.unwrap();
+    vm.dir = dir.clone();
+    vm.save().unwrap();
+    let mut reg = Registry::default();
+    reg.add("tahoe", &dir).unwrap();
+    reg.save().unwrap();
+    let (mut desk, _rx) = session(linux());
+    let list = |desk: &Desk| matches!(desk.board().dialog, Some(Dialog::Snapshots { .. }));
+    told(
+        &mut desk,
+        Event::Ask(Ask::Vm("tahoe".into(), VmCommand::Snapshots)),
+    );
+    assert!(list(&desk), "{:?}", desk.board().dialog);
+    told(&mut desk, Event::Ask(Ask::TakeSnapshot));
+    let form = desk.board().dialog;
+    assert!(matches!(form, Some(Dialog::Form { .. })), "{form:?}");
+    told(&mut desk, Event::Ask(Ask::Close));
+    assert!(list(&desk));
+    told(&mut desk, Event::Ask(Ask::Close));
+    assert_eq!(desk.board().dialog, None);
 }

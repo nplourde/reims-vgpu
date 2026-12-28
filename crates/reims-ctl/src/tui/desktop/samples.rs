@@ -1,6 +1,6 @@
 //! Boards of a computer that is not this one, for the desktop interface's tests and pictures: an
-//! x86-64 Linux computer with a VM that takes its first install, whose files do not exist. Their
-//! forms are the ones the interface opens.
+//! x86-64 Linux computer of 8 cores of two threads each and 64 GB with a VM that takes its first install, whose files
+//! do not exist. Their forms are the ones the interface opens.
 
 use super::*;
 
@@ -19,13 +19,17 @@ const GUEST: &str = r#"
 "#;
 
 pub(super) fn desk() -> Desk {
+    let cores = crate::create::HostCores {
+        performance: 8,
+        efficiency: 0,
+    };
+    crate::create::on_a_host_of(cores, 16, 64 << 10);
     let host = Host {
         os: Os::Linux,
         arch: crate::host::Arch::X86_64,
     };
     let (tx, _) = channel();
     let mut app = App::with(host);
-    app.qemu = Some("QEMU 11.2.0".into());
     app.gpus = Some(Vec::new());
     app.ipsw_catalog = Some(Ok(Vec::new()));
     let macos = |name: &str, slug: &str| reims_util::Version {
@@ -77,6 +81,20 @@ pub fn create(kind: &'static str) -> Board {
         desk.app.open_create_form(*p);
     }
     desk.board()
+}
+
+/// The list of the VM's snapshots, which has none yet, and the question of the first one's name.
+pub fn snapshots() -> [Board; 2] {
+    let mut desk = desk();
+    let (vm, items) = ("tahoe".to_string(), Vec::new());
+    desk.app.overlay = Some(Overlay::Snapshots {
+        vm: vm.clone(),
+        items: items.clone(),
+        choice: 0,
+    });
+    let list = desk.board();
+    (desk.app).snapshots_key(KeyCode::Char('t').into(), vm, items, 0);
+    [list, desk.board()]
 }
 
 /// The VM's settings.

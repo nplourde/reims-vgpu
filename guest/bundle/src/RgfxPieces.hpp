@@ -122,19 +122,33 @@ public:
 	struct Now {
 		uint64_t thread = 0;
 		uint64_t wall = 0;
-		uint64_t ran = 0; // its CPU time
+		uint64_t ran = 0; // its CPU time, to the microsecond
 	};
-	/// The calling thread's.
+	/// The calling thread's. Its CPU time comes from thread_info, a Mach call, and not from
+	/// CLOCK_THREAD_CPUTIME_ID: that clock's system call, thread_selfusage, is not on the list of
+	/// macOS 11's WebContent sandbox, which kills the process at it, so no web page was drawn, nor
+	/// on 13's and later ones' or the GPU process's, where it fails (RgfxFiles.hpp). thread_info is
+	/// on each list of Mach calls those profiles have, and costs 0.46 us a call where the clock
+	/// costs 0.10 (measured: macOS 27.0.1, an M3 Max), twice a command buffer. Where it is refused
+	/// all the same, the thread counts as never asleep, and its queue sends no pieces.
 	static Now now();
 	/// The clock of Now's `wall`.
 	static uint64_t wall();
+	/// The clock of Now's `ran`, for a thread whose `wall` reads `at`.
+	static uint64_t ran(uint64_t at);
 
 	/// A buffer's commit is about to return on `at.thread`.
 	void committed(const Now &at);
 	/// The host finished a buffer, taken at `wall`.
 	void completes(uint64_t wall);
-	/// A buffer is about to be made on `at.thread`: whether it sends pieces.
-	bool makes(const Now &at);
+	/// A buffer is about to be made on `thread`, whose clock reads `wall`: whether it sends pieces.
+	/// `ran` answers the thread's CPU time as `wall` reads, and is called, with no lock held, only
+	/// where the thread may have waited: a buffer finished since its commit returned kWaitNs or
+	/// more ago. Few makes are that (a renderer goes on encoding at once), so most of a frame's
+	/// buffers cost one thread_info and not two.
+	bool makes(uint64_t thread, uint64_t wall, uint64_t (*ran)(uint64_t wall));
+	/// The calling thread makes it now.
+	bool makes();
 
 private:
 	std::mutex m_lock;

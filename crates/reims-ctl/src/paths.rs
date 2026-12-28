@@ -24,6 +24,7 @@
 //! in Windows' own form, `\` between their parts: those reims-ctl makes, those a variable above
 //! or the user gives it ([`native`]), and those it prints with the home as `~` ([`tilde`]).
 
+use reims_restore::sys::steps;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -90,6 +91,10 @@ pub fn apps_dir() -> PathBuf {
     }
     if cfg!(target_os = "macos") {
         return home().join("Applications");
+    }
+    #[cfg(windows)]
+    if let Some(dir) = crate::os::programs_dir() {
+        return dir;
     }
     let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
     let roaming = roaming.unwrap_or_else(|| home().join(r"AppData\Roaming"));
@@ -177,11 +182,20 @@ pub fn short_runtime_dir() -> PathBuf {
     std::env::temp_dir().join("reims-ctl")
 }
 
-/// Where a bug report's zip and a screenshot go: `$XDG_DOWNLOAD_DIR`, else `~/Downloads`, else the
-/// home.
+/// Where a bug report's zip and a screenshot go: `$XDG_DOWNLOAD_DIR`, else the folder that Windows
+/// has for downloads, which a person can move, or a Linux desktop's own settings name, in the
+/// person's language, else `~/Downloads`, else the home. A folder that is not there is passed over.
 pub fn downloads_dir() -> PathBuf {
     if let Some(v) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|v| Path::new(v).is_absolute()) {
         return native(PathBuf::from(v));
+    }
+    #[cfg(windows)]
+    let named = crate::os::downloads_dir();
+    #[cfg(target_os = "linux")]
+    let named = user_dir("XDG_DOWNLOAD_DIR");
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(dir) = named.filter(|d| d.is_dir()) {
+        return dir;
     }
     let d = home().join("Downloads");
     if d.is_dir() { d } else { home() }
@@ -197,10 +211,7 @@ pub fn desktop_dir() -> PathBuf {
     #[cfg(windows)]
     let named = crate::os::desktop_dir();
     #[cfg(target_os = "linux")]
-    let named = {
-        let dirs = xdg("XDG_CONFIG_HOME", &[".config"]).join("user-dirs.dirs");
-        named_desktop(&std::fs::read_to_string(dirs).unwrap_or_default(), &home())
-    };
+    let named = user_dir("XDG_DESKTOP_DIR");
     #[cfg(any(target_os = "linux", windows))]
     if let Some(dir) = named {
         return dir;
@@ -208,12 +219,23 @@ pub fn desktop_dir() -> PathBuf {
     home().join("Desktop")
 }
 
-/// The desktop that `dirs` names, the settings xdg-user-dirs keeps for the home `home`: a line
-/// `XDG_DESKTOP_DIR="$HOME/Bureau"`, or with an absolute path. None where it names none, or the
-/// home itself, by which it says that there is none.
+/// The folder that the person's xdg-user-dirs settings name as `var` ([`named_dir`]).
+#[cfg(target_os = "linux")]
+fn user_dir(var: &str) -> Option<PathBuf> {
+    let dirs = xdg("XDG_CONFIG_HOME", &[".config"]).join("user-dirs.dirs");
+    named_dir(
+        &std::fs::read_to_string(dirs).unwrap_or_default(),
+        var,
+        &home(),
+    )
+}
+
+/// The folder that `dirs` names as `var`, the settings xdg-user-dirs keeps for the home `home`: a
+/// line `XDG_DESKTOP_DIR="$HOME/Bureau"`, or with an absolute path. None where it names none, or
+/// the home itself, by which it says that there is none.
 #[cfg(any(target_os = "linux", all(test, unix)))]
-fn named_desktop(dirs: &str, home: &Path) -> Option<PathBuf> {
-    let set = |l: &str| Some(l.trim().strip_prefix("XDG_DESKTOP_DIR=")?.to_string());
+fn named_dir(dirs: &str, var: &str, home: &Path) -> Option<PathBuf> {
+    let set = |l: &str| Some(l.trim().strip_prefix(var)?.strip_prefix('=')?.to_string());
     let value = dirs.lines().rev().find_map(set)?;
     let value = value.trim().trim_matches('"').replace('\\', "");
     let dir = match value.strip_prefix("$HOME") {
@@ -239,6 +261,15 @@ pub fn expand(p: &str) -> PathBuf {
     })
 }
 
+/// `p`, a path of the command line's, expanded where it starts at the home ([`expand`]), and
+/// exactly as given where it does not.
+pub fn from_home(p: PathBuf) -> PathBuf {
+    match p.to_str() {
+        Some(s) if p.starts_with("~") => expand(s),
+        _ => p,
+    }
+}
+
 /// `p` made absolute against the current directory, `~` expanded, without resolving links.
 pub fn absolute(p: &str) -> PathBuf {
     let e = expand(p);
@@ -254,6 +285,12 @@ pub fn real(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Whether `a` and `b` are one directory: by their paths alone where either is not there, as two
+/// on a drive that is not plugged in.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || steps::canonicalize(a).is_ok_and(|a| steps::canonicalize(b).is_ok_and(|b| a == b))
+}
+
 /// The file name of `p`, for display; empty where it has none.
 pub fn file_name(p: &Path) -> String {
     p.file_name()
@@ -261,10 +298,26 @@ pub fn file_name(p: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// `p`, a path as Windows names it once it is resolved ([`real`]), as people know it: `C:\vms\a`
+/// for `\\?\C:\vms\a`, and `\\nas\vms` for `\\?\UNC\nas\vms`. None for any other.
+#[cfg(any(windows, test))]
+fn usual(p: &str) -> Option<String> {
+    let rest = p.strip_prefix(r"\\?\")?;
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{share}"));
+    }
+    let drive = matches!(rest.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic());
+    drive.then(|| rest.to_owned())
+}
+
 /// `p` with the home shown as `~`, for display, in the host's own form ([`native`]): `~/a/b`, and
-/// on Windows `~\a\b`.
+/// on Windows `~\a\b`, without the `\\?\` of a path it resolved (`usual`).
 pub fn tilde(p: &Path) -> String {
     let h = home();
+    #[cfg(windows)]
+    let named = p.to_str().and_then(usual).map(PathBuf::from);
+    #[cfg(windows)]
+    let p = named.as_deref().unwrap_or(p);
     match p.strip_prefix(&h) {
         Ok(rest) if !h.as_os_str().is_empty() && h != Path::new("/") => {
             if rest.as_os_str().is_empty() {
@@ -284,6 +337,16 @@ pub fn tilde(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_home_changes_no_other_path() {
+        assert_eq!(from_home("~/vms/a".into()), home().join("vms/a"));
+        assert_eq!(from_home("~".into()), home());
+        for other in ["a", " a ", "./~/a", "/a/~/b", "~user/x", "C:/vms/a"] {
+            let same = from_home(other.into());
+            assert_eq!(same.as_os_str(), other);
+        }
+    }
 
     #[test]
     fn expand_takes_the_tilde_only_at_the_start() {
@@ -338,11 +401,28 @@ mod tests {
 
     use std::path::MAIN_SEPARATOR_STR as SEP;
 
+    /// A path that Windows resolved is shown as people know it.
+    #[test]
+    fn a_resolved_path_is_shown_as_people_know_it() {
+        let shown = |p: &str| usual(p);
+        assert_eq!(shown(r"\\?\C:\vms\a").as_deref(), Some(r"C:\vms\a"));
+        assert_eq!(shown(r"\\?\UNC\nas\vms").as_deref(), Some(r"\\nas\vms"));
+        for other in [r"C:\vms\a", r"\\nas\vms", r"\\?\Volume{1}\a", "/vms/a", "a"] {
+            assert_eq!(shown(other), None, "{other}");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(tilde(Path::new(r"\\?\C:\vms\a")), r"C:\vms\a");
+            let resolved = format!(r"\\?\{}\vms", home().display());
+            assert_eq!(tilde(Path::new(&resolved)), r"~\vms");
+        }
+    }
+
     /// The desktop is the one the person's settings name, in their language.
     #[cfg(unix)]
     #[test]
     fn the_desktop_is_the_one_the_settings_name() {
-        let of = |dirs: &str| named_desktop(dirs, Path::new("/home/me"));
+        let of = |dirs: &str| named_dir(dirs, "XDG_DESKTOP_DIR", Path::new("/home/me"));
         let at = |p: &str| Some(PathBuf::from(p));
         assert_eq!(
             of("# a comment\nXDG_DESKTOP_DIR=\"$HOME/Schreibtisch\"\nXDG_MUSIC_DIR=\"$HOME/M\"\n"),
@@ -352,6 +432,27 @@ mod tests {
         for none in ["", "XDG_DESKTOP_DIR=\"$HOME/\"\n", "XDG_DESKTOP_DIR=x\n"] {
             assert_eq!(of(none), None, "{none}");
         }
+    }
+
+    /// Downloads go to the folder the person's settings name, in their language, where it is there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn downloads_go_where_the_settings_name() {
+        let env = crate::testenv::Env::new("named-downloads");
+        let folder = env.root.join("T\u{e9}l\u{e9}chargements");
+        let settings = format!(
+            "XDG_DESKTOP_DIR=\"$HOME/Bureau\"\nXDG_DOWNLOAD_DIR=\"{}\"\n",
+            folder.display()
+        );
+        std::fs::write(env.root.join("user-dirs.dirs"), settings).unwrap();
+        env.set("XDG_CONFIG_HOME", &env.root);
+        env.set("XDG_DOWNLOAD_DIR", "");
+        assert_ne!(downloads_dir(), folder);
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(downloads_dir(), folder);
+        // The variable goes before the settings.
+        env.set("XDG_DOWNLOAD_DIR", &env.root);
+        assert_eq!(downloads_dir(), env.root);
     }
 
     /// On Windows, the paths reims-ctl makes and prints have `\` alone between their parts:

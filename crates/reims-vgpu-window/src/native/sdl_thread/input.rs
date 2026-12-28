@@ -33,6 +33,11 @@
 //!   guest gets them as one gesture, with its beginning and its end, and coasts on from the speed
 //!   they lifted at ([`Swipe`]), which either leaves to its client. A key or a button down cancels
 //!   a gesture under way and ends the coast; the pointer leaving the window ends it with none.
+//!   Such a scroll doesn't go to the guest's trackpad ([`crate::PointerMotion::touched`]), though a
+//!   sideways one could then go back in a browser: there macOS sets its speed, and a slow swipe
+//!   would scroll half as far. 30 mm in 1.5 s scrolls 170 points on the guest's trackpad (measured,
+//!   26.7.2), and 350 this way at any speed (worked out from libinput's scale). Only a pinch, which
+//!   nothing else carries, goes to the trackpad (`Input::pinch_begins`).
 //! - **Keys** by position ([`super::keymap`]), one down and one up each: the host's repeats are
 //!   dropped, since the guest repeats a held key itself. With no menu of the host's to drive,
 //!   every key goes to the guest while the window has the keyboard, and the window holds the
@@ -95,11 +100,14 @@ use crate::config::{
     PointerBeyond, PointerMotion, ScrollEvent, ScrollPhase,
 };
 use crate::geometry;
+#[cfg(any(target_os = "windows", test))]
+use crate::grab::ProgramKey;
 use crate::grab::{self, Grab};
 use crate::input::Guest;
 pub(crate) use crate::input::{At, ToHost};
 use crate::keys::{CAPS_LOCK, KeyEvent, Modifiers, USAGE_CAPS_LOCK};
 use crate::scroll::POINTS_PER_LINE;
+use crate::touch::{self, Touchpad};
 
 /// What the window does after an event.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -219,8 +227,26 @@ pub(crate) struct Input {
     precise_at: Option<u64>,
     /// The touchpad's gesture under way in the guest.
     swipe: Option<Swipe>,
+    /// The gesture on the host's touchpad whose fingers are on the guest's trackpad
+    /// ([`Self::gesture_begins`]).
+    #[cfg(any(target_os = "windows", test))]
+    touches: Option<touch::Gesture>,
+    /// A finger rests on the guest's trackpad for one that touched the host's ([`Self::rests`]).
+    #[cfg(any(target_os = "windows", test))]
+    resting: bool,
+    /// The fingers of a pinch are on the guest's trackpad ([`Self::pinch_begins`]).
+    #[cfg(any(target_os = "linux", test))]
+    pinches: bool,
+    /// What the guest knows of a touchpad of the host's.
+    touchpad: Touchpad,
     /// A close's question is open over the window: nothing reaches the guest (the module doc).
     question: bool,
+    /// The ways a program made a key the window got since it gained the keyboard
+    /// ([`Self::program_key`]).
+    #[cfg(any(target_os = "windows", test))]
+    program_keys: Vec<ProgramKey>,
+    /// The host's own drag took the guest's over, and has the input ([`Self::drag_out_starts`]).
+    dragged_out: bool,
 }
 
 impl std::fmt::Debug for Input {
@@ -259,6 +285,21 @@ impl Input {
         self
     }
 
+    /// `self`, on a host with a touchpad where `on` ([`Self::found_touchpad`]).
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn with_touchpad(mut self, on: bool) -> Input {
+        if on {
+            self.found_touchpad();
+        }
+        self
+    }
+
+    /// The host has a touchpad: the guest is told as the pointer next moves over the window, and
+    /// makes its trackpad ([`PointerMotion::has_touchpad`]).
+    fn found_touchpad(&mut self) {
+        self.touchpad.found();
+    }
+
     /// Whether a drag has gone past the image's edge.
     #[cfg(test)]
     pub(crate) fn is_away(&self) -> bool {
@@ -272,27 +313,37 @@ impl Input {
     }
 
     /// Whether a drag of the guest's that may leave it is under way ([`Guest::drags`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub(crate) fn drags(&self) -> bool {
         self.guest.drags()
     }
 
     /// Whether the guest's pointer is at an edge of its desktop ([`Guest::at_outer_edge`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub(crate) fn at_outer_edge(&self, image: geometry::Rect, mode: (u16, u16)) -> bool {
         self.guest.at_outer_edge(image, mode)
     }
 
-    /// The host's own drag takes the guest's over ([`Guest::drag_out_starts`]).
-    #[cfg(target_os = "windows")]
+    /// The host's own drag takes the guest's over ([`Guest::drag_out_starts`]): nothing the person
+    /// does reaches the guest until it ended, so that the pointer stays where the drag left it, and
+    /// the button down until the guest has ended its own by Escape.
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     pub(crate) fn drag_out_starts(&mut self) {
+        self.lift_fingers();
         self.guest.drag_out_starts();
+        self.dragged_out = true;
     }
 
     /// The host's own drag took the guest's over and ended ([`Guest::drag_out_ended`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     pub(crate) fn drag_out_ended(&mut self) {
+        self.dragged_out = false;
         self.guest.drag_out_ended();
+    }
+
+    /// Whether the input is not the guest's: a close's question's, or the host's own drag's.
+    fn is_elsewhere(&self) -> bool {
+        self.question || self.dragged_out
     }
 
     /// Whether the locked pointer drives the guest's own mouse.
@@ -339,7 +390,8 @@ impl Input {
     /// The pointer moved ([`Guest::moved`]). A place SDL reports while the pointer is locked is
     /// SDL's own (the lock's warp): the pointer's moves are [`Self::moved_by`]'s.
     pub(crate) fn moved(&mut self, at: &At) {
-        if !self.question {
+        self.touchpad.tell(self.guest.motion.as_deref());
+        if !self.is_elsewhere() {
             self.guest.moved(at, self.focused);
         }
     }
@@ -349,7 +401,7 @@ impl Input {
     /// points, on, coming back where it lands on the window's display, away from the edge, or
     /// driving the guest's mouse from where it is once the guest hides its cursor.
     pub(crate) fn moved_by(&mut self, by: (f64, f64), at: &At) {
-        if self.question {
+        if self.is_elsewhere() {
             return;
         }
         if self.guest.game.is_on() {
@@ -361,7 +413,7 @@ impl Input {
 
     /// Button `bit` went down ([`Guest::button_down`]).
     pub(crate) fn button_down(&mut self, bit: u32, at: &At) {
-        if self.question {
+        if self.is_elsewhere() {
             return;
         }
         self.end_glide();
@@ -370,7 +422,7 @@ impl Input {
 
     /// Button `bit` went up ([`Guest::button_up`]).
     pub(crate) fn button_up(&mut self, bit: u32, at: &At) {
-        if !self.question {
+        if !self.is_elsewhere() {
             self.guest.button_up(bit, at);
         }
     }
@@ -394,8 +446,11 @@ impl Input {
 
     /// The wheel turned (the module doc).
     pub(crate) fn wheel(&mut self, mut wheel: Wheel, at: &At) {
-        if self.question {
+        if self.is_elsewhere() {
             return;
+        }
+        if wheel.fingers {
+            self.found_touchpad();
         }
         let (Some(point), Some(_)) = (at.point, at.mode()) else {
             return;
@@ -477,6 +532,135 @@ impl Input {
         }
     }
 
+    /// A gesture of two fingers or more begins on the host's touchpad with the pointer at `at`:
+    /// whether the window takes it for the guest's trackpad. It does over the image, where the
+    /// guest has one; the wheel's events of a gesture it leaves come as they would without it. It
+    /// leaves one on a touchpad the guest has not heard of, plugged in since the window opened: the
+    /// guest makes its trackpad only then.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn gesture_begins(&mut self, at: &At) -> bool {
+        self.lift_fingers();
+        self.rests(false);
+        let known = self.touchpad == Touchpad::Told;
+        self.found_touchpad();
+        let takes =
+            known && !self.guest.is_locked() && at.over_image().is_some() && self.takes_touches();
+        if takes {
+            self.end_swipe(None);
+            self.moved(at);
+            self.touches = Some(Default::default());
+        }
+        takes
+    }
+
+    /// Whether the guest has a trackpad and the input is the guest's.
+    fn takes_touches(&self) -> bool {
+        let motion = self.guest.motion.as_ref();
+        !self.is_elsewhere() && motion.is_some_and(|motion| motion.takes_touches())
+    }
+
+    /// Whether the guest gets the touchpad's gestures the host's own shell acts on, of three fingers
+    /// and four: as it gets the shell's keys, while the window has the keyboard and holds its grab
+    /// ([`Self::holds_keyboard`]).
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn takes_shell_gestures(&self) -> bool {
+        self.focused && self.holds_keyboard() && self.takes_touches()
+    }
+
+    /// Such a gesture begins, wherever the pointer is: whether the window takes it for
+    /// the guest's trackpad.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn shell_gesture_begins(&mut self) -> bool {
+        self.lift_fingers();
+        self.rests(false);
+        let takes = self.takes_shell_gestures();
+        if takes {
+            self.end_swipe(None);
+            self.touches = Some(Default::default());
+        }
+        takes
+    }
+
+    /// The fingers of the gesture the window took are at `fingers` on the host's touchpad, `pad`
+    /// wide and high in 1/100 mm, at `time_us`: the guest's trackpad has them, or none where they
+    /// lifted. Nothing where the window has ended the gesture itself. How long the guest coasts on,
+    /// in ms, where they lifted and it does ([`touch::Gesture::coast`]): a finger that touches the
+    /// host's touchpad meanwhile stops it ([`Self::rests`]).
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn fingers(
+        &mut self,
+        fingers: &[touch::Finger],
+        pad: (i32, i32),
+        time_us: u32,
+    ) -> Option<u32> {
+        let gesture = self.touches.as_mut()?;
+        let told = gesture.fingers(fingers, pad, time_us)?;
+        self.guest.motion.as_ref()?.touched(&told, time_us);
+        told.is_empty().then(|| gesture.coast(time_us)).flatten()
+    }
+
+    /// A finger touched the host's touchpad where the guest still coasts from a gesture
+    /// (`on`), or it is time to lift the finger that then rests on the guest's trackpad: the guest
+    /// stops, as at any finger's touch, and makes nothing else of it.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn rests(&mut self, on: bool) {
+        if on == self.resting || on && (self.touches_now() || self.is_elsewhere()) {
+            return;
+        }
+        self.resting = on;
+        if let Some(motion) = &self.guest.motion {
+            let finger = [touch::REST];
+            motion.touched(if on { &finger } else { &[] }, 0);
+        }
+    }
+
+    /// Whether the fingers of a gesture are on the guest's trackpad.
+    #[cfg(any(target_os = "windows", test))]
+    fn touches_now(&self) -> bool {
+        self.touches.as_ref().is_some_and(|gesture| gesture.is_on())
+    }
+
+    /// The gesture the window took ends here, whatever its fingers do on the host's touchpad after
+    /// it: they lift from the guest's trackpad.
+    pub(crate) fn lift_fingers(&mut self) {
+        let mut lifted = false;
+        #[cfg(any(target_os = "windows", test))]
+        if let Some(mut gesture) = self.touches.take() {
+            lifted = gesture.end().is_some();
+        }
+        #[cfg(any(target_os = "linux", test))]
+        {
+            lifted |= std::mem::take(&mut self.pinches);
+        }
+        if let (true, Some(motion)) = (lifted, &self.guest.motion) {
+            motion.touched(&[], 0);
+        }
+    }
+
+    /// Two fingers begin to pinch on the host's touchpad, with the pointer at `at`: over
+    /// the image, where the guest has a trackpad, it gets two fingers of its own there, which
+    /// [`Self::pinched`] moves. Linux's window systems tell how far the fingers have come apart and
+    /// not where they are.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn pinch_begins(&mut self, at: &At, time_us: u32) {
+        self.lift_fingers();
+        self.found_touchpad();
+        self.moved(at);
+        if !self.guest.is_locked() && at.over_image().is_some() && self.takes_touches() {
+            self.end_swipe(None);
+            self.pinches = true;
+            self.pinched(1.0, time_us);
+        }
+    }
+
+    /// The pinching fingers are `scale` times as far apart at `time_us` as they began.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn pinched(&mut self, scale: f64, time_us: u32) {
+        if let (true, Some(motion)) = (self.pinches, &self.guest.motion) {
+            motion.touched(&touch::apart(scale), time_us);
+        }
+    }
+
     /// The touchpad's fingers lifted at `at`, in ns: the guest's gesture ends, and coasts on at the
     /// speed they had, which Linux's window systems leave to their client.
     #[cfg(any(target_os = "linux", test))]
@@ -523,12 +707,12 @@ impl Input {
 
     /// A key, `usage`, went down (`down`) or up; `repeat` for the host's repeat of a held key.
     pub(crate) fn key(&mut self, usage: u16, down: bool, repeat: bool) -> Reaction {
-        if !self.focused || self.question {
+        if !self.focused || self.is_elsewhere() {
             return Reaction::default();
         }
         if !down {
             if let Some(event) = self.guest.keys.key_up(usage) {
-                self.guest.out.push(ToHost::Key(event));
+                self.guest.send_keys([event]);
             }
             return Reaction::default();
         }
@@ -544,7 +728,7 @@ impl Input {
                 CAPS_LOCK.pressed();
             }
             self.end_glide();
-            self.guest.out.push(ToHost::Key(event));
+            self.guest.send_keys([event]);
         }
         if self.grab.release_chord(
             self.guest.keys.held_modifiers(),
@@ -566,12 +750,12 @@ impl Input {
     /// the guest's follows ([`CAPS_LOCK`]). Not while the guest has it held, as the host's changes
     /// at its press or at its up.
     pub(crate) fn host_caps_lock(&mut self, on: bool) {
-        if !self.focused || self.question || self.guest.keys.is_held(USAGE_CAPS_LOCK) {
+        if !self.focused || self.is_elsewhere() || self.guest.keys.is_held(USAGE_CAPS_LOCK) {
             return;
         }
         if CAPS_LOCK.follows(on) {
             let pressed = KeyEvent::caps_lock_pressed();
-            self.guest.out.extend(pressed.map(ToHost::Key));
+            self.guest.send_keys(pressed);
         }
     }
 
@@ -586,6 +770,8 @@ impl Input {
     /// ([`Grab::focus_gained`]), and the title names the chord where it does.
     pub(crate) fn focus_gained(&mut self) -> Reaction {
         self.focused = true;
+        #[cfg(any(target_os = "windows", test))]
+        self.program_keys.clear();
         let regrab = self.grab.focus_gained();
         Reaction {
             held_changed: regrab || self.holds_keyboard(),
@@ -598,6 +784,7 @@ impl Input {
     /// grab go with the keyboard.
     pub(crate) fn focus_lost(&mut self) -> Reaction {
         self.focused = false;
+        self.lift_fingers();
         self.guest.let_go();
         Reaction {
             held_changed: self.holds_keyboard(),
@@ -630,7 +817,20 @@ impl Input {
     /// window only once the loop ends, and then send nothing, as the keys are no longer held.
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn modal_loop_started(&mut self) {
+        self.lift_fingers();
         self.guest.lift();
+    }
+
+    /// A key came that a program made this way (on Windows, `super::super::windows`): whether the
+    /// window's line of it is due, once each way since the window gained the keyboard. The key
+    /// itself goes to the guest as any other.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn program_key(&mut self, key: ProgramKey) -> bool {
+        let due = self.focused && !self.program_keys.contains(&key);
+        if due {
+            self.program_keys.push(key);
+        }
+        due
     }
 
     /// The release chord: every key held is lifted, the compositor has its shortcuts until the
@@ -647,6 +847,7 @@ impl Input {
 
     /// The window is closing: every key and button held is lifted.
     pub(crate) fn closing(&mut self) {
+        self.lift_fingers();
         self.end_swipe(None);
         self.guest.let_go();
     }
@@ -992,6 +1193,23 @@ mod tests {
         assert_eq!(input.take(), vec![], "no keys without the keyboard");
     }
 
+    /// A key a program made is told once each way while the window has the keyboard, and again
+    /// after the window next gains it; a window without the keyboard tells none
+    #[test]
+    fn a_program_s_keys_are_told_once_each_time_the_window_gains_the_keyboard() {
+        let mut input = Input::new();
+        assert!(!input.program_key(ProgramKey::Posted), "no keyboard yet");
+        for _ in 0..2 {
+            input.focus_gained();
+            assert!(input.program_key(ProgramKey::Made));
+            assert!(!input.program_key(ProgramKey::Made));
+            assert!(input.program_key(ProgramKey::Posted));
+            assert!(!input.program_key(ProgramKey::Posted));
+            input.focus_lost();
+            assert!(!input.program_key(ProgramKey::Made), "the keyboard lost");
+        }
+    }
+
     /// A modal loop's start (on Windows: moving or sizing the window, its system menu) lifts every
     /// key and button held at once, the keyboard's grab kept; SDL's own ups of them, which reach
     /// the window only once the loop ends, send nothing then, and the input goes on
@@ -1074,6 +1292,28 @@ mod tests {
         );
         input.button_down(BUTTON_LEFT, &at((50.0, 25.0)));
         assert_eq!(input.take(), vec![pointer(100, 50, BUTTON_LEFT)]);
+    }
+
+    /// While the host drags files out of the guest nothing the person does reaches it: the pointer
+    /// stays where the drag left it, and the button goes up once, as the host's drag ended. The next
+    /// press reaches it
+    #[test]
+    fn a_drag_out_has_the_input_until_it_ended() {
+        let mut input = focused();
+        input.button_down(BUTTON_LEFT, &at((10.0, 10.0)));
+        input.take();
+        input.drag_out_starts();
+        let escape = [KeyEvent::down(0x29), KeyEvent::up(0x29)];
+        assert_eq!(input.take(), escape.map(ToHost::Key));
+        input.moved(&at((-30.0, 30.0)));
+        input.button_up(BUTTON_LEFT, &at((-30.0, 30.0)));
+        input.key(0x29, true, false);
+        input.key(0x29, false, false);
+        assert_eq!(input.take(), vec![]);
+        input.drag_out_ended();
+        assert_eq!(input.take(), vec![pointer(20, 20, 0)]);
+        input.button_down(BUTTON_LEFT, &at((30.0, 30.0)));
+        assert_eq!(input.take(), vec![pointer(60, 60, BUTTON_LEFT)]);
     }
 
     /// While a close's question is open nothing reaches the guest, and no key is held there during
@@ -1224,6 +1464,20 @@ mod tests {
         (mouse, Input::with_links(None, Some(motion)))
     }
 
+    /// [`scrolling`], the guest with a trackpad too.
+    fn with_a_trackpad() -> (Arc<Mouse>, Input) {
+        let mouse = Arc::new(Mouse::with_a_trackpad());
+        let motion = Arc::clone(&mouse) as Arc<dyn PointerMotion>;
+        (mouse, Input::with_links(None, Some(motion)))
+    }
+
+    /// [`with_a_trackpad`], on a host whose touchpad the guest has heard of.
+    fn with_a_touchpad() -> (Arc<Mouse>, Input) {
+        let (mouse, mut input) = with_a_trackpad();
+        input.touchpad = Touchpad::Told;
+        (mouse, input)
+    }
+
     /// A touchpad's fingers' scroll of `lines` up at `at_ms`.
     fn fingers(lines: f32, at_ms: u64) -> Wheel {
         Wheel {
@@ -1359,6 +1613,227 @@ mod tests {
         assert_eq!(mouse.take_scrolled(), [still]);
         input.fingers_lifted(95_000_000);
         assert_eq!(mouse.take_scrolled(), []);
+    }
+
+    /// A gesture on the host's touchpad over the image goes to the guest's trackpad, finger for
+    /// finger, once the guest has the pointer there, and to nothing else: a gesture elsewhere, one
+    /// while a game or a question has the input, and one for a guest with no trackpad stay with the
+    /// host's wheel
+    #[test]
+    fn a_gesture_over_the_image_is_the_guest_s_trackpad_s() {
+        let pad = (10_000, 6_000);
+        let two = |y| {
+            [1, 2].map(|id| touch::Finger {
+                id,
+                at: (3000 * id as i32, y),
+            })
+        };
+        let (mouse, mut input) = with_a_touchpad();
+        let over = at((10.0, 10.0));
+        assert!(!input.gesture_begins(&at((120.0, 10.0))), "off the image");
+        input.fingers(&two(3000), pad, 1);
+        assert_eq!((mouse.take_touched(), input.take()), (vec![], vec![]));
+        assert!(input.gesture_begins(&over));
+        assert_eq!(input.take(), vec![pointer(20, 20, 0)]);
+        input.fingers(&two(3000), pad, 8_000);
+        input.fingers(&two(2500), pad, 16_000);
+        input.fingers(&two(2500)[..1], pad, 24_000);
+        input.fingers(&[], pad, 32_000);
+        let told = mouse.take_touched();
+        let on: Vec<_> = told.iter().map(Vec::len).collect();
+        assert_eq!(on, [2, 2, 0]);
+        assert_eq!(told[1][0].y - told[0][0].y, 500, "up, as far");
+        assert_eq!(mouse.take_scrolled(), [], "and no scroll beside it");
+        input.question_opened();
+        assert!(!input.gesture_begins(&over));
+        input.question_answered();
+        assert!(input.gesture_begins(&over));
+        let (_, mut older) = scrolling();
+        older.touchpad = Touchpad::Told;
+        assert!(!older.gesture_begins(&over), "no trackpad");
+        let (plugged_in, mut later) = with_a_trackpad();
+        assert!(!later.gesture_begins(&over), "a touchpad plugged in late");
+        for _ in 0..2 {
+            later.moved(&over);
+        }
+        assert!(later.gesture_begins(&over), "once the guest heard of it");
+        assert!(plugged_in.take_touched().is_empty());
+        let mut none = Input::new();
+        assert!(!none.gesture_begins(&over));
+    }
+
+    /// A pinch over the image is two fingers on the guest's trackpad, as far apart as the host's have
+    /// come, and lifts as it ends or the window lets go; elsewhere, and for a guest with no trackpad,
+    /// it is nothing. The first scroll of a touchpad's fingers has the guest hear of the touchpad
+    #[test]
+    fn a_pinch_over_the_image_is_two_fingers_on_the_guest_s_trackpad() {
+        let told = |mouse: &Mouse| {
+            mouse
+                .told_touchpad
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let (mouse, mut input) = with_a_trackpad();
+        let over = at((10.0, 10.0));
+        input.moved(&over);
+        assert_eq!(told(&mouse), 0, "no touchpad known");
+        input.wheel(fingers(1.0, 0), &over);
+        input.moved(&over);
+        assert_eq!(told(&mouse), 2, "asked until the device is there");
+        input.pinch_begins(&at((120.0, 10.0)), 1);
+        input.pinched(2.0, 2);
+        input.lift_fingers();
+        assert!(mouse.take_touched().is_empty(), "off the image");
+        input.pinch_begins(&over, 1);
+        input.pinched(2.0, 2);
+        input.lift_fingers();
+        input.lift_fingers();
+        let apart: Vec<_> = mouse
+            .take_touched()
+            .iter()
+            .map(|on| on.last().map_or(0, |f| f.x - on[0].x))
+            .collect();
+        assert_eq!(apart, [4000, 8000, 0]);
+        input.pinch_begins(&over, 1);
+        input.closing();
+        assert_eq!(mouse.take_touched().last(), Some(&vec![]));
+        let (older_s, mut older) = scrolling();
+        older.pinch_begins(&over, 1);
+        older.pinched(2.0, 2);
+        assert!(older_s.take_touched().is_empty(), "no trackpad");
+    }
+
+    /// Over a guest with a trackpad whose scrolling is the host's tablet's (an arm64 one), each of
+    /// the touchpad's movements goes one way alone: a scroll to the tablet, a pinch and a gesture's
+    /// fingers to the trackpad
+    #[test]
+    fn no_movement_reaches_both_the_tablet_and_the_trackpad() {
+        let (mouse, mut input) = with_a_touchpad();
+        *mouse.scrolled.lock() = None;
+        let over = at((10.0, 10.0));
+        input.moved(&over);
+        input.take();
+        let scrolls = |input: &mut Input| {
+            let sent = input.take();
+            sent.iter()
+                .filter(|s| matches!(s, ToHost::Scroll(_)))
+                .count()
+        };
+        input.wheel(fingers(1.0, 0), &over);
+        input.wheel(fingers(1.0, 10), &over);
+        assert_eq!(scrolls(&mut input), 2);
+        input.fingers_lifted(20_000_000);
+        assert!(mouse.take_touched().is_empty(), "a scroll");
+        input.pinch_begins(&over, 1);
+        input.pinched(1.5, 2);
+        input.lift_fingers();
+        assert_eq!(scrolls(&mut input), 0, "a pinch");
+        assert_eq!(mouse.take_touched().last(), Some(&vec![]));
+    }
+
+    /// A gesture of the shell's goes to the guest's trackpad as the shell's keys go to the guest: while
+    /// the window has the keyboard, until the release chord, wherever the pointer is
+    #[test]
+    fn the_shell_s_gestures_follow_the_shell_s_keys() {
+        let (mouse, mut input) = with_a_trackpad();
+        assert!(!input.shell_gesture_begins(), "no keyboard yet");
+        input.focus_gained();
+        assert!(input.takes_shell_gestures() && input.shell_gesture_begins());
+        let three = [1, 2, 3].map(|id| touch::Finger {
+            id,
+            at: (2000 * id as i32, 3000),
+        });
+        input.fingers(&three, (10_000, 6_000), 8_000);
+        input.focus_lost();
+        let told = mouse.take_touched();
+        let on: Vec<_> = told.iter().map(Vec::len).collect();
+        assert_eq!(on, [3, 0], "lifted as the window loses the keyboard");
+        assert!(!input.takes_shell_gestures());
+        input.focus_gained();
+        for usage in [0xE0, 0xE2, 0xE3] {
+            input.key(usage, true, false);
+        }
+        assert!(!input.holds_keyboard() && !input.takes_shell_gestures());
+        let (_, mut older) = scrolling();
+        older.focus_gained();
+        assert!(!older.takes_shell_gestures(), "no trackpad");
+    }
+
+    /// A host's touchpad is told to the guest's device as the pointer moves, until the device is there
+    /// to hear it, and no more; a host with none says nothing
+    #[test]
+    fn the_guest_hears_once_of_the_host_s_touchpad() {
+        for (on, told) in [(true, 2), (false, 0)] {
+            let (mouse, input) = with_a_trackpad();
+            let mut input = input.with_touchpad(on);
+            for x in 0..5 {
+                input.moved(&at((f64::from(x), 10.0)));
+            }
+            let calls = mouse
+                .told_touchpad
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(calls, told);
+        }
+    }
+
+    /// A finger that touches the host's touchpad while the guest coasts rests on the guest's
+    /// trackpad, once, until its time is up or a gesture begins, which lifts it first; nothing rests
+    /// there beside a gesture's fingers, nor while a question has the input
+    #[test]
+    fn a_finger_stops_what_the_guest_coasts() {
+        let pad = (10_000, 6_000);
+        let two = |y| [1, 2].map(|id| touch::Finger { id, at: (3000, y) });
+        let over = at((10.0, 10.0));
+        let (mouse, mut input) = with_a_touchpad();
+        assert!(input.gesture_begins(&over));
+        for t in 0..20 {
+            let at = 8000 * t as u32;
+            assert_eq!(input.fingers(&two(100 * t), pad, at), None);
+        }
+        input.rests(true);
+        assert!(input.fingers(&[], pad, 160_000).is_some_and(|ms| ms > 500));
+        assert_eq!(input.fingers(&[], pad, 168_000), None, "once");
+        mouse.take_touched();
+        input.rests(true);
+        input.rests(true);
+        input.rests(false);
+        input.rests(false);
+        let rest = vec![touch::REST];
+        assert_eq!(mouse.take_touched(), [rest.clone(), vec![]]);
+        input.rests(true);
+        assert!(input.gesture_begins(&over));
+        assert_eq!(mouse.take_touched(), [rest, vec![]]);
+        input.question_opened();
+        input.rests(true);
+        assert!(mouse.take_touched().is_empty());
+    }
+
+    /// The window ends a gesture it took as a close's question opens, as the window closes and as a
+    /// modal loop starts: the fingers lift from the guest's trackpad at once, and what they do on the
+    /// host's touchpad until they lift there reaches it no more
+    #[test]
+    fn no_finger_stays_on_the_guest_s_trackpad() {
+        let pad = (10_000, 6_000);
+        let two = [1, 2].map(|id| touch::Finger {
+            id,
+            at: (3000, 3000),
+        });
+        let ends: [fn(&mut Input); 4] = [
+            Input::question_opened,
+            Input::closing,
+            Input::modal_loop_started,
+            Input::drag_out_starts,
+        ];
+        for end in ends {
+            let (mouse, mut input) = with_a_touchpad();
+            assert!(input.gesture_begins(&at((10.0, 10.0))));
+            input.fingers(&two, pad, 8_000);
+            mouse.take_touched();
+            end(&mut input);
+            assert_eq!(mouse.take_touched(), [vec![]]);
+            input.fingers(&two, pad, 16_000);
+            input.fingers(&[], pad, 24_000);
+            assert!(mouse.take_touched().is_empty());
+        }
     }
 
     /// A key or a button that goes down as the fingers lift at speed leaves nothing to coast,

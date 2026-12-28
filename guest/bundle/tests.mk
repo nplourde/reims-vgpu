@@ -5,7 +5,8 @@
 #   make test       build + run the checks: the serialiser check (x86_64, under
 #                   Rosetta), the AIR argument reader's check (x86_64, under Rosetta,
 #                   over .metallibs built from tests/air_arguments.metal,
-#                   tests/air_arguments_old.metal and tests/air_arguments_11.metal, the module
+#                   tests/air_arguments_old.metal, tests/air_arguments_11.metal and
+#                   tests/program_scope.metal, the module
 #                   of every function of the first, and the repo's committed metallibs), the
 #                   Metal-shell wrapper/routing check (x86_64, under Rosetta; the
 #                   device shell is not in its binary), and the device's base-class
@@ -50,6 +51,9 @@
 #                   what a command buffer that names a buffer the host refused answers, and its
 #                   event's waiter (tools/refused_probe.mm), build/refused_probe-x86_64; ARCH=arm64
 #                   likewise.
+#   make encoder-list
+#                   whether every session that asks for no GPU gets our hardware HEVC encoder
+#                   (tools/encoder_list.m), build/encoder_list-x86_64.
 #   make shtex-probe
 #                   a texture shared across processes, drawn in one and read in another
 #                   (tools/shtex_probe.m), build/shtex_probe-x86_64; ARCH=arm64 likewise.
@@ -66,7 +70,9 @@
 #                   pipelines' reflection the bundle builds against Metal's own,
 #                   build/pipeline_reflection_check-x86_64 (ARCH=arm64 likewise) over
 #                   build/oracle_reflection.metallib (its c_atomic_texture case over
-#                   build/oracle_reflection_31.metallib, c_width over oracle_reflection_24.metallib,
+#                   build/oracle_reflection_31.metallib, program_scope over program_scope.metallib,
+#                   annotations over annotations.metallib,
+#                   c_width over oracle_reflection_24.metallib,
 #                   and c_ab_depth over oracle_bundle_ds.metallib).
 
 # What each rule here is made again for.
@@ -228,6 +234,14 @@ $(eval $(call METALLIB,air_arguments_old,tests,macos-metal1.2,10.12))
 # air.address_space on a buffer argument (tests/air_arguments_11.metal).
 $(eval $(call METALLIB,air_arguments_11,tests,macos-metal2.3,11.0))
 
+# The same reader over functions that reach bindings their program names at its own scope, which
+# Metal takes from 3.2 on (tests/program_scope.metal), and the shell tests' writes of a surface so.
+$(eval $(call METALLIB,program_scope,tests,metal3.2,15.0))
+
+# The shell tests' functions of [[user_annotation]] (tests/annotations.metal), which Metal takes from
+# 4.0 on.
+$(eval $(call METALLIB,annotations,tests,metal4.0,26.0))
+
 # The repo's committed metallibs, which Apple's compiler built from our own sources: the reader
 # finds every function of them (tests/air_arguments_test.cpp).
 COMMITTED_METALLIBS = ../../tests/suite/fixtures/shaders:../../crates/reims-vgpu-vulkan/metallibs
@@ -268,6 +282,9 @@ $(MEMBERS_TESTBIN): tests/protocol_members_tests.mm $(MK)
 # objects lack, or answer otherwise than Metal's, fails here. It needs a Mac with a Metal device,
 # and runs no GPU work.
 
+# The stages of the mesh pipeline whose creates its case `refusals` has refused; never committed.
+$(eval $(call METALLIB,pipeline_refusals,tests,metal3.1,14.0))
+
 $(TOOLS_TESTBIN): $(CORE_OBJ_ARCH) tests/metal_tools_tests.mm $(HEADERS) $(TESTHEADERS) $(MK)
 	@mkdir -p $(@D)
 	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) -I tests $(CORE_OBJ_ARCH) \
@@ -303,7 +320,7 @@ $(VIDEO_DRIVER_TESTBIN): $(VIDEO_DRIVER_TESTOBJS) tests/video_driver_tests.cpp $
 TEST_LIBS = $(CI_KERNEL) $(AIR_REFLECTED) $(patsubst %,$(BUILD)/%.metallib,air_arguments \
 	air_arguments_old air_arguments_11 oracle_reflection oracle_overlap oracle_fnreflect \
 	stage_attributes predicated_arguments undecided_locations stitchable stitch_constants patch \
-	stage_in_oracle oracle_bundle_ds)
+	stage_in_oracle oracle_bundle_ds program_scope annotations pipeline_refusals)
 
 test: $(SER_TESTBIN) $(AIR_TESTBIN) $(SHELL_TESTBIN) $(TEST_LIBS) $(INHERIT_TESTBIN) \
 	$(MEMBERS_TESTBIN) $(TOOLS_TESTBIN) $(VIDEO_TESTBIN) $(VIDEO_H265_TESTBIN) $(VIDEO_DRIVER_TESTBIN) \
@@ -313,12 +330,15 @@ test: $(SER_TESTBIN) $(AIR_TESTBIN) $(SHELL_TESTBIN) $(TEST_LIBS) $(INHERIT_TEST
 	RGFX_AIR_ARGUMENTS=$(BUILD)/air_arguments.metallib RGFX_AIR_MODULE=$(AIR_MODULE) \
 		RGFX_AIR_ARGUMENTS_OLD=$(BUILD)/air_arguments_old.metallib \
 		RGFX_AIR_ARGUMENTS_11=$(BUILD)/air_arguments_11.metallib \
+		RGFX_PROGRAM_SCOPE=$(BUILD)/program_scope.metallib \
 		RGFX_ORACLE_REFLECTION=$(BUILD)/oracle_reflection.metallib \
 		RGFX_COMMITTED_METALLIBS=$(COMMITTED_METALLIBS) arch -$(ARCH) $(AIR_TESTBIN)
 	RGFX_CI_KERNEL=$(CI_KERNEL) RGFX_STITCHABLE=$(BUILD)/stitchable.metallib \
 		RGFX_STITCH_CONSTANTS=$(BUILD)/stitch_constants.metallib \
 		RGFX_AIR_ARGUMENTS=$(BUILD)/air_arguments.metallib \
 		RGFX_AIR_ARGUMENTS_11=$(BUILD)/air_arguments_11.metallib \
+		RGFX_PROGRAM_SCOPE=$(BUILD)/program_scope.metallib \
+		RGFX_ANNOTATIONS=$(BUILD)/annotations.metallib \
 		RGFX_LIBRARY_FILE=$(LIBRARY_FILE) RGFX_AIR_REFLECTED=$(AIR_REFLECTED) \
 		RGFX_ORACLE_REFLECTION=$(BUILD)/oracle_reflection.metallib \
 		RGFX_PATCH=$(BUILD)/patch.metallib RGFX_ORACLE_OVERLAP=$(BUILD)/oracle_overlap.metallib \
@@ -335,7 +355,8 @@ test: $(SER_TESTBIN) $(AIR_TESTBIN) $(SHELL_TESTBIN) $(TEST_LIBS) $(INHERIT_TEST
 	arch -$(ARCH) $(INHERIT_TESTBIN) $(BUNDLEBIN)
 	arch -$(ARCH) $(MEMBERS_TESTBIN) $(BUNDLEBIN) tests/protocol_members.txt \
 		tests/protocol_members_releases.txt src
-	arch -$(ARCH) $(TOOLS_TESTBIN) $(BUNDLEBIN) ../../tests/shaders
+	RGFX_PIPELINE_REFUSALS=$(BUILD)/pipeline_refusals.metallib \
+		arch -$(ARCH) $(TOOLS_TESTBIN) $(BUNDLEBIN) ../../tests/shaders
 	arch -$(ARCH) $(VIDEO_TESTBIN)
 	arch -$(ARCH) $(VIDEO_H265_TESTBIN)
 	arch -$(ARCH) $(VIDEO_DRIVER_TESTBIN)
@@ -393,6 +414,7 @@ $(eval $(call TOOL,icb-probe,tools/icb_probe.m,Foundation Metal IOSurface))
 $(eval $(call TOOL,encode-probe,tools/encode_probe.m,Foundation Metal))
 # Built for macOS 11, the oldest guest's.
 $(eval $(call TOOL,refused-probe,tools/refused_probe.mm,Foundation Metal,11.0))
+$(eval $(call TOOL,encoder-list,tools/encoder_list.m,Foundation CoreMedia CoreVideo VideoToolbox,11.0))
 
 # --- the shader and pipeline costs (tools/pipelines; pipelines.m says what each case measures) --
 # One binary for ARCH (x86_64, a guest's or an Intel Mac's; ARCH=arm64 for an Apple-silicon Mac),
@@ -451,7 +473,7 @@ PIPEREFLECTBIN = $(BUILD)/pipeline_reflection_check-$(ARCH)
 
 pipeline-reflection-check: $(PIPEREFLECTBIN) $(BUILD)/oracle_reflection.metallib \
 	$(BUILD)/oracle_reflection_31.metallib $(BUILD)/oracle_reflection_24.metallib \
-	$(ORACLE_BUNDLE_DS_LIB)
+	$(ORACLE_BUNDLE_DS_LIB) $(BUILD)/program_scope.metallib $(BUILD)/annotations.metallib
 
 $(PIPEREFLECTBIN): tools/pipeline_reflection_check.mm tools/oracle/oracle_walk.h src/RgfxPipelineReflection.mm \
 	src/RgfxAirArguments.cpp $(HEADERS) $(MK)

@@ -3,36 +3,48 @@
 //! pipeline state (`inheritPipelineState`) or each with the one the CPU set on it, and bind their
 //! own buffers or draw with the encoder's (`inheritBuffers`), which a kernel or a vertex function
 //! encodes on the GPU through the buffer's `gpuResourceID`, or the CPU through its commands
-//! ([`RtIndirectRenderCommand`]).
+//! ([`RtIndirectRenderCommand`]); or of dispatches, which are encoded the same two ways
+//! ([`RtIndirectComputeCommand`]) and run with a compute encoder's pipeline state and buffers or
+//! their own.
 //!
 //! - **Its make** (`newIndirectCommandBufferWithDescriptor:maxCommandCount:options:`, [`make`]) is
 //!   rt's, of the descriptor's command types, `inheritPipelineState`, `inheritBuffers`,
-//!   `supportDynamicAttributeStride` and vertex, fragment and kernel buffer bind counts, each count past 32 bits handed to rt as `u32::MAX`,
-//!   which rt refuses as past its own bound. The descriptor's other properties have no field of
+//!   `supportDynamicAttributeStride` and vertex, fragment and kernel buffer and kernel threadgroup
+//!   memory bind counts, each count past 32 bits handed to rt as `u32::MAX`, which rt refuses as
+//!   past its own bound of a buffer count. The descriptor's other properties have no field of
 //!   rt's: the commands draw with the executing encoder's other render states, whatever the
 //!   `inherit*` properties say, as rt documents an M4's commands do. The options are not read: rt keeps the
 //!   records in Private memory, which a commit writes the CPU's encodes into. Each of rt's refusals
 //!   answers nil, counted under its kind (`rt-refused-gap` for `Gap::IndirectCommandBuffers`, its
 //!   kind named in the boot diagnostics, `IndirectCommandBuffers-<kind>`, and in the first line of
 //!   each kind): `Extension` where rt runs no commands on the device at all, `CommandTypes` for no
-//!   type or a type past the four draws' (mesh draws, dispatches), its lines naming the
-//!   descriptor's types in hex (`command types 0x80`; `super::diag::TypedCause`),
+//!   type, a type past Metal's or dispatches beside draws, its lines naming the descriptor's types
+//!   in hex (`command types 0x21`; `super::diag::TypedCause`), `DrawsAndMeshDraws` for mesh draws
+//!   beside other draws, `MeshStages` for mesh draws on a device without the mesh stages,
 //!   `TessellationStages` for patch draws alone on a device whose executions do not run the
 //!   tessellation stages (a buffer of other draws too is refused at an execution of patches there),
-//!   `BindCount` past 31 vertex or fragment buffers, and `Capacity` for no commands or more than the
-//!   device runs in one execution. A descriptor of a resource index (`setResourceIndex:`) is unbuilt
-//!   ([`Unbuilt::Icb`]): nil, counted.
+//!   `BindCount` past 31 vertex, fragment or kernel buffers, and `Capacity` for more commands than the
+//!   device runs in one execution. A buffer of mesh draws alone is made, as every Mac measured makes
+//!   one, and stays without a draw: the guest's device makes no mesh pipeline state for one
+//!   (docs/accuracy-ledger.md). A buffer of no commands is made, as Metal makes one. A
+//!   descriptor of a resource index (`setResourceIndex:`) is unbuilt ([`Unbuilt::Icb`]): nil,
+//!   counted.
 //! - **Its memory.** Its records lie in a block the host took for them where a VM can be suspended
 //!   ([`length`]), so that a later process takes them again at their address, and in rt's own
 //!   elsewhere. A command's words name buffers by their addresses, and a slot no encode bound by
 //!   the address of the device's zeros, which the host has rt take again too.
-//! - **What no record holds** of a command rt keeps on the CPU: its own pipeline state, the
-//!   primitive type its draw names (with a strip's index type), its vertex buffers' strides and its
-//!   barrier. A save reads them with a copy of the records ([`kept`]), each state by the guest's id
+//! - **What no record holds** of a command rt keeps on the CPU: its own pipeline state, its
+//!   barrier and, beside the record's own word of it, the primitive type its draw names (with a
+//!   strip's index type). A save reads them, and its vertex buffers' strides, with a copy of the
+//!   records ([`kept`]), each state by the guest's id
 //!   it is tagged with (`super::fault`), and a load sets them again ([`keep_again`]) ahead of the
 //!   records' bytes, whose copy is of a command buffer committed after those calls and so replaces
 //!   what they wrote of the records. A command may hold a state its guest let go of, which nothing
-//!   makes again: that save is refused.
+//!   makes again: that save is refused. Of a dispatch it is the pipeline state, the buffers'
+//!   strides, the threadgroup memory lengths, the imageblock's size, the barrier and the dispatch
+//!   itself, of which rt keeps the threadgroup's size and whether its grid ends in a partial one. A
+//!   save is refused too where a kernel gave a command a threadgroup memory length it found as it
+//!   ran, which rt can't read back (`IndirectCommandBuffers-EncodedSizes`).
 //! - **Its answers.** `gpuResourceID` is rt's, the device address of the records' header: the
 //!   guest's argument encoder writes it into an argument buffer's `command_buffer` member, and a
 //!   shader's encodes reach the records through it. `size` is rt's, the command count asked;
@@ -42,9 +54,9 @@
 //!   leaves unset stays as the other set it. The CPU's encodes (`indirectRenderCommandAtIndex:`,
 //!   its commands' setters, draws and `reset`) and its reset of a range (`resetWithRange:`) are
 //!   rt's, which the next commit writes into the records ahead of every command buffer committed
-//!   after the call. A draw draws the primitive type its call names. A function encodes triangles
-//!   alone, so one that may write a buffer holding a command of another type is rt's gap
-//!   (`IndirectCommandBuffers-WrittenByFunction`). A draw that is refused leaves its command
+//!   after the call. A draw draws the primitive type its call names, the CPU's as a function's, but
+//!   a function's indexed draw of a strip, or of a type it finds as it runs, is the translator's
+//!   refusal of the function's state. A draw that is refused leaves its command
 //!   drawing nothing, not what it drew before. The rest of what is refused leaves the command as it
 //!   was: a buffer index past the descriptor's bind count, a value past 32 bits, a nil pipeline
 //!   state and one set on a command that inherits the encoder's are Metal's refusals; a pipeline
@@ -52,40 +64,67 @@
 //!   (`IndirectCommandBuffers-UnflaggedState`), and so is another state than the command has while
 //!   a command buffer that executes or copies it isn't committed yet
 //!   (`IndirectCommandBuffers-StateAfterExecution`), where Metal draws with the state the command
-//!   has as the GPU reaches it. `indirectComputeCommandAtIndex:` answers nil, Metal's refusal:
-//!   every buffer of rt's holds draws alone.
-//! - **Its executions and blits.** A render encoder's executions are rt's, of a range the CPU gives
-//!   and of one a buffer holds (`super::render`); a blit's reset, optimize and copy between buffers
+//!   has as the GPU reaches it. `indirectRenderCommandAtIndex:` of a buffer of dispatches and
+//!   `indirectComputeCommandAtIndex:` of one of draws answer nil, Metal's refusal.
+//! - **A dispatch's fields** are rt's too (`indirectComputeCommandAtIndex:`): its pipeline state,
+//!   buffers with or without a stride, threadgroup memory lengths, imageblock size, stage-in
+//!   region, barrier and grid. What an execution makes a pipeline for (all but the buffers, the
+//!   region and the counts) is the execution's as it was encoded: a change of it while a command
+//!   buffer that executes or copies the command isn't committed yet is rt's gap
+//!   (`IndirectCommandBuffers-StateAfterExecution`). An execution over a range of which a command
+//!   held no dispatch yet is recorded at the commit instead, with what each of its commands holds
+//!   then, as Metal runs it. What rt would have refused of a command at the call it refuses there,
+//!   as the call would have: none of that execution's commands runs, and the rest of the command
+//!   buffer does. It is counted, and the command buffer ends in error where the refusal is not
+//!   Metal's (`super::command`'s docs, "What a completed handler learns"). A command never encoded,
+//!   or reset, dispatches nothing, and so does one whose dispatch was refused.
+//! - **Its executions and blits.** A render encoder's executions of draws and a compute encoder's of
+//!   dispatches are rt's, of a range the CPU gives and of one a buffer holds (`super::render`,
+//!   `super::compute`), and either's of the other kind is Metal's refusal, counted
+//!   (`rt-refused-metal`); a blit's reset, optimize and copy between buffers
 //!   are rt's ([`copy`]; a copy only between buffers of the same vertex and fragment bind counts
 //!   whose commands both inherit the pipeline state or both set theirs, Metal's refusal of
 //!   others), and so is a synchronize of the buffer, which records nothing
 //!   (`super::blit`); a `useResource:` of it is rt's, the command buffer keeping its records until
-//!   it retires (`super::compute`'s `declared`). Every buffer of rt's holds draws alone, so a
-//!   compute encoder's execution of one is Metal's refusal, counted (`rt-refused-metal`).
+//!   it retires (`super::compute`'s `declared`).
 //! - **Barriers and strides.** A command's barrier (`setBarrier`, `clearBarrier`) and the attribute
 //!   stride it binds a vertex buffer with (`setVertexBuffer:offset:attributeStride:atIndex:`) are
 //!   rt's: a command of a barrier draws after what the commands before it wrote, and a layout of
-//!   `MTLBufferLayoutStrideDynamic` fetches at the stride. rt runs the commands from a barrier on,
-//!   and neighbouring ones of other strides, as executions of their own. A stride other than
+//!   `MTLBufferLayoutStrideDynamic` fetches at the stride. rt runs the commands from a barrier on as
+//!   an execution of their own; a stride lies in the command's record. A stride other than
 //!   Metal's static one on a buffer made without `supportDynamicAttributeStride` is Metal's
 //!   refusal, the slot as it was. While a command buffer that executes or copies the command isn't
-//!   committed yet, another barrier or stride of it is rt's gap
+//!   committed yet, another barrier or primitive type of it is rt's gap
 //!   (`IndirectCommandBuffers-StateAfterExecution`), and it draws with what it had.
+//! - **What functions encode** of a command that rt must know as it encodes an execution: the
+//!   primitive types a function's draws name, and the threadgroup sizes of its dispatches. rt gives
+//!   them to every buffer the function's encoder declares written (`useResource:usage:`), and runs
+//!   the commands once under each it was given, where Metal runs one execution. A function that
+//!   encodes dispatches, or draws of another type than triangles, runs in no encoder that declares
+//!   no such buffer (`IndirectCommandBuffers-UndeclaredCommands`), so not where a residency set
+//!   alone holds the buffer, as the guest tells the host of no member of a set but a surface's
+//!   texture. It is refused too where it brings a type or a size the buffer was never given while an
+//!   execution without it may still run (`IndirectCommandBuffers-StateAfterExecution`), and a
+//!   threadgroup size a kernel finds as it runs is refused at the execution, for a kernel that
+//!   observes its threadgroups (`IndirectCommandBuffers-EncodedSizes`).
 //! - **Its commands' own pipeline states.** An execution of a buffer made without
 //!   `inheritPipelineState` needs no state of the encoder's and leaves it the one it has. rt runs
 //!   it as one execution for each run of neighbouring commands of one state, where Metal runs one.
-//!   A function that copies render commands (`copy_command`) runs in no draw or dispatch while such
-//!   a buffer lives on the device, as rt can't know which command's state it copies: rt's gap
-//!   (`IndirectCommandBuffers-CommandCopies`), nothing encoded.
+//!   Where a function copies render commands (`copy_command`), rt gives the buffers its encoder
+//!   declares written what the commands of every buffer it declares hold: their states, barriers and
+//!   primitive types. An execution of commands that may so be of several pipeline states, or of a
+//!   copied draw of an indexed strip, is rt's gap (`IndirectCommandBuffers-CommandCopies`), and so
+//!   is the function's draw or dispatch where its encoder declares no buffer of draws written while
+//!   a buffer lives whose commands set their states or ever held a barrier or a draw of another type
+//!   than triangles (`IndirectCommandBuffers-UndeclaredCommands`); nothing is encoded of either.
 //! - **The commands' slots.** Where the device generates the commands
 //!   (`VK_EXT_device_generated_commands`), an execution of a pipeline state carries each buffer
 //!   slot its vertex and fragment functions read below the buffer's bind counts as a slot word of
-//!   rt's push range, which the two functions share, 256 bytes on every device: a command of more
-//!   slots than it holds is rt's refusal (`IndirectCommandBuffers-DrawInput`, `rt-refused-gap`). It
-//!   holds 25 of a state whose vertex function reads all but one of them and whose fragment
-//!   function reads one, of which a vertex function of 28 slots keeps its first 24 (measured on an
-//!   RTX 3090 and a Radeon RX 7900 XTX). Each slot word also takes a token of the device's, and
-//!   three more (the sequence, the index buffer and the draw), at most its
+//!   rt's push range, which the two functions share, 256 bytes on every device. A vertex function
+//!   reads the slots the range doesn't hold from its command's record, but a fragment function
+//!   doesn't know its command: a state with a fragment slot past the range is rt's refusal
+//!   (`IndirectCommandBuffers-DrawInput`, `rt-refused-gap`). Each slot word also takes a token of
+//!   the device's, and three more (the sequence, the index buffer and the draw), at most its
 //!   `maxIndirectCommandsTokenCount`: 16 on lavapipe, 32 on NVIDIA's driver and 128 on RADV, so the
 //!   push range binds first but on lavapipe, which refuses a command of more than 13 slots
 //!   (`IndirectCommandBuffers-Tokens`). Metal has no query of either, and the guest is told nothing
@@ -107,7 +146,8 @@ use metal2vulkan_runtime as rt;
 
 use crate::core::platform::Platform;
 use crate::core::platform::icb::{
-    IcbRenderCmd, IndirectCommandBuffer, IndirectRenderCommand, KeptCommands, KeptDraw,
+    IcbComputeCmd, IcbRenderCmd, IndirectCommandBuffer, IndirectComputeCommand,
+    IndirectRenderCommand, KeptCommands, KeptCompute, KeptDispatch, KeptDraw, LiveStates,
 };
 use crate::core::platform::made_again::take_place;
 use crate::core::platform::resource::Buffer as _;
@@ -116,11 +156,11 @@ use crate::core::platform::values::IcbDesc;
 use crate::recorder::recorded;
 
 use super::blit::{NIL, Stop, report};
-use super::compute::small;
+use super::compute::{size, small};
 use super::pipeline::next_identifier;
 use super::render::{indices, primitive};
 use super::unbuilt::{Unbuilt, refuse, rt_refused};
-use super::{RtBuffer, RtDevice, RtObj, RtPlatform, RtRenderPipeline};
+use super::{RtBuffer, RtDevice, RtObj, RtPlatform};
 
 /// The creator's selector.
 const MAKE: &str = "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:";
@@ -131,8 +171,18 @@ pub struct RtIcb {
     unique_identifier: u64,
     /// What a refused execution's first line names of it ([`ExecutionDetail`]).
     detail: ExecutionDetail,
-    /// Whether its commands draw with the executing encoder's pipeline state.
+    /// Whether its commands run with the executing encoder's pipeline state.
     inherits_state: bool,
+    /// Whether its commands are dispatches.
+    dispatches: bool,
+}
+
+/// Whether a buffer of `types` holds dispatches (`MTLIndirectCommandTypeConcurrentDispatch`,
+/// `MTLIndirectCommandTypeConcurrentDispatchThreads`).
+fn of_dispatches(types: rt::IndirectCommandType) -> bool {
+    let of = rt::IndirectCommandType::CONCURRENT_DISPATCH
+        | rt::IndirectCommandType::CONCURRENT_DISPATCH_THREADS;
+    types.bits() & of.bits() != 0
 }
 
 impl RtIcb {
@@ -264,6 +314,8 @@ fn described(desc: &IcbDesc) -> rt::IndirectCommandBufferDescriptor {
     d.max_vertex_buffer_bind_count = count(desc.max_vertex_buffer_bind_count);
     d.max_fragment_buffer_bind_count = count(desc.max_fragment_buffer_bind_count);
     d.max_kernel_buffer_bind_count = count(desc.max_kernel_buffer_bind_count);
+    d.max_kernel_threadgroup_memory_bind_count =
+        count(desc.max_kernel_threadgroup_memory_bind_count);
     d
 }
 
@@ -309,6 +361,7 @@ pub(super) fn make(device: &RtDevice, desc: &IcbDesc, max_count: u64) -> Option<
             unique_identifier: next_identifier(),
             detail,
             inherits_state: d.inherit_pipeline_state,
+            dispatches: of_dispatches(d.command_types),
         })),
         Err(error) => {
             rt_refused(MAKE, &error);
@@ -317,12 +370,28 @@ pub(super) fn make(device: &RtDevice, desc: &IcbDesc, max_count: u64) -> Option<
     }
 }
 
-/// The commands whose records one copy of a save's reads ([`kept`]): at most 2.3 MiB of them.
+/// No live states, for the tests of commands that set none.
+#[cfg(test)]
+pub(super) const NO_STATES: LiveStates<'static, RtPlatform> = LiveStates {
+    render: &|_| None,
+    compute: &|_| None,
+};
+
+/// The commands whose records one copy of a save's reads ([`kept`]): at most 2.7 MiB of them.
 const READ_AT_ONCE: u32 = 4096;
 
 /// What a refusal of rt's in [`kept`] is counted and told as.
 fn unread(error: rt::Error) -> String {
     rt_refused("copy_indirect_commands_to_buffer", &error);
+    if let rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers {
+        kind: rt::IndirectCommandsKind::EncodedSizes,
+    }) = error
+    {
+        return "An app holds compute work whose memory its GPU code sized as it ran, which can't \
+                be read back to be saved. Quit the app that does so, such as a game, and suspend \
+                the VM again"
+            .to_owned();
+    }
     format!("an app's recorded GPU commands could not be read: {error}")
 }
 
@@ -334,14 +403,17 @@ fn unkept(error: rt::Error) -> String {
 
 /// What the CPU set of `icb`'s commands that their records don't hold (the module's docs, "What no
 /// record holds"), in runs, for a save: read by copies of the records of [`READ_AT_ONCE`] commands
-/// each, waited for. `pipeline` answers the guest's live state of an id. Err: why it can't be
-/// saved.
+/// each, waited for. `live` answers the guest's live states. Err: why it can't be saved.
 pub(super) fn kept(
     device: &RtObj<RtDevice>,
     icb: &RtObj<RtIcb>,
-    pipeline: &dyn Fn(u64) -> Option<RtObj<RtRenderPipeline>>,
+    live: &LiveStates<'_, RtPlatform>,
 ) -> Result<Vec<KeptCommands>, String> {
     let size = icb.rt.size();
+    // A buffer of no commands has no records, and no buffer is of their zero bytes.
+    if size == 0 {
+        return Ok(Vec::new());
+    }
     let length = icb.rt.records_length(size.min(READ_AT_ONCE));
     let bytes = super::buffer::scratch_of_length(device, "newBufferWithLength:options:", length, 0)
         .ok_or("the host has no memory to read an app's recorded GPU commands in")?;
@@ -367,8 +439,19 @@ pub(super) fn kept(
         let length = usize::try_from(records.length()).map_err(|e| e.to_string())?;
         // SAFETY: a Shared buffer at least as long, whose one writer completed.
         let read = unsafe { std::slice::from_raw_parts(bytes.contents().as_ptr::<u8>(), length) };
-        for (command, record) in (first..end).zip(records.commands(read).map_err(unread)?) {
-            let one = kept_of(command, &record, pipeline)?;
+        let read: Vec<KeptCommands> = if icb.dispatches {
+            (first..end)
+                .zip(records.dispatches(read).map_err(unread)?)
+                .map(|(command, record)| kept_of_dispatch(command, &record, live))
+                .collect::<Result<_, _>>()?
+        } else {
+            (first..end)
+                .zip(records.commands(read).map_err(unread)?)
+                .map(|(command, record)| kept_of(command, &record, live))
+                .collect::<Result<_, _>>()?
+        };
+        for one in read {
+            let command = one.first;
             match kept.last_mut() {
                 Some(run) if run.first.saturating_add(run.count) == command && alike(run, &one) => {
                     run.count = run.count.saturating_add(1);
@@ -385,36 +468,54 @@ pub(super) fn kept(
 /// Whether the commands of `run` and `one` are set alike.
 fn alike(run: &KeptCommands, one: &KeptCommands) -> bool {
     (run.pipeline, run.draw, run.barrier) == (one.pipeline, one.draw, one.barrier)
-        && run.strides == one.strides
+        && (&run.strides, &run.compute) == (&one.strides, &one.compute)
 }
 
 /// Whether `one` says nothing of its command that a new buffer's doesn't.
 fn sets_nothing(one: &KeptCommands) -> bool {
-    one.pipeline == 0 && one.draw.is_none() && one.strides.is_empty() && !one.barrier
+    one.pipeline == 0
+        && one.draw.is_none()
+        && one.strides.is_empty()
+        && !one.barrier
+        && one.compute.is_none()
+}
+
+/// The id of a command's pipeline state, whose tag is `id` where it has one, 0 where it has none:
+/// another state may have had the id before the one the guest holds under it, which `lives` tells.
+/// Err: the guest let go of the state.
+fn state_id(id: Option<u64>, lives: impl FnOnce(u64) -> bool) -> Result<u64, String> {
+    let Some(id) = id else {
+        return Ok(0);
+    };
+    if !lives(id) {
+        return Err(
+            "An app holds recorded GPU commands that run with a pipeline it has let go of, which \
+             a resumed VM could not make again. Quit the app that runs them, such as a game, and \
+             suspend the VM again"
+                .to_owned(),
+        );
+    }
+    Ok(id)
+}
+
+/// `values`, or none where each is 0.
+fn given(values: &[u32]) -> Vec<u32> {
+    match values.iter().any(|&value| value != 0) {
+        true => values.to_vec(),
+        false => Vec::new(),
+    }
 }
 
 /// [`kept`]'s of command `command`, which `record` reads.
 fn kept_of(
     command: u32,
     record: &rt::CommandRecord,
-    pipeline: &dyn Fn(u64) -> Option<RtObj<RtRenderPipeline>>,
+    live: &LiveStates<'_, RtPlatform>,
 ) -> Result<KeptCommands, String> {
-    let id = match &record.render_pipeline_state {
-        None => 0,
-        Some(state) => {
-            let id = state.tag();
-            // Another state may have had the id before the one the guest holds under it.
-            if !pipeline(id).is_some_and(|live| live.rt().is(state)) {
-                return Err(
-                    "An app holds recorded GPU commands that draw with a render pipeline it has \
-                     let go of, which a resumed VM could not make again. Quit the app that draws \
-                     with them, such as a game, and suspend the VM again"
-                        .to_owned(),
-                );
-            }
-            id
-        }
-    };
+    let state = record.render_pipeline_state.as_ref();
+    let id = state_id(state.map(rt::RenderPipelineState::tag), |id| {
+        (live.render)(id).is_some_and(|live| state.is_some_and(|state| live.rt().is(state)))
+    })?;
     let draw = match record.draw {
         Some(rt::RecordedDraw::Primitives { primitive_type, .. }) => Some((primitive_type, None)),
         Some(rt::RecordedDraw::IndexedPrimitives {
@@ -425,7 +526,6 @@ fn kept_of(
         _ => None,
     };
     let draw = draw.filter(|&(primitive_type, _)| primitive_type != PrimitiveType::Triangle);
-    let strided = record.vertex_strides.iter().any(|&stride| stride != 0);
     Ok(KeptCommands {
         first: command,
         count: 1,
@@ -434,23 +534,81 @@ fn kept_of(
             primitive_type: primitive_type.as_raw(),
             index_type,
         }),
-        strides: if strided {
-            record.vertex_strides.clone()
-        } else {
-            Vec::new()
-        },
+        strides: given(&record.vertex_strides),
         barrier: record.barrier,
+        compute: None,
+    })
+}
+
+/// The dispatch `recorded` as a save holds it. Err: one of a kind it has no form of.
+fn kept_grid(recorded: rt::RecordedDispatch) -> Result<KeptDispatch, String> {
+    let (threads, grid, threadgroup) = match recorded {
+        rt::RecordedDispatch::Threadgroups {
+            threadgroups_per_grid,
+            threads_per_threadgroup,
+        } => (false, threadgroups_per_grid, threads_per_threadgroup),
+        rt::RecordedDispatch::Threads {
+            threads_per_grid,
+            threads_per_threadgroup,
+        } => (true, threads_per_grid, threads_per_threadgroup),
+        other => {
+            return Err(format!(
+                "an app's recorded GPU command dispatches {other:?}, which a save has no form of"
+            ));
+        }
+    };
+    Ok(KeptDispatch {
+        threads,
+        grid,
+        threadgroup,
+    })
+}
+
+/// [`kept`]'s of command `command` of a buffer of dispatches, which `record` reads.
+fn kept_of_dispatch(
+    command: u32,
+    record: &rt::DispatchRecord,
+    live: &LiveStates<'_, RtPlatform>,
+) -> Result<KeptCommands, String> {
+    let state = record.compute_pipeline_state.as_ref();
+    let id = state_id(state.map(rt::ComputePipelineState::tag), |id| {
+        (live.compute)(id).is_some_and(|live| state.is_some_and(|state| live.rt().is(state)))
+    })?;
+    let compute = KeptCompute {
+        dispatch: record.dispatch.map(kept_grid).transpose()?,
+        threadgroup_memory: given(&record.threadgroup_memory_lengths),
+        imageblock: record.imageblock_size,
+    };
+    let nothing = KeptCompute {
+        dispatch: None,
+        threadgroup_memory: Vec::new(),
+        imageblock: [1; 2],
+    };
+    Ok(KeptCommands {
+        first: command,
+        count: 1,
+        pipeline: id,
+        draw: None,
+        strides: given(&record.kernel_strides),
+        barrier: record.barrier,
+        compute: (compute != nothing).then_some(compute),
     })
 }
 
 /// Sets `kept` of `icb`'s commands again (the module's docs, "What no record holds"). A primitive
-/// type is set by a draw of nothing, which the records' bytes replace. Err: what is refused.
+/// type is set by a draw of nothing, which the records' bytes replace; a dispatch is its own, as
+/// what rt keeps of it depends on its grid. Err: what is refused.
 pub(super) fn keep_again(
     device: &RtObj<RtDevice>,
     icb: &RtObj<RtIcb>,
     kept: &[KeptCommands],
-    pipeline: &dyn Fn(u64) -> Option<RtObj<RtRenderPipeline>>,
+    live: &LiveStates<'_, RtPlatform>,
 ) -> Result<(), String> {
+    if icb.dispatches {
+        return kept
+            .iter()
+            .try_for_each(|run| dispatch_again(icb, run, live));
+    }
     let refused = |stopped: Stop| match stopped {
         Stop::Rt(error) => unkept(error),
         Stop::Metal(what) => format!("an app's recorded GPU commands name {what}"),
@@ -469,9 +627,7 @@ pub(super) fn keep_again(
     for run in kept {
         let state = match run.pipeline {
             0 => None,
-            id => Some(pipeline(id).ok_or_else(|| {
-                format!("render pipeline {id:#x} of an app's recorded GPU commands is missing")
-            })?),
+            id => Some((live.render)(id).ok_or_else(|| missing(id))?),
         };
         let draw = match run.draw {
             None => None,
@@ -508,23 +664,93 @@ pub(super) fn keep_again(
     Ok(())
 }
 
+/// What a load ends with where the pipeline state `id` a command sets was not made again.
+fn missing(id: u64) -> String {
+    format!("pipeline {id:#x} of an app's recorded GPU commands is missing")
+}
+
+/// [`keep_again`]'s of the commands of `run`, of `icb`, a buffer of dispatches.
+fn dispatch_again(
+    icb: &RtObj<RtIcb>,
+    run: &KeptCommands,
+    live: &LiveStates<'_, RtPlatform>,
+) -> Result<(), String> {
+    let state = match run.pipeline {
+        0 => None,
+        id => Some((live.compute)(id).ok_or_else(|| missing(id))?),
+    };
+    for index in run.first..run.first.saturating_add(run.count) {
+        let command = icb.rt.indirect_compute_command(index).map_err(unkept)?;
+        if let Some(state) = &state {
+            (command.set_compute_pipeline_state(state.rt())).map_err(unkept)?;
+        }
+        for (slot, &stride) in (0..).zip(&run.strides) {
+            if stride != 0 {
+                let stride = u64::from(stride);
+                (command.set_kernel_buffer_with_attribute_stride(None, 0, stride, slot))
+                    .map_err(unkept)?;
+            }
+        }
+        if let Some(compute) = &run.compute {
+            for (slot, &length) in (0..).zip(&compute.threadgroup_memory) {
+                if length != 0 {
+                    (command.set_threadgroup_memory_length(length, slot)).map_err(unkept)?;
+                }
+            }
+            let [width, height] = compute.imageblock;
+            if compute.imageblock != [1; 2] {
+                command.set_imageblock_size(width, height).map_err(unkept)?;
+            }
+            match compute.dispatch {
+                None => {}
+                Some(KeptDispatch {
+                    threads,
+                    grid,
+                    threadgroup,
+                }) => if threads {
+                    command.concurrent_dispatch_threads(grid, threadgroup)
+                } else {
+                    command.concurrent_dispatch_threadgroups(grid, threadgroup)
+                }
+                .map_err(unkept)?,
+            }
+        }
+        if run.barrier {
+            command.set_barrier().map_err(unkept)?;
+        }
+    }
+    Ok(())
+}
+
 impl IndirectCommandBuffer<RtPlatform> for RtObj<RtIcb> {
     /// rt's: the records' header's device address.
     fn gpu_resource_id(&self) -> u64 {
         crate::recorder::resource_id(self, || self.rt.gpu_resource_id())
     }
 
-    /// Nil, Metal's refusal, counted: every buffer of rt's holds draws alone.
+    /// rt's command; nil, counted, for an index past the buffer's commands and of a buffer of
+    /// draws.
     fn compute_command(
         &self,
-        _command_index: u64,
+        command_index: u64,
     ) -> Option<<RtPlatform as Platform>::IndirectComputeCommand<'_>> {
-        let stopped = Stop::Metal("a compute command of a buffer of draws");
-        report("indirectComputeCommandAtIndex:", stopped);
-        None
+        let taken = commands(NsRange::new(command_index, 1))
+            .and_then(|at| Ok(self.rt.indirect_compute_command(at.start)?));
+        match taken {
+            Ok(rt) => Some(RtIndirectComputeCommand {
+                rt,
+                icb: self,
+                index: command_index,
+            }),
+            Err(stopped) => {
+                report(COMPUTE_COMMAND, stopped);
+                None
+            }
+        }
     }
 
-    /// rt's command; nil, counted, for an index past the buffer's commands.
+    /// rt's command; nil, counted, for an index past the buffer's commands and of a buffer of
+    /// dispatches.
     fn render_command(
         &self,
         command_index: u64,
@@ -763,6 +989,117 @@ impl IndirectRenderCommand<RtPlatform> for RtIndirectRenderCommand<'_> {
                 // which rt has no refusal of.
                 let nothing = || (self.rt).draw_primitives(PrimitiveType::Triangle, 0, 0, 0, 0);
                 if draws && let Err(error) = nothing() {
+                    report(sel, Stop::Rt(error));
+                }
+            }
+        )
+    }
+}
+
+/// `indirectComputeCommandAtIndex:`.
+const COMPUTE_COMMAND: &str = "indirectComputeCommandAtIndex:";
+
+/// `id<MTLIndirectComputeCommand>` on metal2vulkan-runtime: rt's command, which the CPU encodes
+/// (the module's docs).
+pub struct RtIndirectComputeCommand<'a> {
+    rt: rt::IndirectComputeCommand,
+    /// The buffer it is a command of, and its index there, which its records name
+    /// ([`crate::recorder`]).
+    icb: &'a RtObj<RtIcb>,
+    index: u64,
+}
+
+/// Whether `cmd` is a dispatch.
+fn dispatches(cmd: &IcbComputeCmd<'_, RtPlatform>) -> bool {
+    matches!(
+        cmd,
+        IcbComputeCmd::ConcurrentDispatchThreadgroups { .. }
+            | IcbComputeCmd::ConcurrentDispatchThreads { .. }
+    )
+}
+
+/// Encodes `cmd` into `command`: the field it sets, or its dispatch in place of the command's
+/// earlier one. What stops it is the caller's to count.
+fn encode_compute(
+    command: &rt::IndirectComputeCommand,
+    cmd: IcbComputeCmd<'_, RtPlatform>,
+) -> Result<(), Stop> {
+    match cmd {
+        IcbComputeCmd::ClearBarrier => command.clear_barrier()?,
+        IcbComputeCmd::SetBarrier => command.set_barrier()?,
+        IcbComputeCmd::Reset => command.reset(),
+        IcbComputeCmd::SetComputePipelineState { pipeline_state } => {
+            command.set_compute_pipeline_state(pipeline_state.ok_or(NIL)?.rt())?;
+        }
+        IcbComputeCmd::SetKernelBuffer {
+            buffer,
+            offset,
+            index,
+        } => command.set_kernel_buffer(buffer.map(|b| b.rt()), offset, small(index)?)?,
+        IcbComputeCmd::SetKernelBufferAttributeStride {
+            buffer,
+            offset,
+            stride,
+            index,
+        } => {
+            let (buffer, index) = (buffer.map(|b| b.rt()), small(index)?);
+            if stride == STRIDE_STATIC || buffer.is_none() {
+                command.set_kernel_buffer(buffer, offset, index)?;
+            } else {
+                command.set_kernel_buffer_with_attribute_stride(buffer, offset, stride, index)?;
+            }
+        }
+        IcbComputeCmd::SetThreadgroupMemoryLength { length, index } => {
+            command.set_threadgroup_memory_length(small(length)?, small(index)?)?;
+        }
+        IcbComputeCmd::SetImageblockWidth { width, height } => {
+            command.set_imageblock_size(small(width)?, small(height)?)?;
+        }
+        IcbComputeCmd::SetStageInRegion { region } => command.set_stage_in_region(rt::Region {
+            origin: [
+                small(region.origin.x)?,
+                small(region.origin.y)?,
+                small(region.origin.z)?,
+            ],
+            size: size(region.size)?,
+        }),
+        IcbComputeCmd::ConcurrentDispatchThreadgroups {
+            threadgroups_per_grid,
+            threads_per_threadgroup,
+        } => command.concurrent_dispatch_threadgroups(
+            size(threadgroups_per_grid)?,
+            size(threads_per_threadgroup)?,
+        )?,
+        IcbComputeCmd::ConcurrentDispatchThreads {
+            threads_per_grid,
+            threads_per_threadgroup,
+        } => command
+            .concurrent_dispatch_threads(size(threads_per_grid)?, size(threads_per_threadgroup)?)?,
+    }
+    Ok(())
+}
+
+impl IndirectComputeCommand<RtPlatform> for RtIndirectComputeCommand<'_> {
+    /// rt's encode of the field `cmd` sets; what is refused of it is counted, and the module's
+    /// docs say what the command holds then.
+    fn encode(&self, cmd: IcbComputeCmd<'_, RtPlatform>) {
+        recorded!(
+            (
+                COMPUTE_COMMAND,
+                self.icb,
+                self.index,
+                crate::recorder::IcbCommands(std::slice::from_ref(&cmd))
+            ),
+            || {
+                let (sel, dispatches) = (cmd.selector(), dispatches(&cmd));
+                let Err(stopped) = encode_compute(&self.rt, cmd) else {
+                    return;
+                };
+                report(sel, stopped);
+                // A refused dispatch leaves none of the command's earlier ones: one of no
+                // threadgroups.
+                let nothing = || (self.rt).concurrent_dispatch_threadgroups([0; 3], [1; 3]);
+                if dispatches && let Err(error) = nothing() {
                     report(sel, Stop::Rt(error));
                 }
             }

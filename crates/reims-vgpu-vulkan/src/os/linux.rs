@@ -2,11 +2,13 @@
 //! calls over `mmap` ([`LinuxVm`]), whose views of the guest's pages map the files the backing
 //! table names (`files`), dma-bufs of host memory lent to the device (`device_lend`), what
 //! the window system's Vulkan extensions take here (`crate::os`'s `wsi`: the surface
-//! extensions), and the heap a heavy pipeline make left free handed back to Linux
-//! (`heap_trim`). No Objective-C runs here, so core's autorelease pools do nothing.
+//! extensions), the heap a heavy pipeline make left free handed back to Linux (`heap_trim`),
+//! and the program's code kept in memory (`code`). No Objective-C runs here, so core's autorelease
+//! pools do nothing.
 
 mod budget;
 mod clock;
+mod code;
 mod device_lend;
 mod dma_buf;
 mod heap_trim;
@@ -18,9 +20,11 @@ mod threads;
 mod vm;
 
 use std::ffi::CStr;
+use std::time::Duration;
 
 pub use clock::LinuxClock;
 pub(crate) use clock::thread_cpu_ns;
+pub use code::{keep_code_in_memory, keep_video_code_in_memory};
 pub use device_lend::{
     LendRefusal, LentDmaBuf, MappingsHeld, dma_buf_of_host, hold_mappings, map_for_pointer,
     mappings_held,
@@ -28,7 +32,6 @@ pub use device_lend::{
 pub(crate) use device_lend::{dma_buf_of_members, dma_bufs_of_host, runs_behind, through_dma_bufs};
 #[cfg(test)]
 pub(crate) use dma_buf::scattered::Scattered;
-pub use heap_trim::make_ended;
 pub(crate) use hints::give_wake_slice;
 pub use hints::{WAKE_SLICE_NS, ask_wake_slice};
 #[cfg(test)]
@@ -59,6 +62,13 @@ pub(crate) const WINDOW_SURFACE_EXTENSIONS: [&CStr; 3] = [
 /// frames is kept short (`crate::swapchain`'s module doc, "The queue in FIFO"), and a window of a
 /// new size waits for none of the old size's.
 pub(crate) const SHORT_WAITS: bool = true;
+
+/// A compile-pool make ended after `took` of wall time: a trim of the heap follows a heavy one
+/// (`heap_trim.rs`), and what it ran of the libraries' code stays in memory (`code.rs`).
+pub fn make_ended(took: Duration) {
+    heap_trim::make_ended(took);
+    code::compile_ended();
+}
 
 /// The clocks.
 pub type OsClock = LinuxClock;
@@ -93,6 +103,13 @@ pub fn install_process_services() {
             );
         }
     });
+}
+
+/// The host's system as a lost device's lines name it: Linux with its kernel's release, `Linux
+/// 7.3.8-1-cachyos`, and `Linux` alone where /proc tells none. Not the host's name.
+pub fn host_version() -> String {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    format!("Linux {}", release.trim()).trim_end().to_owned()
 }
 
 /// The registry ID the platform answers for the runtime's default device in place of its own:

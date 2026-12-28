@@ -11,6 +11,7 @@
  * 750 MiB a new process took 5 s, with 490 MiB 15 s.
  */
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 
@@ -44,4 +45,34 @@ private:
 	std::mutex m_lock;
 	uint64_t m_wired = 0;
 	uint64_t m_taken = 0;
+};
+
+/// How often one process asks again for a large buffer over read-only memory that its host had no
+/// memory to copy (RGFX_STATUS_NO_MEMORY). The first refused is asked again for half a second, as
+/// what work on the host's GPU still holds goes back once the work is done. The program's thread
+/// waits meanwhile, so no other is asked again until the host refused none for kQuiet: a program
+/// that hands over hundreds hears at once of each, and one that stays near what the host has,
+/// refused now and then, does not stop again and again.
+class RgfxCopyAsks {
+public:
+	/// How many times the first refused is asked.
+	static constexpr int kAsks = 6;
+	/// The microseconds between two of its asks.
+	static constexpr unsigned kBetween = 100000;
+	/// The nanoseconds without a refusal after which the next refused is a first again.
+	static constexpr uint64_t kQuiet = 10000000000ull;
+
+	/// Whether to wait kBetween and ask again, as ask number `asks` of a buffer, 1 the first, was
+	/// `refused` or not at `now`, in nanoseconds of a clock that never goes back.
+	bool again(int asks, bool refused, uint64_t now)
+	{
+		if (!refused)
+			return false;
+		const uint64_t last = m_last.exchange(now, std::memory_order_relaxed);
+		return asks < kAsks && (asks > 1 || last == 0 || now >= last + kQuiet);
+	}
+
+private:
+	/// When the host last refused one, 0 before the first.
+	std::atomic<uint64_t> m_last{0};
 };

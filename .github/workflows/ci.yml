@@ -42,11 +42,12 @@ env:
   CBINDGEN_VERSION: 0.29.4
   # Ubuntu's packages a build of the library on Linux needs beyond the image's: SDL3's video, which
   # the window crate builds from its source (CMake, and the X11, Wayland, libdecor,
-  # xkbcommon and EGL headers), as scripts/install-ctl.sh installs them.
+  # xkbcommon and EGL headers), as scripts/install-ctl.sh installs them; and Xvfb, an X server with
+  # no screen, for the window's tests of drags (crates/reims-vgpu-window's x11_dnd).
   LIBRARY_APT: >-
     cmake clang libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev
     libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libwayland-bin libdecor-0-dev libegl-dev
-    libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev
+    libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev xvfb
   # The cache's bound: rust-cache saves on master alone, the default branch, whose caches every
   # run may read, a pull request's among them; and a job whose target directories hold more than
   # this saves cargo's home alone (the last step of each job).
@@ -103,7 +104,7 @@ jobs:
           . .github/retry.sh
           retry cargo install --locked cbindgen --version "$CBINDGEN_VERSION"
       # The lab's check: the lints, the records of the prebuilt ROM and kext sets, rustfmt, clippy
-      # (Linux and x86_64-pc-windows-gnullvm) and the tests. No core
+      # (x86-64 and arm64 Linux, x86_64-pc-windows-gnullvm) and the tests. No core
       # dumps: the death tests crash on purpose (AGENTS.md, "The video crates' checks").
       - name: cargo xtask check
         run: |
@@ -133,13 +134,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # MinGW's gcc and ar, for the C ring's build script compiles in clippy for
       # x86_64-pc-windows-gnullvm; clang, for the Ambrosia module reims-ctl's build makes;
-      # qemu-utils, for the tests' qemu-img.
+      # qemu-utils, for the tests' qemu-img; dosfstools, for the tests' FAT disk.
       - name: Install packages
         timeout-minutes: 20
         run: |
           set -euo pipefail
           . .github/retry.sh
-          retry apt_install gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 clang qemu-utils
+          retry apt_install gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 clang qemu-utils \
+            dosfstools
       - *install-rust
       - *nextest
       - &rust-cache-ctl
@@ -161,9 +163,26 @@ jobs:
           retry cargo fetch --locked --manifest-path crates/reims-ctl-gui/Cargo.toml
           retry cargo fetch --locked --manifest-path crates/reims-restore/Cargo.toml
       # rustfmt, clippy, clippy for x86_64-pc-windows-gnullvm and the tests, in each of reims-ctl's
-      # three workspaces.
+      # three workspaces. The tests run once here, as on a person's computer that is unlike a
+      # runner, with a home directory and a language that shell scripts and paths trip over
+      # (.github/odd-host.sh); a landing runs them in the lab with the folder's name alone so.
       - name: make check-ctl
-        run: make check-ctl
+        run: make check-ctl CTL_UNDER=.github/odd-host.sh
+      # The tests of a VM's own files, its snapshots and its suspend, on a FAT disk, as an external
+      # drive has (.github/fat-disk.sh). Left out are those that make a link, a socket, a hole or a
+      # file that does not open themselves, which FAT has none of.
+      - name: The VMs' tests on a FAT disk
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: |
+          .github/fat-disk.sh cargo nextest run --config-file .config/nextest-ctl.toml \
+            --profile default --manifest-path crates/reims-ctl/Cargo.toml --no-fail-fast -E '
+              test(/^(snapshot|suspend|vm)::/)
+              - test(/::a_raw_disk_where_no_reflink_is_made_is_copied_in_full_or_refused$/)
+              - test(/::the_qemu_a_vm_ran_on_is_kept$/)
+              - test(/::a_folder_on_a_drive_that_is_not_attached_is_told_from_a_deleted_one$/)
+              - test(/::a_lock_that_does_not_open_for_a_moment_ends_no_long_wait$/)
+              - test(/::a_long_vm_directory_has_a_qmp_socket_that_binds$/)'
       # The tests of the two boot checks' own waits and power-offs, which need no VM.
       - name: The boot checks' tests
         if: ${{ !cancelled() }}
@@ -204,15 +223,29 @@ jobs:
       # The fork's tests that build on Linux: unit tests under tests/unit, and qtests under
       # tests/qtest, which run against this build's qemu-system-x86_64. audio-pipewire-test starts
       # PipeWire daemons of its own, from the pipewire package below. qos-test holds the tests of
-      # QEMU's devices, of which the nvme device's run.
+      # QEMU's devices, of which the nvme device's run and virtio-blk's stop-iothread. usb-host-test,
+      # and usb-hcd-xhci-test's cases of a passed-through device, load tests/qtest/fake-libusb.so in
+      # libusb's place. sync-write-test runs a small arm64 guest, on qemu-system-aarch64, and holds
+      # QEMU's threads with ptrace().
+      # vmapple-virtio-blk-test is of the arm64 macOS guests' disk, arm-gtimer-test of their clock
+      # where QEMU emulates the CPU, and vmapple-save-test of what a save and a stop keep of the
+      # machine, all on that QEMU too.
       FORK_TESTS: >-
         unit/test-cutils unit/test-dsound-ring unit/test-audio-rate unit/test-start-reserve
         unit/test-audio-trim unit/test-whpx-mmio unit/test-reims-pointer unit/test-reims-keys
+        unit/test-reims-pool-asks unit/test-arm-gtimer
         unit/test-hid-keyboard unit/test-prealloc-collapse unit/test-file-quota unit/test-slirp-hold
+        unit/test-qcow2-compressed unit/test-discard unit/test-bdrv-drain
+        unit/test-read-ahead-pace
+        unit/test-audio-volume unit/test-audio-silent unit/test-paaudio unit/test-pwaudio
+        unit/test-vnc-display unit/test-aio
         qtest/intel-hda-test qtest/virtio-pci-caps-test qtest/usb-hcd-xhci-test
-        qtest/audio-pipewire-test qtest/reims-wlan-test
+        qtest/usb-host-test
+        qtest/audio-pipewire-test qtest/reims-wlan-test qtest/save-shutdown-test
+        qtest/load-tsc-test
         qtest/display-screendump-test qtest/pflash-cfi01-test qtest/bios-tables-test
-        qtest/qos-test
+        qtest/qos-test qtest/sync-write-test qtest/vmapple-virtio-blk-test
+        qtest/arm-gtimer-test qtest/vmapple-save-test
     steps:
       # vendor/qemu alone, at its gitlink, from the fork's public repository; none of QEMU's own
       # submodules.
@@ -294,8 +327,9 @@ jobs:
       - *rust-cache
       - *fetch-crates
       # The library's dist tree, then qemu-system-x86_64 with reims-graphics-pci linked on it.
+      # Its configure takes the arm64 guests' QEMU in too, which the tests below build.
       - name: make qemu
-        run: make qemu
+        run: make qemu QEMU_CONFIGURE=--target-list=x86_64-softmmu,aarch64-softmmu
       # Each kind of command reims-ctl starts an x86-64 VM with, on this QEMU, the guest standing
       # still, and its client on QEMU's socket. The runner has /dev/kvm, for root's group alone.
       - name: reims-ctl's commands on this QEMU
@@ -310,8 +344,8 @@ jobs:
         run: |
           ulimit -c 0
           cd build/qemu
-          export QTEST_QEMU_BINARY=./qemu-system-x86_64
-          targets=()
+          export QTEST_FAKE_LIBUSB="$PWD/tests/qtest/fake-libusb.so"
+          targets=(tests/qtest/fake-libusb.so qemu-system-aarch64)
           for t in $FORK_TESTS; do targets+=("tests/$t"); done
           ninja "${targets[@]}"
           failed=()
@@ -319,13 +353,22 @@ jobs:
           for t in $FORK_TESTS; do
             echo "::group::$t"
             cases=()
+            export QTEST_QEMU_BINARY=./qemu-system-x86_64
+            case "$t" in
+              qtest/sync-write-test | qtest/vmapple-virtio-blk-test | qtest/arm-gtimer-test | \
+              qtest/vmapple-save-test)
+                QTEST_QEMU_BINARY=./qemu-system-aarch64 ;;
+            esac
             if [ "$t" = qtest/qos-test ]; then
-              for c in $("./tests/$t" -l | sed -n 's,^# \(/.*/nvme/nvme-tests/.*\),\1,p'); do cases+=(-p "$c"); done
-              [ ${#cases[@]} -gt 0 ] || { echo "::error::$t lists no nvme case"; failed+=("$t"); continue; }
+              for want in 'nvme/nvme-tests/.*' 'virtio-blk-pci-tests/stop-iothread'; do
+                n=${#cases[@]}
+                for c in $("./tests/$t" -l | sed -n "s,^# \\(/.*/$want\\)\$,\\1,p"); do cases+=(-p "$c"); done
+                [ ${#cases[@]} -gt "$n" ] || { echo "::error::$t lists no $want"; failed+=("$t"); continue 2; }
+              done
             fi
             for try in 1 2; do
               rc=0
-              # The longest takes 75 s, on KVM or without it.
+              # The longest, qos-test, takes two minutes, on KVM or without it.
               timeout 300 "./tests/$t" --tap -k "${cases[@]}" > "$out" 2>&1 || rc=$?
               cat "$out"
               # The runner is a VM itself, and its KVM at times refuses to enter a guest's vCPU
@@ -464,12 +507,15 @@ jobs:
 
   # What a Mac alone can say beside the tests: clippy and rustdoc of the code built for macOS. The
   # check's other lints read the same on Linux, where they run, clippy for Linux and Windows on
-  # those systems' own jobs. The two in one job, as rustdoc reads the metadata clippy made.
+  # those systems' own jobs. The two in one job, as rustdoc reads the metadata clippy made. It has
+  # Apple's Command Line Tools and no Xcode, as most people's Macs do: the library's build script,
+  # which clippy runs, is to need no more there (crates/reims-vgpu-vulkan/build.rs).
   macos-check:
     name: macOS, clippy and rustdoc
     runs-on: macos-26
     timeout-minutes: 15
     env:
+      DEVELOPER_DIR: /Library/Developer/CommandLineTools
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -530,7 +576,7 @@ jobs:
       - *rust-cache-ctl
       - *fetch-ctl-crates
       - name: make check-ctl
-        run: make check-ctl
+        run: make check-ctl CTL_UNDER=.github/odd-host.sh
       - *bound
 
   # The guest's kexts, loader and Metal bundle: their own tests, with Xcode and its Metal
@@ -599,6 +645,13 @@ jobs:
           cargo nextest run --target x86_64-pc-windows-gnullvm --no-fail-fast \
             -p reims-vgpu-graphics -p reims-vgpu-vulkan -p reims-vgpu-window -p reims-vgpu -p reims-vgpu-c \
             -p reims-vgpu-video
+      # What a dist makes of the library's archive for QEMU's link, on the archive the tests' build
+      # left. A dist builds the library anew, for minutes, and more than the cache's bound holds.
+      - name: The archive a host links
+        if: ${{ !cancelled() }}
+        run: |
+          cargo nextest run --target x86_64-pc-windows-gnullvm -p xtask --run-ignored only \
+            -E 'test(=dist::windows::tests::the_tests_archive_is_one_a_host_links)'
       - *bound
 
   windows-ctl:
@@ -613,9 +666,11 @@ jobs:
       CC_x86_64_pc_windows_gnullvm: clang
       CXX_x86_64_pc_windows_gnullvm: clang++
       AR_x86_64_pc_windows_gnullvm: llvm-ar
-      # The release whose qemu-img the tests run, and its archive's SHA-256.
-      QEMU_IMG_RELEASE: 2026-12-22.6f5b0c8
-      QEMU_IMG_SHA256: 97acb3bb49e17a51a483af4284364641e787863e3dfd049dc823bae6da77c2a3
+      # The release whose qemu-img the tests run, by its tag, and its Windows archive's SHA-256. One
+      # from 2026-12-24 on, whose QEMU opens a path with any letter. A nightly is deleted after a
+      # week, and a weekly release stays: 2026-12-22's, the last one, is too old for this.
+      QEMU_IMG_RELEASE: nightly-2026-12-27.3fb32b0
+      QEMU_IMG_SHA256: b50199123806da592b4ef11750adc6ee578e6ff804759dad5da37441109157df
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
@@ -646,9 +701,15 @@ jobs:
         run: |
           . .github/retry.sh
           tmp=$(cygpath -u "$RUNNER_TEMP")
-          name=reims-vgpu-$QEMU_IMG_RELEASE-windows-x86_64
+          name=reims-vgpu-${QEMU_IMG_RELEASE#nightly-}-windows-x86_64
           retry curl -fsSL -o "$tmp/release.zip" \
-            "https://github.com/steelbrain/reims-vgpu/releases/download/$QEMU_IMG_RELEASE/$name.zip"
+            "https://github.com/steelbrain/reims-vgpu/releases/download/$QEMU_IMG_RELEASE/$name.zip" || {
+            echo "::error::No $name.zip in the release $QEMU_IMG_RELEASE. Where the release is" \
+              "deleted, as a nightly is after a week, name the newest weekly release in this job's" \
+              "QEMU_IMG_RELEASE, and the SHA-256 its SHA256SUMS gives the Windows archive in" \
+              "QEMU_IMG_SHA256."
+            exit 1
+          }
           echo "$QEMU_IMG_SHA256 *$tmp/release.zip" | sha256sum -c -
           mkdir "$tmp/release" "$tmp/qemu-img"
           "$(cygpath -S)/tar.exe" -xf "$(cygpath -w "$tmp/release.zip")" -C "$(cygpath -w "$tmp/release")" "$name/qemu/bin"
@@ -672,5 +733,5 @@ jobs:
       - name: make check-ctl
         env:
           REIMS_CTL_TEST_QEMU_IMG: ${{ runner.temp }}\qemu-img\qemu-img.exe
-        run: make check-ctl
+        run: make check-ctl CTL_UNDER=.github/odd-host.sh
       - *bound

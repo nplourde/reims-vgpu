@@ -127,6 +127,17 @@ where core may use `unsafe` and which lints it denies.
   (`on_vulkan_rt_s_compressed_tiled_texture_is_refused_as_metal_s`). It is
   kept as it is: changing it is a deliberate change of behaviour
   ([AGENTS.md](../AGENTS.md), "Behaviour changes are deliberate").
+- **A new step of a create, a start's renewal, a migration, a compaction or an
+  upgrade**, a look at a file among them, has its turn by itself in the
+  tests that refuse each step, or cut the work off there: these modules of
+  reims-ctl reach files through `reims_restore::sys::steps` alone, and
+  `what_has_its_steps_refused_goes_through_them_alone` fails on a call that
+  doesn't. A step of the services' install or removal has its turn as a
+  command of their scripts, whose tests find no program that their list
+  doesn't have, and fail. Three things get no turn by themselves: a call in
+  another module that these use, a program they start, which takes a
+  `steps::step` of its own before it, and a read or write of a file that is
+  open.
 - **Comments** say why, in terms of what the guest or host observes ("the
   stamp is in guest memory before its interrupt"), and may name a test.
 - **A page in `docs/` says what is so**, with the last figure measured, its
@@ -157,6 +168,9 @@ where core may use `unsafe` and which lints it denies.
     Metal's call answers where it fails, each kind's first on a line of
     stderr naming the call, and counted: `rt-unbuilt-<piece>` and
     `rt-refused-<kind>` (`rt_platform::unbuilt`).
+  - A refused pipeline create is named by its functions in the log: the
+    first of each class of reason at warn, and each other pipeline once, at
+    info, 64 a process (`crates/reims-vgpu/src/graphics/refused_creates.rs`).
   - rt's precision notes, where what the device makes can answer
     otherwise than Metal on the host's GPU, which rt records at the make
     and never decides at a draw, are read at each make of a pipeline,
@@ -222,6 +236,60 @@ where core may use `unsafe` and which lints it denies.
       near 100%.
 
     A diagnostic, like the counts: nothing decides on it.
+  - **The late frames.** At the same ask, before the pacing line, the library
+    writes where the late frames of each display's window lost their time
+    (`reims-vgpu`'s `graphics::late_frames`, whose doc says what each stage
+    is and which frame counts as late), for a report of a picture that
+    stutters. First a line on all of them since the process began:
+    `reims-vgpu: late frames of display 0: 20 of 1200 frames, by where the
+    time went: GPU's queue 20; the last of them in 20 hitches, 19 of 19
+    about 1.00 s after the one before; the guest's display at 60.00 Hz, the
+    screen at 60.00 Hz, FIFO through Wayland, composited on the GPU that
+    draws it; shown as the driver told for 1199 of them, else as the present
+    was made`. Then those since the ask before, eight to a line and 512 at
+    most: `18.961: 56.7 ms, GPU's queue +40.0, over 2 block makes, the
+    longest 41.0 ms of 64 MiB on m2v-block-maker` is a frame shown 18.961 s
+    before the line's time, 56.7 ms after the frame before it, whose draw
+    waited 40.0 ms longer than that one's for the GPU to start it, while the
+    runtime made two blocks of memory. The stages:
+    - **guest**: the guest presented the frame late;
+    - **guest's GPU work**: its command buffers that draw the frame finished
+      late;
+    - **draw's start**: the window's thread was late to begin;
+    - **window's image**: the window system gave an image late;
+    - **submission**: our encode, commit and present call took longer;
+    - **GPU's queue** and **draw on the GPU**: the GPU started our draw late,
+      or took longer for it;
+    - **screen**: the frame drawn was shown late. Only where the window waits
+      for its presents to show does the driver say when; elsewhere a frame
+      counts as shown once its present was made and its draw has ended.
+
+    A frame's meanwhile also has the makes of textures, the guest's and our
+    own among them, with about their bytes: `over 12 texture makes of 3072
+    KiB, the longest 2.0 ms`.
+
+    Where the screen shows the newest frame alone (MAILBOX,
+    FIFO_LATEST_READY) no driver tells which frames it showed. Under Wayland
+    the compositor does, for any present mode, where it lists
+    `wp_presentation`, and a line of its own has that since the ask before:
+    `reims-vgpu: pictures of display 0 since the last ask, as the compositor
+    says: 75 shown and 24 discarded; 24 of 98 refreshes had nothing new while
+    the guest drew steadily; a refresh is 60.00 Hz; from the present to the
+    screen 10.0 ms in the middle, 10.0 ms at most; from the guest's present
+    to the screen, in ms: 13x25 14x50`. The last part is a distribution: 25
+    pictures took 13 ms and 50 took 14, in whole milliseconds, 100 or more in
+    one place. Where it lies says at what phase the guest draws to the
+    screen, and two heaps a refresh apart are pictures that come just as the
+    compositor takes its frame. The pictures on the window's plane are not
+    among them. Elsewhere the first line says how many frames were presented
+    within a refresh of the one before, and about how many of them were never
+    seen, and it says so where a compositor lists no `wp_presentation`.
+
+    A draw's wait for a render pipeline another thread is still finishing is
+    not named, as the runtime counts those only in all
+    (`rt-first-use-unfinished-waits`). The counts line has the late frames by
+    stage too (`late-frame-<stage>`), and the frames judged, in steps of 256
+    (`late-frame-of`), so the log of a VM that has ended has them.
   - No line at info or above fires per present, frame, draw, command
     buffer, ring message, interrupt or other per-event path: such a line is
     debug or trace, under a target of its own where a tool counts it
@@ -234,8 +302,15 @@ where core may use `unsafe` and which lints it denies.
     it waits for, and one line at its end (`OpenWait`,
     `crates/reims-vgpu-graphics/src/open_wait.rs`), each kind of wait at
     most once a minute. So the log of a VM ended by force says what it stood
-    on. New code that waits with no bound for another thread's work waits
-    through it.
+    on: a pipeline's or a library's create its process waits for among them,
+    a pipeline's by its functions' names. The line of an answer owed to the
+    guest also counts the others of its kind and names the longest, and a
+    host's ask for the counts, which `reims-ctl report` makes, says each one
+    owed for a minute or more (`still open after ...`).
+    An app whose command buffers stand on the GPU while others' complete is
+    said too, each context once and then counted (`context-standstills`,
+    `crates/reims-vgpu/src/graphics/standstill.rs`). New code that waits with
+    no bound for another thread's work waits through it.
   - QEMU's `reims-graphics-pci` says a failure the guest can repeat with
     `error_report_once`.
   - The guest's kexts log a failure a caller can repeat once a boot per
@@ -243,8 +318,8 @@ where core may use `unsafe` and which lints it denies.
     bundle once a process per kind (`rgfxLogFirst`,
     `guest/bundle/src/RgfxLogOnce.hpp`); the kind is the site, and a status,
     selector or reason where the site has several. Their summaries (the
-    rings' room, the releases, the dormant blocks, the swaps, the surface
-    copies) come at most once a minute, and a bring-up trace logs its first
+    rings' room, the commands slow to be answered, the releases, the dormant
+    blocks, the swaps, the surface copies) come at most once a minute, and a bring-up trace logs its first
     calls alone.
     The bundle's os_log lines go to its own subsystem,
     `ai.aneesiqbal.reims-graphics`, category `bundle` (`RgfxLog.hpp`), so

@@ -81,9 +81,9 @@ HEADERS = $(wildcard src/*.hpp src/shim/*/*.h src/shim/*/*/*.h)
 
 # The Stage-2 framebuffer (ReimsGraphics), the Stage-3 Metal accelerator
 # (RgfxAccelerator) and its region-map + doorbell user client, the guest's own mouse for
-# POINTER_MOTION (RgfxPointerDevice), the pointer's moves (ReimsGraphicsPointer), on x86-64 the
-# device control (RgfxDeviceControl), the guest PAT's entry 2 (RgfxPat) and both pointers' scroll
-# events (RgfxPointerScroll), the VideoToolbox
+# POINTER_MOTION (RgfxPointerDevice), the guest's trackpad (RgfxTrackpadDevice), the pointer's
+# moves (ReimsGraphicsPointer), on x86-64 the device control (RgfxDeviceControl), the guest PAT's
+# entry 2 (RgfxPat) and both pointers' scroll events (RgfxPointerScroll), the VideoToolbox
 # service (RgfxVtService), and on arm64e the front end (ReimsGraphicsMobile), all one kext: the
 # objects both architectures build, with each architecture's own (OBJECTS_x86_64,
 # OBJECTS_arm64e) third in the link.
@@ -96,6 +96,7 @@ OBJECTS = $(BUILD)/obj/ReimsGraphics.o \
 	$(OBJECTS_$(ARCH_NAME)) \
 	$(BUILD)/obj/RgfxPointerDevice.o \
 	$(BUILD)/obj/RgfxPointerReporting.o \
+	$(BUILD)/obj/RgfxTrackpadDevice.o \
 	$(BUILD)/obj/RgfxAcceleratorUserClient.o \
 	$(BUILD)/obj/RgfxDisplayPipeUserClient.o \
 	$(BUILD)/obj/kmod_info.o \
@@ -112,7 +113,7 @@ $(BUILD)/obj/%.o: src/%.cpp $(HEADERS) ../../crates/reims-vgpu-graphics/include/
 	@mkdir -p $(@D)
 	xcrun clang++ $(CXXFLAGS) -c $< -o $@
 
-# RgfxPointerDevice's two IOReporting forwards call IOHIDDevice's private overrides through its
+# RgfxPointerDevice's and RgfxTrackpadDevice's two IOReporting forwards call IOHIDDevice's private overrides through its
 # vtable (src/RgfxPointerReporting.cpp): that file alone compiles with access control off.
 $(BUILD)/obj/RgfxPointerReporting.o: CXXFLAGS += -fno-access-control
 

@@ -150,8 +150,38 @@ impl<P: Platform> HandOff<P> {
 /// surface (`surface_cache::exported`'s module doc). Counted per decode op.
 const LANDING_BUFFER_CODE: &str = "video-landing-buffer";
 
-/// Who is told of a codec found later ([`GraphicsVideo::on_later_codec`]).
-pub type LaterCodec = Box<dyn FnOnce(&RgfxVideoCodecCaps, &RgfxVideoEncodeCaps) + Send>;
+/// An encode codec, and what an encode of it takes beyond it.
+pub type EncodeEntry = (RgfxVideoCodecCaps, RgfxVideoEncodeCaps);
+
+/// Who is told of a codec found later, and of none where it is found gone
+/// ([`GraphicsVideo::on_later_codec`]).
+pub type LaterCodec = Box<dyn Fn(Option<&EncodeEntry>) + Send>;
+
+/// The device caches the host's video writes by its own GPU work through an import
+/// ([`GraphicsVideo::imports_device_caches`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheImports {
+    /// None: they are made as any other cache.
+    #[default]
+    None,
+    /// Their buffers alone: each is made exportable and takes no surface, so a picture lands in
+    /// the buffer, which the platform copies into the guest's textures. For a device whose images
+    /// read other bytes than the video wrote into exported memory (`graphics::nvidia`'s check).
+    Buffers,
+    /// Their buffers, and the surfaces their planes are images of
+    /// ([`VideoPlane::surface`]).
+    Surfaces,
+}
+
+impl std::fmt::Display for CacheImports {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "in host memory",
+            Self::Buffers => "in the caches' buffers",
+            Self::Surfaces => "in the caches' surfaces",
+        })
+    }
+}
 
 /// The host's hardware video for a graphics device: the codecs it takes, which the device's video
 /// caps answer, and its sessions.
@@ -163,14 +193,18 @@ pub trait GraphicsVideo<P: Platform>: Send + Sync {
     fn encode_caps(&self, _codec: &RgfxVideoCodecCaps) -> RgfxVideoEncodeCaps {
         RgfxVideoEncodeCaps::default()
     }
-    /// Has `found` called once, from any thread, with an encode codec the hardware is found to
-    /// have after [`Self::caps`] was answered at the video's open, and with what an encode of it
-    /// takes beyond it ([`Self::encode_caps`]); from then on [`Self::session`] answers it. Whether
-    /// it may still be called, or has been: an arm that knows its codecs as it opens, the default,
-    /// never calls it.
+    /// Has `found` called, from any thread, with the one encode codec that [`Self::caps`] does not
+    /// list as it is not known for good, and with what an encode of it takes beyond it
+    /// ([`Self::encode_caps`]): from then on [`Self::session`] answers it. It is called again where
+    /// the hardware is found to do otherwise, with none where it has no such codec, and
+    /// [`Self::session`] then answers none. Whether it may still be called with one, or has been:
+    /// an arm that knows its codecs as it opens, the default, never calls it.
     fn on_later_codec(&self, _found: LaterCodec) -> bool {
         false
     }
+    /// Every display of the guest sleeps, or one woke (`SET_DISPLAY_POWER`). It returns at once. An
+    /// arm with nothing to do meanwhile, the default, does nothing.
+    fn displays_asleep(&self, _asleep: bool) {}
     /// What a decode of `codec`, one of [`Self::caps`] in the decode direction, refuses beyond
     /// it, for the guest's video driver to refuse first: the bounds of the video crate's codec
     /// decoders, which both arms decode through, HEVC's narrowest tile column
@@ -252,11 +286,12 @@ pub trait GraphicsVideo<P: Platform>: Send + Sync {
             "the arm encodes no guest's frames".to_owned(),
         ))
     }
-    /// Whether it writes a picture into a device cache by its own GPU work, through an import of
-    /// the cache's memory, where the cache was made exportable: the device's laid-out caches of
-    /// two planes, the decodes' output, are then made so ([`VideoPlane::cache`]).
-    fn imports_device_caches(&self) -> bool {
-        false
+    /// Whether, and in which form, it writes a picture into a device cache by its own GPU work,
+    /// through an import of the cache's memory, where the cache was made exportable: the device's
+    /// laid-out caches of two planes, the decodes' output, are then made so
+    /// ([`VideoPlane::cache`]).
+    fn imports_device_caches(&self) -> CacheImports {
+        CacheImports::None
     }
     /// Whether its hardware writes a picture into a device cache, by its decode or by its video
     /// processing, through an import of the cache's memory as a dma-buf, where the cache was made
@@ -293,6 +328,10 @@ pub trait GuestDecoder<P: Platform>: Send {
         output: &GuestOutput<'_, P>,
         region: Option<[u32; 4]>,
     ) -> Result<paravirt::Decoded, VideoError>;
+
+    /// Lets go of the pictures decoded so far
+    /// ([`paravirt::BackendDecoder::forget_pictures`]).
+    fn forget_pictures(&mut self);
 
     /// Whether the device's GPU writes its 4:4:4 pictures into the surface, through a buffer of
     /// the device's over the surface's pages ([`GuestOutput::buffer`]), which its caller then
@@ -543,6 +582,7 @@ pub trait GraphicsVideoSession<P: Platform>: Send + Sync {
 
     /// Goes on as the session that answered `saved` would, before the session's first work;
     /// false where it cannot.
+    #[must_use]
     fn restore(&self, _saved: &[u8]) -> bool {
         false
     }
@@ -796,6 +836,19 @@ pub struct VideoPlane<'a, P: Platform> {
     pub(crate) drawn: Option<crate::graphics::drawn::DrawnTarget<P>>,
 }
 
+impl<P: Platform> VideoPlane<'_, P> {
+    /// Whether a decode's picture lands in the plane's surface rather than in its buffer (on
+    /// Windows, over a Direct3D 11 texture too).
+    pub(crate) fn in_surface(&self) -> bool {
+        #[cfg(unix)]
+        return self.surface.is_some();
+        #[cfg(windows)]
+        {
+            self.surface.is_some() || self.drawn.is_some()
+        }
+    }
+}
+
 /// One plane of a video cache's surface, as a decode's picture lands in it
 /// ([`VideoPlane::surface`]): the surface's memory, which the host's video imports, the plane's
 /// image, and where the plane lies in the memory.
@@ -907,7 +960,7 @@ pub struct VideoEncode<'a, P: Platform> {
 /// A block of the region as the host's video devices take memory ([`PlanePages`]): its bytes in
 /// the region's mapping, which stays mapped while the region lives, held by the host view, and
 /// the block's life, which its `BLOCK_RELEASE` ends ([`GraphicsDecoder::block_released_keeping`]).
-struct RegionMemory {
+pub(crate) struct RegionMemory {
     identity: MemoryIdentity,
     /// The block's first byte's host address.
     first: u64,
@@ -921,7 +974,7 @@ struct RegionMemory {
 impl RegionMemory {
     /// The block of `size` bytes at `block` in `region`, of life `identity`, in host pages of
     /// `page` bytes; `None` past it.
-    fn new(
+    pub(crate) fn new(
         region: &Arc<reims_vgpu_graphics::region::Region>,
         block: u64,
         size: u64,
@@ -1380,13 +1433,15 @@ impl<P: Platform> GraphicsDecoder<P> {
     pub(crate) fn set_video(&mut self, video: Arc<dyn GraphicsVideo<P>>) {
         // Set once, at the device's make.
         let _ = self.shared.video.set(video);
+        // Its open decoded its checks' streams: a first session's decode uses that code.
+        reims_vgpu_video::library_pages::remember_used();
     }
 
     /// Makes the device's laid-out caches of two planes exportable from now on, for the host's
     /// video to import ([`GraphicsVideo::imports_device_caches`]): once, at the device's make,
     /// before any cache.
-    pub(crate) fn set_exportable_caches(&self) {
-        self.shared.surface_caches.set_exportable();
+    pub(crate) fn set_exportable_caches(&self, imports: CacheImports) {
+        self.shared.surface_caches.set_exportable(imports);
     }
 
     /// Makes the device's laid-out caches of two planes dma-bufs from now on, for the host's video
@@ -1726,17 +1781,13 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// the surface holds rows for the plane
     /// ([`Caches::decoded_rows`](super::surface_cache::Caches::decoded_rows)), so its pages take
     /// the rows below the crop that the decode wrote, as a Mac's decoder writes them. A plane
-    /// whose picture lands in its cache's surface (`VideoPlane::surface`, on Windows
-    /// `VideoPlane::drawn` too) writes none of the buffer.
+    /// whose picture lands in its cache's surface ([`VideoPlane::in_surface`]) writes none of the
+    /// buffer.
     pub(super) fn coded_rows(&self, planes: [(u64, &VideoPlane<'_, P>); 2], output_rows: u32) {
         let output_rows = u64::from(output_rows);
         let rows = [output_rows, output_rows.div_ceil(2)];
         for ((id, plane), rows) in planes.into_iter().zip(rows) {
-            #[cfg(unix)]
-            let apart = plane.surface.is_some();
-            #[cfg(windows)]
-            let apart = plane.surface.is_some() || plane.drawn.is_some();
-            if !plane.cached || apart || rows <= plane.height {
+            if !plane.cached || plane.in_surface() || rows <= plane.height {
                 continue;
             }
             let Some(place) = self.entry(id).and_then(|e| e.place) else {

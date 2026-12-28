@@ -7,9 +7,9 @@
 //!   added. All run on the threads of rt's completion side, called its completion thread here: the
 //!   one that waits on the GPU, `m2v-complete`, `m2v-host` for what comes due while it waits, or an
 //!   `m2v-standby` while a handler keeps one of those. A queue's handlers run one at a time, in its
-//!   order. Those of two queues, and notifications, begin in the order they came due, one once the
-//!   one before it returned, has run for 10 ms or waits in a call of rt's: so two may overlap, and
-//!   nothing that one owes another queue is left to its handler (`super::owed_merges`). Core's
+//!   order. Between those of two queues, and notifications, no order is kept, as Metal keeps none,
+//!   not even where one's work waited on the GPU for the other's: so nothing that a handler owes
+//!   another queue is left to it (`super::owed_merges`). Core's
 //!   submission handlers run before its scheduled handlers, and its completion-seen handlers before
 //!   its completed handlers, whatever the order they were added in: so the command buffer holds
 //!   each kind until its commit, which hands rt one scheduled handler that runs the submission
@@ -62,17 +62,21 @@
 //!   A line right after it says when the loss came against the GPU's last completion rt saw
 //!   (rt's `Device::loss_timing`, set with `Device::loss`): how long before the loss the
 //!   completion thread last saw the device's work complete, and how many command buffers were in
-//!   flight then, or that it saw none complete; how long the failing call was inside the driver,
-//!   where rt timed it (its submit thread's `vkQueueSubmit2`, its completion thread's wait), and,
-//!   for a failing `vkQueueSubmit2`, whether one of rt's frees ran beside it; rt's frees in flight
-//!   at the loss; and the ranges rt freed in the second before the loss, as a fault report names
-//!   them (or that rt gave no time of the loss, which it gives for every loss it knows). Where rt
-//!   named the call, the fault's lines follow
-//!   (`super::fault`): the driver's report of the fault (rt's `DeviceLoss::fault`, or that rt
-//!   read none, then rt's record of the last command buffers, read from the device), and each
-//!   address it names placed among the decoders' live objects, with
-//!   the nearest below and above where none holds it, and among the tables' objects' ranges
-//!   released before the loss. Two lines
+//!   flight then, or that it saw none complete; who met the loss (rt's `LossMetBy`: its submit
+//!   thread, its completion thread, or this crate, which reported it); how long the failing call
+//!   was inside the driver, where rt timed it (its submit thread's `vkQueueSubmit2`, its completion
+//!   thread's wait), and, for a failing `vkQueueSubmit2`, whether one of rt's frees ran beside it;
+//!   rt's frees in flight at the loss; the ranges rt freed in the second before the loss, as a
+//!   fault report names them; and the command buffers in flight, the oldest first, each with how
+//!   far the GPU came in it (rt's `GpuProgress`: not begun, begun and not ended, ended, or that the
+//!   driver gave no timestamps) and the pipelines it holds (or that rt gave no time of the loss,
+//!   which it gives for every loss it knows). The next names the device's driver with its version
+//!   and the host's system with its own ([`DeviceLoss::driven_by`]), as a report made later may
+//!   come from a host updated since. Where rt named the call, the fault's lines follow
+//!   (`super::fault`): the driver's report of the fault (rt's `DeviceLoss::fault`, or that rt read
+//!   none, then rt's record of the last command buffers, read from the device), and each address it
+//!   names placed among the decoders' live objects, with the nearest below and above where none
+//!   holds it, and among the tables' objects' ranges released before the loss. Two lines
 //!   follow, whether rt named the call or not: the command buffers committed and
 //!   not complete, the oldest committed first, each with its context, its commit's time and its
 //!   encoders' kinds, and, for one of the host's own, what its encoders render into and bind and
@@ -106,8 +110,10 @@
 //!   `OutOfMemory` (8) where rt gave it no error of its own: its status, once rt's is completed,
 //!   is an error, and its error, then, that one. One its caller failed for a blit or compute
 //!   command answered as dropped (`super::blit`, [`Stop::answer`]), or for a command it added for
-//!   itself that rt refused (`CommandBuffer::fail_internal`), ends so with `Internal` (1). The
-//!   first set is the one it ends with.
+//!   itself that rt refused (`CommandBuffer::fail_internal`), ends so with `Internal` (1), and so
+//!   does one with an execution of dispatches rt refused as it recorded it at the commit
+//!   (`super::icb`), where its refusal at the call would have been answered as dropped. The first
+//!   set is the one it ends with.
 //! - **Encoders**: blit encoders ([`super::blit`]), compute encoders ([`super::compute`]), of
 //!   the serial dispatch type or the descriptor's (another value is Metal's refusal, nil), and
 //!   render encoders ([`super::render`]) of the pass the descriptor keeps
@@ -204,6 +210,7 @@ use crate::core::platform::command::{
 };
 use crate::core::platform::event::EventRef;
 use crate::core::platform::os::Clock as _;
+use crate::core::platform::stage::held_past_breaches;
 use crate::core::platform::types::{CommandBufferStatus, NsErrorText};
 use crate::core::platform::values::{ComputePassDesc, NilCause, RenderPassDesc};
 use crate::core::platform::{Handle, ObjId, Platform};
@@ -761,6 +768,8 @@ pub struct DeviceLoss {
     /// Its GPU's DXGI adapter's LUID (`HostGpu::luid`), which [`at_loss`]'s line is given; `None`
     /// where the device names none.
     luid: Option<[u8; 8]>,
+    /// The device's driver with its version, as the driver names both; empty where nothing told it.
+    driver: String,
 }
 
 impl DeviceLoss {
@@ -781,7 +790,13 @@ impl DeviceLoss {
             watch,
             flights: Arc::default(),
             luid: None,
+            driver: String::new(),
         }
+    }
+
+    /// The loss of a device whose driver is `driver`, its name and version.
+    pub fn driven_by(self, driver: String) -> DeviceLoss {
+        DeviceLoss { driver, ..self }
     }
 
     /// The loss of a device on the DXGI adapter of `luid` (`HostGpu::luid`), which [`at_loss`]'s
@@ -906,6 +921,14 @@ impl DeviceLoss {
             "reims-vgpu: the rt platform's device on {} at its loss: {timing}\n",
             self.gpu
         ));
+        if !self.driver.is_empty() {
+            say_lost(&format!(
+                "reims-vgpu: the rt platform's device on {} at its loss: its driver is {}, on {}\n",
+                self.gpu,
+                self.driver,
+                crate::os::host_version()
+            ));
+        }
         // The driver's report of the fault, its addresses placed (`super::fault`).
         if let Some(loss) = &loss {
             for line in self.watch.lines(&self.gpu, loss.fault.as_deref(), when) {
@@ -1360,6 +1383,7 @@ fn completed_info(made: &rt::CommandBuffer, failure: &Failure, failed: &Failed) 
             status: CommandBufferStatus::ERROR,
             error: failed.code().map(refused_error),
             gpu_times_ns: None,
+            submitted_ns: None,
         };
     }
     let (start, end) = (made.gpu_start_time(), made.gpu_end_time());
@@ -1367,6 +1391,7 @@ fn completed_info(made: &rt::CommandBuffer, failure: &Failure, failed: &Failed) 
         status: status_of(made, failed),
         error: error_of(made, failure, failed),
         gpu_times_ns: (start != 0 && end >= start).then_some((start, end)),
+        submitted_ns: Some(made.kernel_end_time()).filter(|&at| at != 0),
     }
 }
 
@@ -1376,6 +1401,20 @@ fn refused_error(code: i64) -> NsErrorText {
         domain: ERROR_DOMAIN.to_owned(),
         code,
         description: "its commit was refused, and none of its work ran".to_owned(),
+    }
+}
+
+/// Reports `errors`, why rt refused executions of dispatches it recorded at the commit
+/// (`super::icb`), and fails the command buffer with `Internal` (1), by `failed`, where it would
+/// have failed for one refused at its call ([`Stop::answer`]). Run before core's handlers, so the
+/// guest learns of the error with the completion.
+fn refused_at_commit(errors: Vec<rt::Error>, failed: &Failed) {
+    for error in errors {
+        let stop = Stop::Rt(error);
+        if stop.answer().dropped() {
+            failed.fail(ERROR_INTERNAL);
+        }
+        super::blit::report("executeCommandsInBuffer: at the commit", stop);
     }
 }
 
@@ -1544,6 +1583,7 @@ impl RtObj<RtCommandBuffer> {
             // device's hang is the first it ends in flight (the module's docs). Its GPU times join
             // the pacing line's GPU time (`crate::pacing`).
             let failure = Arc::clone(&self.failure);
+            let failed = self.kept.3.clone();
             let left = Arc::clone(&self.handed);
             #[cfg(test)]
             let unrun = self.unrun.load(Ordering::SeqCst);
@@ -1555,6 +1595,7 @@ impl RtObj<RtCommandBuffer> {
                     #[cfg(test)]
                     let error = error.or(unrun.then_some(rt::CommandBufferError::OutOfMemory));
                     failure.completed(error);
+                    refused_at_commit(made.take_refused_executions(), &failed);
                     let signals = std::mem::take(&mut left.left.lock().signals);
                     if error == Some(rt::CommandBufferError::OutOfMemory) {
                         signal_unrun(
@@ -1666,9 +1707,9 @@ impl RtObj<RtCommandBuffer> {
                     Arc::clone(self.device.owed_merges()),
                 ))?;
                 super::copied::declare(&self.rt, &escaped, writes_unbound)?;
-                super::copied::copy_in(&copies);
-                if let Err(error) = self.kept.takes().take(&self.device) {
-                    self.kept.refused(&error);
+                super::copied::copy_in(&copies).map_err(|no_base| no_base.error())?;
+                if let Err(NilCause::Memory) = self.kept.takes().take(&self.device) {
+                    self.kept.3.fail(ERROR_OUT_OF_MEMORY);
                 }
                 // Not complete until its first completed handler runs, which a refusal never runs.
                 let loss = &self.failure.loss;
@@ -1697,7 +1738,16 @@ impl RtObj<RtCommandBuffer> {
                 if let Some(card) = &card {
                     card.commits();
                 }
-                let committed = self.rt.commit();
+                // An execution of dispatches it records now (`super::icb`) may run a kernel no
+                // dispatch waited for: the commit waits for its stage's fill, and is made again. rt
+                // keeps a breach, and refuses that execution alone for it.
+                let commits = || self.rt.commit();
+                let committed = held_past_breaches(
+                    self.device.stage_fills(),
+                    commits,
+                    super::stage::unfilled_at_dispatch,
+                )
+                .map_err(|refused| refused.error);
                 if called != 0 {
                     let ns = crate::core::trip::stamp().saturating_sub(called);
                     crate::core::trip::set_commit(called, ns);
@@ -1798,7 +1848,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
     }
 
     /// Run first of the scheduled handlers, on rt's completion thread once the command buffer is
-    /// scheduled: rt fixes its place in its queue's order at the commit.
+    /// scheduled: rt fixes its place in its queue's order at the commit. Not rt's submitted
+    /// handler, which runs later where the queue has no room: the guest's records may not wait for
+    /// that (reims-vgpu's `graphics::decode::cmdbuf`, "At the platform's scheduling").
     fn add_submission_handler(&self, block: ScheduledHandler) {
         let handler = scheduled(block);
         self.hold("addSubmissionHandler", |h| &mut h.submission, handler);
@@ -2455,7 +2507,8 @@ mod tests {
     /// command buffer committed after it ends with Metal's `MTLCommandBufferErrorInternal` (1),
     /// its status an error, as its completed handler is told, and the device's line names the
     /// reported call and result, the line right after it rt's timing of the loss (rt's
-    /// `Device::loss_timing`; the module's docs, "A lost device's line").
+    /// `Device::loss_timing`; the module's docs, "A lost device's line"), which says that the loss
+    /// was reported and not met by a thread of rt's.
     #[test]
     fn a_loss_reported_to_rt_is_the_device_s_and_its_line_names_the_call_on_vulkan() {
         let platform = RtPlatform::new();
@@ -2502,6 +2555,20 @@ mod tests {
             next.ends_with(&format!(" at its loss: {timing}\n")),
             "{next:?}"
         );
+        assert_eq!(timing.met_by, rt::LossMetBy::Consumer);
+        assert!(
+            next.contains("; the consumer reported the loss; "),
+            "{next:?}"
+        );
+        // Then its driver and the host's system, each with its version.
+        let gpu = next.split(" at its loss: ").next().expect("a first part");
+        let named = format!("{gpu} at its loss: its driver is ");
+        let named: Vec<&String> = (said.iter()).filter(|l| l.starts_with(&named)).collect();
+        let on = format!(", on {}\n", crate::os::host_version());
+        assert_eq!(named.len(), 1, "{said:?}");
+        assert!(named[0].ends_with(&on), "{named:?}");
+        assert!(named[0].contains(&device.facts().driver), "{named:?}");
+        assert!(on.bytes().any(|b| b.is_ascii_digit()), "a version: {on:?}");
     }
 
     /// On the GPU the test holds, the decoders are asked for the pipeline states created near the
@@ -2690,12 +2757,23 @@ mod tests {
             ),
             "{left}"
         );
+        // The settle says how many are left as soon as it has counted them, before any is let go.
+        let (counted, count) = std::sync::mpsc::channel::<usize>();
         let settling = {
             let device = device.clone_ref();
+            let bounds = SettleBounds {
+                notice: Duration::ZERO,
+                ..within(Duration::from_secs(10))
+            };
             std::thread::Builder::new()
-                .spawn(move || device.settle(within(Duration::from_secs(10)), &mut |_| {}))
+                .spawn(move || {
+                    device.settle(bounds, &mut |left| {
+                        let _ = counted.send(left);
+                    })
+                })
                 .expect("a thread")
         };
+        assert_eq!(count.recv(), Ok(1));
         shared.set_signaled_value(1);
         // Complete, its handler holding: not settled. (Its wait would wait for the handler.)
         let until = Instant::now() + Duration::from_secs(10);
@@ -3350,7 +3428,8 @@ mod tests {
     }
 
     /// Command buffers on the GPU the test holds: handlers in core's order whatever the order
-    /// added, each completed handler told the status and GPU times; a handler added after the
+    /// added, each completed handler told the status, the GPU times and when the buffer went to
+    /// the GPU, between its commit and its GPU start; a handler added after the
     /// commit, and a second commit, refused and counted, and no part once committed; signals
     /// and waits on an event and a shared event across queues; nil events refused and counted; a
     /// render encoder Metal refuses nil and counted; a wait in a scheduled handler refused,
@@ -3384,6 +3463,7 @@ mod tests {
         first.add_completion_seen_handler(see("seen"));
         first.add_submission_handler(note("submission"));
         let before = counted(metal);
+        let committed = rt::host_time();
         assert_eq!(first.commit(), Ok(()));
         first.add_completed_handler(see("late"));
         assert_eq!(first.commit(), Ok(()));
@@ -3401,6 +3481,9 @@ mod tests {
             assert_eq!(info.error, None);
             let (start, end) = info.gpu_times_ns.expect("GPU times");
             assert!(start != 0 && start <= end, "{start} {end}");
+            let submitted = info.submitted_ns.expect("when it went to the GPU");
+            let lies = committed <= submitted && submitted <= start;
+            assert!(lies, "{committed} {submitted} {start}");
         }
         drop(order);
 

@@ -130,6 +130,22 @@
 //! host (car 12, `submit_probe`), 0.26 ms of it from the take (11-03). Any other buffer gets it at
 //! its commit, behind an order on the GPU ([`Line`]), or at its scheduling.
 //!
+//! **At the platform's scheduling, not its submission.** The runtime can also run a handler as a
+//! buffer is submitted, on its submit thread (`add_submitted_handler`), about 13,600 instructions
+//! and one context switch cheaper a buffer (counted by metal2vulkan on a Radeon 780M). At 1,000
+//! buffers a second that is well under 1% of a core, and the records stay where they are, as the
+//! two points differ. The runtime runs a scheduled handler even while it holds the buffer back
+//! because its queue has no room; it submits that buffer only once an earlier one completes.
+//! - A buffer that waits for an event or a compile, and one behind it, would let its queue go, and
+//!   post the `CB_SUBMITTED` its process waits for, up to a completion late. The stand-in of one
+//!   that waits holds its queue too.
+//! - One with a scheduled handler or waiter (`SCHEDULED_WANTED`, a present's handler among them)
+//!   would run it as late.
+//! - Any other could post there, but an app that reads its status would find it `Committed` for
+//!   longer, and a queue's records, posted from two threads, would need an order between them.
+//!
+//! The runtime also drops a submitted handler unrun where the buffer ends before its submission.
+//!
 //! **Two kinds of failure.** A message or op that will not parse structurally — a
 //! short message, a bad `len`, an op body too short for a header — is a protocol
 //! error, reported as a [`DecodeError`] and the work abandoned. A structurally
@@ -226,7 +242,7 @@ use super::super::completion::{
 use super::super::standstill::{Committed, Standstill};
 use super::super::{present, rt_now};
 use super::commit_order::Until;
-use super::completions::{CompletionTurn, Completions, Post};
+use super::completions::{CompletionTurn, Completions};
 use super::early::{Early, Recording};
 use super::early_copy::EarlyCopy;
 use super::helpers::{Hand, Slots};
@@ -235,7 +251,7 @@ use super::own_copy::Place;
 use super::prepass::{Ahead, state_named, states_named};
 use super::sequencer::Ticket;
 use super::shares::FanOut;
-use super::split::{Estimate, PACE_WAIT_MOST, Parts, Progress, QueueRate, SplitHold};
+use super::split::{PACE_WAIT_MOST, Parts, Progress, QueueRate, SplitHold, Work};
 use super::surface_cache::shapes::ShapeRef;
 use super::surface_cache::{FENCE_REFUSED, Failure, Reach, SyncLanding, SyncsBefore, Uses};
 use super::surface_order::{AheadEntry, Marks, Signalled};
@@ -271,11 +287,18 @@ fn posted_behind(
     synced: Option<SyncLanding>,
     completed: bool,
     before: SyncsBefore,
-    end: Box<dyn FnOnce() + Send>,
+    end: impl FnOnce() + Send + 'static,
 ) {
+    let after_sync = move || {
+        if before.is_empty() {
+            end();
+        } else {
+            before.then(Box::new(end));
+        }
+    };
     match synced {
-        Some(synced) => synced.then(completed, Box::new(move || before.then(end))),
-        None => before.then(end),
+        Some(synced) => synced.then(completed, Box::new(after_sync)),
+        None => after_sync(),
     }
 }
 
@@ -664,17 +687,18 @@ impl Line {
 
     /// Posts, in commit order, the records of every buffer up to and including `last` (one
     /// [`Self::committed`] noted), each `CB_SUBMITTED` ahead of its `CB_SCHEDULED`, and lets them
-    /// leave. Posted at most once each, whoever posts them.
+    /// leave. Posted at most once each, whoever posts them. Nothing where `last` left already: its
+    /// record and those before it are posted, and those behind it may wait for an event.
     fn post_through(&self, last: &Arc<Scheduled>) {
         let mut line = self.line.lock();
-        while let Some((submitted, scheduled)) = line.pop_front() {
+        let Some(at) = (line.iter()).position(|(_, scheduled)| Arc::ptr_eq(scheduled, last)) else {
+            return;
+        };
+        for (submitted, scheduled) in line.drain(..=at) {
             if let Some(submitted) = &submitted {
                 submitted.post();
             }
             scheduled.post();
-            if Arc::ptr_eq(&scheduled, last) {
-                break;
-            }
         }
     }
 }
@@ -796,6 +820,8 @@ pub(super) struct InFlight {
     stands: Arc<Standstill>,
     /// Its number there from its commit, where it is a whole buffer's.
     stood: Option<u64>,
+    /// The context whose buffer it is a part of, where it is one committed before the last.
+    part_of: Option<u32>,
     committed: bool,
     /// Its queue's buffers committed and not completed as it was committed, for the trip
     /// ([`trip::idle`]).
@@ -816,6 +842,7 @@ impl InFlight {
             out: Arc::clone(out),
             stands: Arc::clone(stands),
             stood: None,
+            part_of: None,
             committed: false,
             depth: 0,
         }
@@ -835,6 +862,13 @@ impl InFlight {
         self
     }
 
+    /// [`Self::commits`], of a part before the last of a buffer of `context`'s: its completion is
+    /// one of the context's.
+    fn commits_part(mut self, context: u32) -> InFlight {
+        self.part_of = Some(context);
+        self.commits()
+    }
+
     /// [`Self::commits`], of the guest's buffer `buffer` itself or its last part: from now on it is
     /// one of those the GPU stands still on ([`Standstill`]).
     fn commits_whole(mut self, buffer: Committed) -> InFlight {
@@ -847,7 +881,7 @@ impl Drop for InFlight {
     fn drop(&mut self) {
         if self.committed {
             self.out.fetch_sub(1, Ordering::AcqRel);
-            self.stands.completed(self.stood);
+            self.stands.completed(self.stood, self.part_of);
         }
         self.count.fetch_sub(1, Ordering::AcqRel);
     }
@@ -881,6 +915,8 @@ pub(super) struct Splitting {
     stands: Arc<Standstill>,
     /// When the walk of the part it is walking began.
     since: MonoTime,
+    /// The dispatches of that part, for the estimate of its GPU time ([`Work`]).
+    work: Work,
     /// Its context's gate, from its first part's commit to its last ([`SplitHold`]).
     hold: Option<SplitHold>,
     /// What its parts before the last found ([`Parts`]).
@@ -909,6 +945,9 @@ struct Walked<P: Platform> {
     outcome: RaiseResult<Result<(), DecodeError>>,
     /// The shapes the walk saw written ([`GraphicsDecoder::note_shape`]).
     shapes: Vec<(u64, ShapeRef)>,
+    /// The shapes, by block and id, whose whole extent was already copied into their cache's
+    /// buffer after their last write in this chunk ([`GraphicsDecoder::reconcile_shapes`]).
+    shapes_in_buffer: Vec<(u64, u64)>,
     /// The shapes, by block and id, whose views the walk named ([`GraphicsDecoder::note_named`]).
     named: Vec<(u64, u64)>,
     /// The blocks whose caches' buffers the walk named an object over
@@ -1090,12 +1129,27 @@ pub(crate) struct Begun<P: Platform> {
 /// and its post at its decode ([`video::Landed`]), which posts its record.
 type TurnCell = Arc<Mutex<Option<CompletionTurn>>>;
 
+/// The platform end owns the turn, except where a decode may post the record first.
+enum EndTurn {
+    Owned(CompletionTurn),
+    Shared(TurnCell),
+}
+
+impl EndTurn {
+    fn take(self) -> Option<CompletionTurn> {
+        match self {
+            Self::Owned(turn) => Some(turn),
+            Self::Shared(cell) => cell.lock().take(),
+        }
+    }
+}
+
 /// What a command buffer's completion handler ends besides its record: its turn of its completion
-/// post ([`TurnCell`]), and, where it may post its completion at its decode, its decode's place
+/// post ([`EndTurn`]), and, where it may post its completion at its decode, its decode's place
 /// among those completed ahead of their ends ([`super::surface_order::CompletedAhead`]) and what
 /// its end tells once that post is on its ring ([`BothDone`], [`super::AheadSinks::finished`]).
 struct Ending<P: Platform> {
-    turn: TurnCell,
+    turn: EndTurn,
     entry: Option<AheadEntry<P>>,
     after: Option<(Arc<BothDone>, FinishedSink)>,
 }
@@ -1105,7 +1159,7 @@ impl<P: Platform> Ending<P> {
     /// ahead.
     fn of(turn: CompletionTurn) -> Self {
         Ending {
-            turn: Arc::new(Mutex::new(Some(turn))),
+            turn: EndTurn::Owned(turn),
             entry: None,
             after: None,
         }
@@ -2835,6 +2889,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                         (recorded.as_ref()).map_or(0, |r| r.walked.as_nanos() as u64),
                     ),
                 ),
+                work: Work::default(),
                 hold: None,
                 parts: None,
                 whole: false,
@@ -2939,20 +2994,21 @@ impl<P: Platform> GraphicsDecoder<P> {
         let after = (self.sinks.ahead.as_ref())
             .filter(|_| landed.is_some())
             .map(|sinks| (Arc::new(BothDone::default()), Arc::clone(&sinks.finished)));
-        let ending = Ending {
-            turn: Arc::new(Mutex::new(Some(turn))),
-            entry,
-            after,
+        let (turn, at_decode) = match &after {
+            Some((both, _)) => {
+                let shared = Arc::new(Mutex::new(Some(turn)));
+                let post = self.post_at_decode(
+                    cb_obj_id,
+                    seqno,
+                    (&shared, both),
+                    &line,
+                    scheduled.clone(),
+                );
+                (EndTurn::Shared(shared), Some(post))
+            }
+            None => (EndTurn::Owned(turn), None),
         };
-        let at_decode = (ending.after.as_ref()).map(|(both, _)| {
-            self.post_at_decode(
-                cb_obj_id,
-                seqno,
-                (&ending.turn, both),
-                &line,
-                scheduled.clone(),
-            )
-        });
+        let ending = Ending { turn, entry, after };
         // Register the submission and completion paths and commit: no scheduled or completed
         // handler, so the platform posts the buffer's records from the runtime's own threads, as
         // they tell of it, waking no handler thread; and none to submit where its records
@@ -3039,6 +3095,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             // blocks whose caches' buffers it named objects over told first.
             Some(mut uses) => {
                 uses.saw_shapes_written(self.shapes_written.borrow_mut().drain(..));
+                uses.saw_shapes_in_buffer(self.shapes_in_buffer.borrow_mut().drain(..));
                 uses.saw_named(self.shapes_named.borrow_mut().drain(..));
                 uses.saw_over_cache(self.over_caches.borrow_mut().drain(..));
                 self.surface_caches
@@ -3104,11 +3161,11 @@ impl<P: Platform> GraphicsDecoder<P> {
                 false => cb_complete(cb_obj_id, seqno, 0, 0, None),
             };
             kept.posted();
-            let post: Post = Box::new(move || match &sink {
+            let post = move || match &sink {
                 Some(sink) => sink(record, Box::new(move || both.came(None))),
                 None => both.came(None),
-            });
-            turn.finish(Some(post));
+            };
+            turn.finish(post);
         })
     }
 
@@ -3603,15 +3660,10 @@ impl<P: Platform> GraphicsDecoder<P> {
             let completed = info.error.is_none();
             // Posted at its decode: the record is the guest's, or is on its way there in its turn,
             // and its buffer's work is done now. What waits for its end is told once both are.
-            let Some(turn) = turn.lock().take() else {
+            let Some(turn) = turn.take() else {
                 // Its synchronizes' staged copies land all the same.
                 if let Some(signals) = signals {
-                    posted_behind(
-                        synced,
-                        completed,
-                        before,
-                        Box::new(move || signals.finish()),
-                    );
+                    posted_behind(synced, completed, before, move || signals.finish());
                 }
                 drop(entry);
                 let both = after.as_ref().map(|(both, _)| Arc::clone(both));
@@ -3668,7 +3720,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             if finished != 0 {
                 trip::time(trip::Stage::Ours, finished - entered);
             }
-            let post: Post = Box::new(move || {
+            let post = move || {
                 if finished != 0 {
                     trip::since(trip::Stage::Order, finished);
                     trip::set_down(from, gpu_end);
@@ -3682,17 +3734,17 @@ impl<P: Platform> GraphicsDecoder<P> {
                 if finished != 0 {
                     trip::set_down(0, 0);
                 }
-            });
+            };
             // Posted once its synchronizes' staged copies, and those it completed behind, are in
             // the pages, on the caches' own threads, so a read of the pages after the completion
             // sees them.
-            let end = Box::new(move || {
+            let end = move || {
                 if let Some(signals) = signals {
                     signals.finish();
                 }
-                turn.finish(Some(post));
+                turn.finish(post);
                 drop(entry);
-            });
+            };
             posted_behind(synced, completed, before, end);
         })
     }
@@ -3741,7 +3793,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     }
 
     /// At an encoder's end, `rest` the ops left after it: where the part of the buffer walked
-    /// since the last is long enough to cut ([`Estimate::cuts`]: [`Self::split_after`] where no
+    /// since the last is long enough to cut ([`Pace::cuts`](super::split::Pace::cuts): [`Self::split_after`] where no
     /// command buffer its queue committed is incomplete, else by its estimated GPU time,
     /// [`Self::behind_work`]), an encoder begins in `rest` ([`encoder_follows`]), its queue holds
     /// room for another command buffer, the buffer could be committed now
@@ -3759,17 +3811,16 @@ impl<P: Platform> GraphicsDecoder<P> {
         let Some(s) = split.as_mut().filter(|s| !s.whole) else {
             return Ok(());
         };
+        s.work.encoder_end();
         let clock = self.shared.platform.clock();
-        let walked = clock.now_mono().saturating_duration_since(s.since);
-        let behind = self.behind_work(&s.out);
-        let estimate = (s.parts.as_ref()).map_or_else(
-            || s.rate.get().map_or(Estimate::Unknown, Estimate::Rate),
-            |parts| parts.estimate(),
-        );
-        let cuts = if behind {
-            estimate.cuts(walked)
+        let walk = clock.now_mono().saturating_duration_since(s.since);
+        let cuts = if self.behind_work(&s.out) {
+            let mut pace = (s.parts.as_ref()).map_or_else(|| s.rate.pace(), |parts| parts.pace());
+            // Unpaced, a long buffer's short parts would fill its queue, and the rest go as one.
+            pace.long = pace.long.filter(|_| s.paced && self.paces_here());
+            pace.cuts(s.work.part(walk))
         } else {
-            walked >= self.split_after()
+            walk >= self.split_after()
         };
         if !cuts
             || !encoder_follows(rest)
@@ -3778,7 +3829,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         {
             return Ok(());
         }
-        let cut = self.cut_part(cb, s, walked, |cb| cb.split())?;
+        let cut = self.cut_part(cb, s, walk, |cb| cb.split())?;
         if let Some(parts) = cut {
             if s.paced && self.paces_here() {
                 s.paced = self.pace(&parts, s.context, &s.marks);
@@ -3788,7 +3839,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         Ok(())
     }
 
-    /// Hands the platform the part of the buffer walked so far, `walked` long, with `cut`
+    /// Hands the platform the part of the buffer walked so far, `walk` long, with `cut`
     /// ([`CommandBuffer::split`] or [`CommandBuffer::split_pass`]), and goes on in the command
     /// buffer it answers, `cb` from then on: the buffer's parts so far, or `None` where its
     /// context's gate is another's, or the platform keeps the buffer whole, which it then is from
@@ -3797,7 +3848,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         &self,
         cb: &mut P::CommandBuffer,
         s: &mut Splitting,
-        walked: Duration,
+        walk: Duration,
         cut: impl FnOnce(&P::CommandBuffer) -> RaiseResult<Option<P::CommandBuffer>>,
     ) -> RaiseResult<Option<Arc<Parts>>> {
         let clock = self.shared.platform.clock();
@@ -3813,9 +3864,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             Arc::clone((s.parts).get_or_insert_with(|| Arc::new(Parts::on(Arc::clone(&s.rate)))));
         // The part's own place among its queue's command buffers, until its completion; the
         // buffer's goes on to its last part.
-        let place = InFlight::new(&s.in_flight, &s.out, &s.stands).commits();
-        let at = (walked, clock.now_mono());
-        cb.add_completion_seen_handler(parts.part_handler(place, Some(at)));
+        let place = InFlight::new(&s.in_flight, &s.out, &s.stands).commits_part(s.context);
+        let part = (std::mem::take(&mut s.work).part(walk), clock.now_mono());
+        cb.add_completion_seen_handler(parts.part_handler(place, Some(part)));
         self.name_firsts();
         match cut(&*cb)? {
             Some(next) => {
@@ -3895,6 +3946,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 reims_vgpu_vulkan::answer::count_kind(PASS_KEPT_ORDER);
             }
         } else {
+            s.work.other();
             let cut = self.cut_part(cb, s, walked, |cb| cb.split_pass(enc))?;
             if cut.is_some() {
                 s.since = clock.now_mono();
@@ -4044,6 +4096,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         (self.shared.walks_begun).fetch_add(1, Ordering::Relaxed);
         self.find_named(ops);
         self.shapes_written.borrow_mut().clear();
+        self.shapes_in_buffer.borrow_mut().clear();
         self.shapes_named.borrow_mut().clear();
         self.over_caches.borrow_mut().clear();
         self.failed.set(Failure::None);
@@ -4300,6 +4353,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             cb,
             outcome,
             shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
+            shapes_in_buffer: std::mem::take(&mut *self.shapes_in_buffer.borrow_mut()),
             named: std::mem::take(&mut *self.shapes_named.borrow_mut()),
             over: std::mem::take(&mut *self.over_caches.borrow_mut()),
             failure: self.failed.take(),
@@ -4407,6 +4461,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 cb: walked_into,
                 outcome,
                 shapes,
+                shapes_in_buffer,
                 named,
                 over,
                 failure,
@@ -4427,6 +4482,12 @@ impl<P: Platform> GraphicsDecoder<P> {
             if let Some(names) = self.work_names.borrow().as_ref() {
                 names.note_firsts(compute, render);
             }
+            merge_in_buffer(
+                &mut self.shapes_in_buffer.borrow_mut(),
+                &ids(&self.shapes_written.borrow()),
+                &ids(&shapes),
+                &shapes_in_buffer,
+            );
             self.shapes_written.borrow_mut().extend(shapes);
             let mut seen = self.shapes_named.borrow_mut();
             for shape in named {
@@ -4478,7 +4539,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             };
             let place = (place
                 .unwrap_or_else(|| InFlight::new(&deal.in_flight, &deal.out, &deal.stands)))
-            .commits();
+            .commits_part(s.context);
             let parts = Arc::clone(
                 (s.parts).get_or_insert_with(|| Arc::new(Parts::on(Arc::clone(&s.rate)))),
             );
@@ -4660,7 +4721,16 @@ impl<P: Platform> GraphicsDecoder<P> {
         if written.is_empty() && over.is_empty() {
             return;
         }
-        self.fail(self.surface_caches.reconcile_shapes(cb, &written, &over));
+        let (failure, in_buffer) = self.surface_caches.reconcile_shapes(cb, &written, &over);
+        self.fail(failure);
+        if !in_buffer.is_empty() {
+            let mut noted = self.shapes_in_buffer.borrow_mut();
+            for pair in in_buffer {
+                if !noted.contains(&pair) {
+                    noted.push(pair);
+                }
+            }
+        }
     }
 
     /// [`Self::walk_ops`]'s walk, `encoder` the one it holds open, `split` where it may commit
@@ -4729,6 +4799,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                         Ok(rest) => ops = rest,
                         Err(e) => return Ok(Err(e)),
                     }
+                    if let Some(s) = split.as_mut() {
+                        s.work.other();
+                    }
                     continue;
                 }
                 RGFX_OP_GROUP_COMPUTE => {
@@ -4740,6 +4813,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                     if !(marks.drops_draws() && compute::dispatches(tag)) {
                         if compute::dispatches(tag) {
                             self.first_dispatch();
+                            if let Some(s) = split.as_mut() {
+                                s.work.dispatch(tag, body);
+                            }
                         }
                         match compute::decode_op(tag, body, self, enc, marks) {
                             Ok(true) => {}
@@ -4767,6 +4843,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                     let Some(OpenEncoder::Video(session)) = encoder.as_ref() else {
                         return Err(no_encoder(tag, "video"));
                     };
+                    if let Some(s) = split.as_mut() {
+                        s.work.other();
+                    }
                     let landings = (&mut events.landings, &mut events.decodes);
                     match video::decode_op(tag, body, self, session, cb, landings) {
                         Ok(true) => {}
@@ -5645,6 +5724,31 @@ fn helper_chunks(chunks: &[Range<usize>]) -> Vec<bool> {
     helper
 }
 
+/// The shapes `shapes`, each by its block and id.
+fn ids(shapes: &[(u64, ShapeRef)]) -> Vec<(u64, u64)> {
+    (shapes.iter().map(|(block, shape)| (*block, shape.id()))).collect()
+}
+
+/// Takes a dealt chunk's shapes into `held`, the shapes, by block and id, whose last write their
+/// cache's buffer holds whole: `written` the chunk wrote, `whole` those whose write it copied into
+/// the buffer, `before` those the chunks taken before it wrote. A shape is held only where every
+/// chunk that wrote it copied it: this thread's chunk also carries what earlier ones of its own
+/// noted, so its word is no answer to a helper's chunk between them that copied nothing.
+fn merge_in_buffer(
+    held: &mut Vec<(u64, u64)>,
+    before: &[(u64, u64)],
+    written: &[(u64, u64)],
+    whole: &[(u64, u64)],
+) {
+    for shape in written {
+        if !whole.contains(shape) {
+            held.retain(|h| h != shape);
+        } else if !before.contains(shape) && !held.contains(shape) {
+            held.push(*shape);
+        }
+    }
+}
+
 /// What the trace's `cenc` counts of a command buffer's op stream `ops`, read only while the
 /// trace is on: its ops, its encoders (their ends), its dispatches ([`compute::dispatches`]), and
 /// its fence updates and fence waits, of every encoder kind.
@@ -5978,6 +6082,29 @@ pub(super) mod tests {
     use super::*;
     use crate::platform::counted;
     use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
+
+    /// A dealt command buffer's shapes count as whole in their cache's buffer only where every chunk
+    /// that wrote one copied it there: this thread's third chunk, which carries its first one's
+    /// word, does not answer for a helper's second that wrote the shape and copied nothing.
+    #[test]
+    fn a_dealt_shape_is_whole_in_the_buffer_only_where_every_chunk_copied_it() {
+        const A: (u64, u64) = (1, 7);
+        const B: (u64, u64) = (1, 8);
+        type Chunk<'a> = (&'a [(u64, u64)], &'a [(u64, u64)]);
+        let merged = |chunks: &[Chunk<'_>]| {
+            let (mut held, mut before) = (Vec::new(), Vec::new());
+            for (written, whole) in chunks {
+                merge_in_buffer(&mut held, &before, written, whole);
+                before.extend_from_slice(written);
+            }
+            held
+        };
+        assert_eq!(merged(&[(&[A], &[A]), (&[B], &[B])]), [A, B]);
+        assert_eq!(merged(&[(&[A], &[A]), (&[A], &[A])]), [A]);
+        assert_eq!(merged(&[(&[A], &[A]), (&[A], &[])]), []);
+        // The first chunk's shapes were taken into this thread's own third.
+        assert_eq!(merged(&[(&[A], &[]), (&[A, B], &[A, B])]), [B]);
+    }
 
     /// One op: its header then its body, `len` the whole op.
     pub(in crate::graphics::decode) fn op(tag: u16, body: &[u8]) -> Vec<u8> {
@@ -6842,6 +6969,21 @@ pub(super) mod tests {
         }
     }
 
+    /// A session's create reads the driver's libraries in, so that its first decode finds their
+    /// code in memory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_video_session_reads_the_driver_s_libraries_ahead() {
+        let (p, mut dec) = setup();
+        let device = p.device();
+        let library = reims_vgpu_video::library_pages::testkit::DriverLibrary::loaded();
+        dec.set_video(Arc::new(FakeVideo(Arc::default(), p.device())));
+        library.take_back();
+        let create = video_session_create(40);
+        assert_eq!(dec.decode(&device, create.as_bytes()).unwrap(), Ok(()));
+        assert!(library.comes_in());
+    }
+
     /// A video session's `OBJECT_DESTROY` lets it go on the video worker: the session ends there,
     /// not on the thread that carries the destroy out.
     #[test]
@@ -7125,7 +7267,7 @@ pub(super) mod tests {
         drop(plain);
         let (device, mut dec, before) = made(true);
         let session = dec.require_video_session(40).unwrap();
-        session.session().restore(&[7, 9]);
+        assert!(session.session().restore(&[7, 9]));
         let values = dec.export_live_values(&device, &[]).unwrap();
         assert_eq!(values.video_sessions, [(40, vec![7, 9])]);
         assert_eq!(dec.decode(&device, encode().as_bytes()).unwrap(), Ok(()));
@@ -8652,6 +8794,67 @@ pub(super) mod tests {
         assert!(!r.dec.shared.completed_ahead.holds(BLOCK));
     }
 
+    /// A decode eligible to post early can still lose its turn to the platform end.
+    #[test]
+    fn a_late_decode_notice_cannot_post_a_second_completion() {
+        let (mut r, seen, records, ends) = video_posting();
+        let message = writes_cached_video(100, 1, true);
+        assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+        let landed = Arc::clone(&seen.landings.lock()[0]);
+        assert!(!landed.posted());
+        r.p.world().complete_all(CompleteOn::Caller);
+        let at_end = posted(&records);
+        assert_eq!(at_end.len(), 1);
+        assert_eq!((at_end[0].0, at_end[0].1), (100, RGFX_CB_OK));
+        landed.decoded();
+        assert_eq!(posted(&records), at_end);
+        assert!(
+            ends.lock().is_empty(),
+            "no completion went ahead of its end"
+        );
+    }
+
+    /// A decode told of as done once a later buffer of its queue is committed, its own
+    /// `CB_SCHEDULED` posted before that, posts its `CB_COMPLETE` alone: the later buffer waits for
+    /// an event, and its `CB_SUBMITTED` and `CB_SCHEDULED` go at its scheduling, not at the decode
+    #[test]
+    fn a_completion_at_a_decode_leaves_a_waiting_buffers_records_to_its_scheduling() {
+        const SUB: u32 = RGFX_EVT_CB_SUBMITTED;
+        const SCHED: u32 = RGFX_EVT_CB_SCHEDULED;
+        let (mut r, seen, records, _) = video_posting();
+        let event = RgfxSharedEventCreate {
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_SHARED_EVENT_CREATE,
+                size_of::<RgfxSharedEventCreate>(),
+                0,
+            ),
+            obj_id: 50,
+            initial_value: 0,
+        };
+        assert_eq!(r.dec.decode(&r.device, event.as_bytes()).unwrap(), Ok(()));
+        let before = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&before);
+        (r.dec).set_submitted_sink(Arc::new(move |m| sink.lock().push((SUB, m.cb_obj_id))));
+        let sink = Arc::clone(&before);
+        (r.dec).set_scheduled_sink(Arc::new(move |m| sink.lock().push((SCHED, m.cb_obj_id))));
+        let decode = writes_cached_video(101, 1, true);
+        assert_eq!(r.dec.decode(&r.device, &decode).unwrap(), Ok(()));
+        assert_eq!(*before.lock(), [(SCHED, 101)], "as it is committed");
+        r.p.world().hold_submissions();
+        let mut waits = event_op(RGFX_OP_WAIT_EVENT, 50, 1);
+        waits.extend(op(RGFX_OP_SUBMITTED, &[]));
+        let waits = command_buffer_message(102, 2, &waits);
+        assert_eq!(r.dec.decode(&r.device, &waits).unwrap(), Ok(()));
+
+        let landed = Arc::clone(&seen.landings.lock()[0]);
+        landed.decoded();
+        assert_eq!(posted(&records), [(101, RGFX_CB_OK, 0, 0)]);
+        assert_eq!(before.lock().len(), 1, "buffer 102 still waits");
+        r.p.world().release_submissions();
+        assert_eq!(before.lock()[1..], [(SUB, 102), (SCHED, 102)]);
+        r.p.world().complete_all(CompleteOn::Caller);
+    }
+
     /// A command buffer of a decode alone whose fill the platform refused at its begin, the CPU
     /// having written the surface since, fails: its completion waits for its platform end, which
     /// says so, where it was posted as a success at the decode before
@@ -8848,6 +9051,31 @@ pub(super) mod tests {
             assert_eq!(walk.join().unwrap(), Ok(()));
         });
         assert_eq!(seen.decodes.lock().len(), 2);
+    }
+
+    /// A video encode whose source is a decode's output, begun after the decode's completion went at
+    /// its decode, waits on the CPU for the decode's buffer's end before its session reads the
+    /// source. The guest's video driver gives each session a queue of its own.
+    #[test]
+    fn an_encode_after_a_decode_completed_ahead_waits_on_the_cpu_for_its_end() {
+        let (mut r, seen, records, _) = video_posting();
+        with_encode_session(&mut r);
+        let decode = writes_cached_video(100, 1, true);
+        assert_eq!(r.dec.decode(&r.device, &decode).unwrap(), Ok(()));
+        Arc::clone(&seen.landings.lock()[0]).decoded();
+        assert_eq!(posted(&records).len(), 1);
+        let message = on_queue(encodes_cached_video(200, 1, 0), 9);
+        let mut walker = r.dec.sender(None, super::super::Sinks::default());
+        std::thread::scope(|scope| {
+            let walk = scope.spawn(|| walker.decode(&r.p.device(), &message).unwrap());
+            assert!(
+                !encoded_within_patience(&seen, 0),
+                "the session read the output before the picture landed"
+            );
+            r.p.world().complete_all(CompleteOn::Caller);
+            assert_eq!(walk.join().unwrap(), Ok(()));
+        });
+        assert_eq!(*seen.encodes.lock(), [0]);
     }
 
     /// How long a test of a decode that waits for a buffer of its own queue gives its session to
@@ -9384,6 +9612,74 @@ pub(super) mod tests {
         assert_eq!(r.dec.shared.completed_ahead.presents_held(), 1);
         r.p.world().complete_all(CompleteOn::Caller);
         assert!(writers(&r).is_empty());
+    }
+
+    /// Two pictures of one output, the second told of at its decode while the first's copy still
+    /// waits, as a player hands an output it dropped to its decoder again: a reader committed after
+    /// is begun once the second's planes are said written, not the first's, and comes after the end
+    /// of the second's buffer on the GPU; a present names that buffer.
+    #[test]
+    fn a_reader_of_an_output_decoded_into_twice_ahead_waits_for_the_later_picture() {
+        let (mut r, seen, records, _) = video_posting();
+        seen.after_uses.store(true, Ordering::Relaxed);
+        let first = writes_cached_video(100, 1, true);
+        assert_eq!(r.dec.decode(&r.device, &first).unwrap(), Ok(()));
+        let mark = r.p.call_log().mark();
+        let second = writes_cached_video(101, 2, true);
+        assert_eq!(r.dec.decode(&r.device, &second).unwrap(), Ok(()));
+        assert_eq!(
+            seen.decodes.lock().len(),
+            2,
+            "no decode waits for the other"
+        );
+        let signals: Vec<_> = (event_calls(&r, mark).into_iter())
+            .filter(|&(signals, ..)| signals)
+            .collect();
+        for landed in seen
+            .landings
+            .lock()
+            .iter()
+            .map(Arc::clone)
+            .collect::<Vec<_>>()
+        {
+            landed.decoded();
+        }
+        assert_eq!(
+            posted(&records).len(),
+            2,
+            "both told of ahead of their ends"
+        );
+        let writers: Vec<_> = (r.dec.surface_present(0x99).unwrap().writers.iter())
+            .map(|w| (w.queue_obj_id, w.seqno))
+            .collect();
+        assert_eq!(writers, [(1, 2)], "a present waits for the later one");
+
+        let planes = seen.events.lock()[0].clone_ref();
+        r.dec.end_message();
+        let message = reads_cached_video(200, 1);
+        let mut reader = r.dec.sender(None, super::super::Sinks::default());
+        let mark = r.p.call_log().mark();
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| reader.decode(&r.p.device(), &message).unwrap());
+            let holds = || {
+                (r.p.call_log().since(mark).iter())
+                    .any(|c| c.obj == planes.id() && c.sel == "waitUntilSignaledValue:timeoutMS:")
+            };
+            let held = crate::graphics::tests::eventually(|| read.is_finished() || holds());
+            assert!(held && !read.is_finished());
+            planes.set_signaled_value(1);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!read.is_finished(), "begun at the first picture's landing");
+            planes.set_signaled_value(2);
+            assert_eq!(read.join().unwrap(), Ok(()));
+        });
+        let waits: Vec<_> = (event_calls(&r, mark).into_iter())
+            .filter(|&(signals, ..)| !signals)
+            .collect();
+        assert!(
+            (waits.iter()).any(|&(_, event, value)| signals.contains(&(true, event, value))),
+            "the reader waits for the second's end: {waits:?}, its signals {signals:?}"
+        );
     }
 
     /// A blit of another queue that copies from a decode's output, its luma texture's texels and
@@ -10943,6 +11239,7 @@ pub(super) mod tests {
                 status: CommandBufferStatus::ERROR,
                 error: None,
                 gpu_times_ns: None,
+                submitted_ns: None,
             });
             assert_eq!(
                 *posted.lock(),
@@ -12576,6 +12873,204 @@ pub(super) mod tests {
         assert!(bytes.iter().all(|&b| b == 0x5a), "the copy read the fill");
     }
 
+    /// On rt, through the decoder: a draw whose vertex function writes a buffer that the draw
+    /// before it in the same render encoder reads, behind a `memoryBarrierWithScope:` of buffers
+    /// from vertex to vertex. The earlier draw reads each word late, after a loop, and still reads
+    /// it as it was before the later one wrote it: each pixel of its picture is its word's number,
+    /// in each of eight passes. The buffer then holds what the later draw wrote.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding: real-time waits for the GPU's work
+    fn on_vulkan_a_memory_barrier_holds_a_draw_s_writes_behind_the_reads_of_the_draw_before_it() {
+        use std::time::{Duration, Instant};
+
+        use reims_vgpu_graphics::ops::blit::{
+            RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER, RgfxBlitOpCopyTextureToBuffer,
+        };
+        use reims_vgpu_graphics::ops::render::{
+            RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE, RgfxOpMemoryBarrierWithScope,
+        };
+        use reims_vgpu_vulkan::RtPlatform;
+        use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Library as _};
+        use reims_vgpu_vulkan::core::platform::values::{
+            ColorAttachmentDesc, FullRenderPipelineDesc, RenderFields, TextureDesc,
+        };
+
+        use crate::platform::ApiPlatform as _;
+
+        const LATE: &[u8] =
+            include_bytes!("../../../../../tests/shaders/render_late_read.metallib");
+        const SIDE: u64 = 8;
+        /// A pass's words and its picture: one of 4 bytes for each pixel.
+        const WORDS: u64 = SIDE * SIDE;
+        const PASS: u64 = WORDS * 4;
+        const PASSES: u64 = 8;
+        /// The reads' loop, and what the later draw's words count from.
+        const ROUNDS: u32 = 1 << 17;
+        const WRITTEN: u32 = 1 << 20;
+        const R32_UINT: u64 = 53;
+        const SCOPE_BUFFERS: u64 = 1;
+        const STAGE_VERTEX: u64 = 1;
+        let _pool = reims_vgpu_vulkan::core::work::Pool::here();
+        let platform = RtPlatform::process();
+        let device = platform.metal_device(None).unwrap();
+        let mut dec = GraphicsDecoder::<RtPlatform>::new(
+            Arc::clone(&platform),
+            Arc::new(crate::platform::test_region(&*platform, 0x10000)),
+        );
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&completed);
+        dec.set_completion_sink(Arc::new(move |m| sink.lock().push((m.cb_obj_id, m.status))));
+        let queue = RgfxQueueCreate {
+            header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>(), 0),
+            obj_id: 1,
+            ..RgfxQueueCreate::default()
+        };
+        assert_eq!(dec.decode(&device, queue.as_bytes()).unwrap(), Ok(()));
+        // The words of every pass, the two draws' constants, 256 bytes apart, and the pictures.
+        for (obj_id, length) in [(10, PASSES * PASS), (11, 512), (12, PASSES * PASS)] {
+            let buffer = RgfxBufferCreate {
+                header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
+                obj_id,
+                length,
+                ..RgfxBufferCreate::default()
+            };
+            assert_eq!(dec.decode(&device, buffer.as_bytes()).unwrap(), Ok(()));
+        }
+        let address = |dec: &GraphicsDecoder<RtPlatform>, obj_id: u64| {
+            let Some(ObjHandle::Buffer(b)) = dec.object(obj_id) else {
+                panic!("no buffer {obj_id}");
+            };
+            b.contents().as_ptr::<u32>()
+        };
+        let numbers: Vec<u32> = (0u32..).take((PASSES * WORDS) as usize).collect();
+        // SAFETY: Shared buffers as long as what is written, which no command uses yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(numbers.as_ptr(), address(&dec, 10), numbers.len());
+            address(&dec, 11).write(ROUNDS);
+            address(&dec, 11).add(64).write(WRITTEN);
+        }
+        let target = platform.texture_descriptor(&TextureDesc {
+            pixel_format: R32_UINT,
+            width: SIDE,
+            height: SIDE,
+            usage: 4, // RenderTarget
+            ..TextureDesc::default()
+        });
+        let target = device.new_texture(&target).unwrap();
+        dec.insert(4, ObjHandle::Texture(target)).unwrap();
+        let library = device.new_library(LATE).unwrap().unwrap();
+        let function = |name: &str| library.new_function(name).unwrap();
+        let seen = function("seen_word");
+        for (obj_id, vertex, fragment) in [(5, "late_read", Some(&seen)), (6, "write_words", None)]
+        {
+            let vertex = function(vertex);
+            let color = ColorAttachmentDesc {
+                pixel_format: R32_UINT,
+                ..ColorAttachmentDesc::default()
+            };
+            let state = device.new_render_pipeline_state_full(&FullRenderPipelineDesc {
+                fields: RenderFields {
+                    colors: vec![(0, color)],
+                    rasterization_enabled: fragment.is_some(),
+                    ..RenderFields::default()
+                },
+                ..FullRenderPipelineDesc::new(&vertex, fragment)
+            });
+            let state = ObjHandle::RenderPipeline(state.unwrap().unwrap());
+            dec.insert(obj_id, state).unwrap();
+        }
+
+        let mut begin = RgfxRenderPassDesc {
+            color_count: 1,
+            ..RgfxRenderPassDesc::default()
+        }
+        .as_bytes()
+        .to_vec();
+        begin.extend_from_slice(
+            RgfxRenderPassColorAttachment {
+                texture_obj_id: 4,
+                load_action: 2,  // Clear
+                store_action: 1, // Store
+                ..RgfxRenderPassColorAttachment::default()
+            }
+            .as_bytes(),
+        );
+        let barrier = RgfxOpMemoryBarrierWithScope {
+            scope: SCOPE_BUFFERS,
+            after: STAGE_VERTEX,
+            before: STAGE_VERTEX,
+        };
+        let mut ops = Vec::new();
+        for pass in 0..PASSES {
+            // A draw of pipeline `pipeline_obj_id` with the constant at `constant`: one point for
+            // each word.
+            let draw = |pipeline_obj_id: u64, constant: u64| {
+                let state = RgfxOpSetPipelineState { pipeline_obj_id };
+                let mut ops = op(RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE, state.as_bytes());
+                for (buffer_obj_id, offset, index) in [(11, constant, 0), (10, pass * PASS, 1)] {
+                    let bind = RgfxOpSetBuffer {
+                        buffer_obj_id,
+                        offset,
+                        index,
+                    };
+                    ops.extend(op(RGFX_OP_RENDER_SET_VERTEX_BUFFER, bind.as_bytes()));
+                }
+                let points = RgfxOpDrawPrimitives {
+                    primitive_type: 0, // Point
+                    vertex_start: 0,
+                    vertex_count: WORDS,
+                };
+                ops.extend(op(RGFX_OP_RENDER_DRAW_PRIMITIVES, points.as_bytes()));
+                ops
+            };
+            let read = RgfxBlitOpCopyTextureToBuffer {
+                source_texture_obj_id: 4,
+                destination_buffer_obj_id: 12,
+                destination_offset: pass * PASS,
+                source_size_width: SIDE,
+                source_size_height: SIDE,
+                source_size_depth: 1,
+                destination_bytes_per_row: SIDE * 4,
+                destination_bytes_per_image: PASS,
+                ..RgfxBlitOpCopyTextureToBuffer::default()
+            };
+            ops.extend(op(RGFX_OP_ENCODER_BEGIN_RENDER, &begin));
+            ops.extend(draw(5, 0));
+            ops.extend(op(
+                RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE,
+                barrier.as_bytes(),
+            ));
+            ops.extend(draw(6, 256));
+            ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+            ops.extend(op(RGFX_OP_ENCODER_BEGIN_BLIT, &[]));
+            ops.extend(op(RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER, read.as_bytes()));
+            ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+        }
+        let message = command_buffer_on(1, 20, &ops);
+        assert_eq!(dec.decode(&device, &message).unwrap(), Ok(()));
+        let start = Instant::now();
+        while completed.lock().is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "the buffer never completed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*completed.lock(), [(20, RGFX_CB_OK)]);
+        // SAFETY: Shared buffers of as many words, read after the command buffer that wrote them
+        // completed.
+        let read = |obj_id| unsafe {
+            std::slice::from_raw_parts(address(&dec, obj_id), numbers.len()).to_vec()
+        };
+        let seen = read(12);
+        let late = (seen.iter().zip(&numbers)).filter(|(saw, number)| saw != number);
+        assert_eq!(late.count(), 0, "pixels that saw the later draw: {seen:?}");
+        let written: Vec<u32> = (numbers.iter())
+            .map(|number| WRITTEN + number % WORDS as u32)
+            .collect();
+        assert_eq!(read(10), written);
+    }
+
     /// A guest's queue whose create carries a count of 100 holds 100 command buffers begun and
     /// not completed, and none of their begins waits, as Metal's queue holds its
     /// `maxCommandBufferCount` and waits in `commandBuffer` alone, never in `commit`
@@ -13816,6 +14311,7 @@ pub(super) mod tests {
         ledger.take(
             1,
             0x2_0000,
+            crate::pool::BlockHolds::Anything,
             Box::new(move |taken| {
                 let _ = tx.send(taken);
             }),
@@ -17170,6 +17666,158 @@ pub(super) mod tests {
             .filter(|(kind, _)| *kind == RGFX_EVT_CB_COMPLETE)
             .collect();
         assert_eq!(completes, [(RGFX_EVT_CB_COMPLETE, RGFX_CB_OK)]);
+    }
+
+    /// `n` compute encoders, each of one dispatch of `groups` threadgroups of 8 by 8 by 1.
+    fn dispatches(n: usize, groups: u64) -> Vec<u8> {
+        use reims_vgpu_graphics::ops::compute::{
+            RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS, RgfxComputeOpDispatchThreadgroups,
+        };
+        let dispatch = RgfxComputeOpDispatchThreadgroups {
+            threadgroups_width: groups,
+            threadgroups_height: 1,
+            threadgroups_depth: 1,
+            threads_width: 8,
+            threads_height: 8,
+            threads_depth: 1,
+        };
+        let one = [
+            op(
+                RGFX_OP_ENCODER_BEGIN_COMPUTE,
+                RgfxComputePassDesc::default().as_bytes(),
+            ),
+            op(RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS, dispatch.as_bytes()),
+            op(RGFX_OP_ENCODER_END, &[]),
+        ]
+        .concat();
+        one.repeat(n)
+    }
+
+    /// A paced walk of dispatches behind its own first part cuts and waits by their threads
+    /// ([`super::super::split`], "What a part's GPU time is estimated from"), on a queue that
+    /// measured none, at the GPU time a thread that the device's other queues measured: here 50 ns,
+    /// so an encoder of 320,000 threads is 16 ms, a part of its own, while its walk, of 30 us and
+    /// at a rate its queue measured of a tenth of the walk, says 3 us. Two of them out hold it, and
+    /// it goes on as one is seen complete, so another queue's buffer waits for two at the most.
+    #[test]
+    fn a_paced_walk_of_dispatches_waits_by_their_threads() {
+        let Split { p, mut dec, .. } = pacing();
+        dec.set_cut_behind_work(false);
+        let device = p.device();
+        let rate = Arc::clone(&dec.queue_counts(1).expect("queue 1").rate);
+        rate.set(0.1);
+        // Another queue's work: 1 ms for 20,000 threads.
+        dec.shared
+            .thread_rate
+            .note(20_000, Duration::from_millis(1));
+        let clock = Arc::clone(&p);
+        dec.set_walk_hook(Some(Arc::new(move |index| {
+            let us = if index < 3 { 250 } else { 10 };
+            clock.virtual_clock().advance(Duration::from_micros(us));
+        })));
+        let decoders = dec.decoders();
+        let message = command_buffer_message(416, 146, &dispatches(6, 5_000));
+        std::thread::scope(|scope| {
+            let walk = scope.spawn(|| dec.decode(&device, &message).unwrap());
+            let mut seen = Vec::new();
+            for n in 1..5 {
+                let out = committed_at_least(&p, 2);
+                let looks = decoders.pace_waits();
+                assert!(
+                    crate::graphics::tests::eventually(|| decoders.pace_waits() > looks + 1),
+                    "part {n}: never waited"
+                );
+                assert_eq!(p.world().committed().len(), 2, "part {n}");
+                assert!(!walk.is_finished());
+                assert!(!seen.contains(&out[0]));
+                seen.push(out[0]);
+                assert!(p.world().set_gpu_times(out[0], 1_000, 16_001_000));
+                assert!((p.world()).complete(
+                    out[0],
+                    CommandBufferStatus::COMPLETED,
+                    None,
+                    CompleteOn::Caller
+                ));
+            }
+            assert_eq!(walk.join().unwrap(), Ok(()));
+        });
+        p.world().complete_all(CompleteOn::Caller);
+    }
+
+    /// The parts a buffer of two encoders of many threads and 40 of few is cut into behind an earlier
+    /// buffer of its queue, its first two parts, those two encoders, having run for `first` and
+    /// `second` on the GPU before the encoder after each is walked. Where the walk is `paced`, each
+    /// later part is seen complete once the walk waits, with two of them out at the most, 12 ms its
+    /// GPU time.
+    fn parts_behind(paced: bool, first: Duration, second: Duration) -> u64 {
+        use super::super::split::PART_WALK_MOST;
+        let Split { p, mut dec, .. } = if paced { pacing() } else { splitting() };
+        dec.set_cut_behind_work(false);
+        let device = p.device();
+        let earlier = command_buffer_message(417, 147, &blit_ops());
+        assert_eq!(dec.decode(&device, &earlier).unwrap(), Ok(()));
+        let earlier = p.world().committed()[0];
+        let done = |p: &FakePlatform, part, ran: Duration| {
+            let end = 1_000 + u64::try_from(ran.as_nanos()).unwrap();
+            assert!(p.world().set_gpu_times(part, 1_000, end));
+            let status = CommandBufferStatus::COMPLETED;
+            assert!((p.world()).complete(part, status, None, CompleteOn::Caller));
+        };
+        let world = Arc::clone(&p);
+        dec.set_walk_hook(Some(Arc::new(move |index| {
+            match index {
+                3 => done(&world, world.world().committed()[1], first),
+                6 => done(&world, world.world().committed()[1], second),
+                _ => {}
+            }
+            let walk = if index < 5 {
+                PART_WALK_MOST
+            } else {
+                Duration::from_micros(10)
+            };
+            world.virtual_clock().advance(walk);
+        })));
+        let decoders = dec.decoders();
+        let cut = dec.parts_cut();
+        let ops = [dispatches(2, 100_000), dispatches(40, 1)].concat();
+        let message = command_buffer_message(418, 148, &ops);
+        std::thread::scope(|scope| {
+            let walk = scope.spawn(|| dec.decode(&device, &message).unwrap());
+            while !walk.is_finished() {
+                let looks = decoders.pace_waits();
+                let waits = || walk.is_finished() || decoders.pace_waits() > looks + 1;
+                assert!(crate::graphics::tests::eventually(waits), "stands");
+                if !walk.is_finished() {
+                    let out = p.world().committed();
+                    assert_eq!(out.len(), 3, "the earlier buffer and two parts");
+                    assert_eq!(out[0], earlier);
+                    done(&p, out[1], Duration::from_millis(12));
+                }
+            }
+            assert_eq!(walk.join().unwrap(), Ok(()));
+        });
+        p.world().complete_all(CompleteOn::Caller);
+        dec.parts_cut() - cut + 1
+    }
+
+    /// Once a part of dispatches ran for [`PART_LONG`], a paced walk cuts the rest of its buffer
+    /// after [`LONG_ENCODERS`](super::super::split::LONG_ENCODERS) encoders and waits with two
+    /// parts out, though its threads and its walk say that nothing of it is long
+    /// ([`super::super::split`], "Long buffers"): 1, 1, 12, 12, 12 and 4 encoders. The rest is one
+    /// part where the first ran a nanosecond less, where the second, which is all that says what an
+    /// encoder of the rest takes, ran for 10 us, and where the walk isn't paced, whose short parts
+    /// nothing would hold back from filling its queue.
+    #[test]
+    fn a_paced_walk_cuts_the_rest_of_a_long_buffer_short() {
+        use super::super::split::PART_LONG;
+        let (ms, short) = (Duration::from_millis(1), Duration::from_micros(10));
+        assert_eq!(parts_behind(true, PART_LONG, ms), 6);
+        assert_eq!(
+            parts_behind(true, PART_LONG - Duration::from_nanos(1), ms),
+            3
+        );
+        assert_eq!(parts_behind(true, PART_LONG, short), 3);
+        assert_eq!(parts_behind(false, PART_LONG, ms), 3);
     }
 
     /// A paced walk whose parts' estimated GPU time stays low waits after a cut while the oldest

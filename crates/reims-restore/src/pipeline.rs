@@ -23,9 +23,7 @@ use crate::ipsw::Ipsw;
 use crate::manifest::{BuildManifest, VARIANT_ERASE, VARIANT_INSTALL};
 use crate::sys::synced;
 use crate::tss::{self, ApNonces, ApTicket, LocalPolicyArgs, TssClient};
-use crate::{
-    anchors, containers, image, img4, kernelcache, plan, policy, policy_nonce, signed, upgrade,
-};
+use crate::{containers, image, img4, own_patches, plan, policy, signed, upgrade};
 
 /// A restore to run.
 #[derive(Debug, Clone)]
@@ -252,21 +250,8 @@ pub(crate) fn restore(
     step(events, "Signing the VM's LocalPolicies");
     let (signer, bundle) = {
         let kernel = install.path("KernelCache")?;
-        let kc = kernelcache::decompress(&ipsw.read(kernel)?)
-            .with_context(|| format!("read {kernel}"))?;
-        let fs = kernelcache::FileSet::parse(&kc)?;
-        let guest = anchors::guest(&fs)
-            .with_context(|| format!("find the LocalPolicy anchors in {kernel}"))?;
-        let refusal = policy_nonce::refusal(&fs).with_context(|| {
-            format!("find the local policy nonce update's beginning in {kernel}")
-        })?;
-        drop(fs);
-        drop(kc);
-        let keys = anchors::Keys::project();
-        let chain = anchors::chain(&guest, &keys)?;
-        let signer = policy::Signer::new(keys.leaf, &[&chain.intermediate, &chain.leaf])?;
-        let config = anchors::config(&guest, &chain, &refusal);
-        (signer, anchors::config_bundle(&config)?)
+        own_patches::of_kernel(&ipsw.read(kernel)?, None)
+            .with_context(|| format!("read {kernel}"))?
     };
     let boot = img4::parse_im4m(&boot_manifest).context("read the boot manifest")?;
     let prop = |k: &str| {
@@ -544,8 +529,7 @@ fn check_dir(dir: &Path) -> Result<()> {
         "{} is not a directory: make the VM's directory first",
         dir.display()
     );
-    let made = MADE.iter().map(|(name, _)| *name);
-    for f in made.chain([EACS_TRIES, EACS_AGAIN]) {
+    for f in MADE.into_iter().chain([EACS_TRIES, EACS_AGAIN]) {
         ensure!(
             !dir.join(f).exists(),
             "{} already holds {f}: restore into an empty VM directory",
@@ -556,19 +540,18 @@ fn check_dir(dir: &Path) -> Result<()> {
 }
 
 /// The files a restore leaves in the VM's directory, in the order it moves them into place, the
-/// machine identifier last, and whether [`Files::finish`] flushes each first: the others are
-/// flushed as they are written. The disk's clone is there only where the file system makes one
-/// ([`Files::keep_disk_for_eacs`]); the tests' own restores make none, and an upgrade leaves none
+/// machine identifier last. The disk's clone is there only where the file system makes one
+/// (`Files::keep_disk_for_eacs`); the tests' own restores make none, and an upgrade leaves none
 /// of the three EACS's.
-const MADE: [(&str, bool); 8] = [
-    (DISK, true),
-    (AUX_TRIMMED, true),
-    (AUX, false),
-    (CONFIG, true),
-    (EACS_ISC, false),
-    (EACS_AUX, false),
-    (EACS_DISK, true),
-    (MACHINE_IDENTIFIER, true),
+pub const MADE: [&str; 8] = [
+    DISK,
+    AUX_TRIMMED,
+    AUX,
+    CONFIG,
+    EACS_ISC,
+    EACS_AUX,
+    EACS_DISK,
+    MACHINE_IDENTIFIER,
 ];
 
 /// The restore's files in the VM's directory, under temporary names until it succeeds.
@@ -591,8 +574,7 @@ impl Files {
         for (name, size) in [(DISK, disk_size), (AUX_TRIMMED, AUX_SIZE)] {
             let p = self.part(name);
             let f = File::create(&p).with_context(|| format!("make {}", p.display()))?;
-            let _ = crate::sys::set_sparse(&f);
-            f.set_len(size)
+            crate::sys::set_len(&f, size)
                 .with_context(|| format!("size {} to {size} bytes", p.display()))?;
         }
         Ok(())
@@ -618,7 +600,7 @@ impl Files {
             copy_ranges(&from, len, &kept, &to)?;
         }
         let p = self.part(AUX_TRIMMED);
-        (File::create(&p).and_then(|f| f.set_len(AUX_SIZE)))
+        (File::create(&p).and_then(|f| crate::sys::set_len(&f, AUX_SIZE)))
             .with_context(|| format!("make {}", p.display()))
     }
 
@@ -666,19 +648,14 @@ impl Files {
         machine_identifier(ecid)
             .to_file_binary(&id)
             .with_context(|| format!("write {}", id.display()))?;
-        let made = || {
-            (MADE.into_iter()).filter(|(name, _)| {
-                ![EACS_ISC, EACS_AUX, EACS_DISK].contains(name) || self.part(name).exists()
-            })
-        };
-        for (name, _) in made().filter(|(_, flushed_here)| *flushed_here) {
-            flush(&self.part(name))?;
-        }
+        let made = (MADE.into_iter()).filter(|name| {
+            ![EACS_ISC, EACS_AUX, EACS_DISK].contains(name) || self.part(name).exists()
+        });
         // A failed move takes back those made before it.
         let mut moved = Vec::new();
-        for (name, _) in made() {
+        for name in made {
             let to = self.dir.join(name);
-            if let Err(e) = std::fs::rename(self.part(name), &to) {
+            if let Err(e) = crate::sys::rename(&self.part(name), &to) {
                 for m in moved {
                     let _ = std::fs::remove_file(m);
                 }
@@ -686,24 +663,14 @@ impl Files {
             }
             moved.push(to);
         }
-        if let Ok(d) = File::open(&self.dir) {
-            let _ = synced(&d);
-        }
         Ok(())
     }
 
     fn discard(&self) {
-        for (name, _) in MADE {
+        for name in MADE {
             let _ = std::fs::remove_file(self.part(name));
         }
     }
-}
-
-/// Flushes the file `p` to the disk.
-fn flush(p: &Path) -> Result<()> {
-    (OpenOptions::new().write(true).open(p))
-        .and_then(|f| synced(&f))
-        .with_context(|| format!("flush {}", p.display()))
 }
 
 /// Removes the file `p`, where there is one.
@@ -730,8 +697,7 @@ fn clone_file(from: &Path, to: &Path) -> bool {
 fn copy_sparse(from: &File, at: u64, len: u64, to: &Path) -> Result<()> {
     use reims_apfs::file_at::FileAt as _;
     let out = File::create(to).with_context(|| format!("make {}", to.display()))?;
-    let _ = crate::sys::set_sparse(&out);
-    out.set_len(len)?;
+    crate::sys::set_len(&out, len)?;
     let mut buf = vec![0u8; 1 << 20];
     let mut done = 0;
     while done < len {
@@ -765,8 +731,7 @@ fn between(ranges: &[(u64, u64)], len: u64) -> Vec<(u64, u64)> {
 fn copy_ranges(from: &File, len: u64, ranges: &[(u64, u64)], to: &Path) -> Result<()> {
     use reims_apfs::file_at::FileAt as _;
     let out = File::create(to).with_context(|| format!("make {}", to.display()))?;
-    let _ = crate::sys::set_sparse(&out);
-    out.set_len(len)?;
+    crate::sys::set_len(&out, len)?;
     let mut buf = vec![0u8; 1 << 20];
     for &(mut at, end) in ranges {
         while at < end {
@@ -938,7 +903,7 @@ pub fn finish_eacs(dir: &Path) -> Result<Finish> {
     synced(&disk).context("flush the disk")?;
     put_aux(dir, &a)?;
     if let Some((count, n, why)) = next {
-        std::fs::write(&count, format!("{n}\n"))
+        crate::sys::put(&count, format!("{n}\n").as_bytes())
             .with_context(|| format!("write {}", count.display()))?;
         return Ok(Finish::BootAgain(why));
     }
@@ -956,7 +921,7 @@ pub fn finish_eacs(dir: &Path) -> Result<Finish> {
 
 /// Where the iBoot system container's partition, the disk's first, lies on `disk`: its offset
 /// and length in bytes.
-fn isc_range(disk: &File) -> Result<(u64, u64)> {
+pub(crate) fn isc_range(disk: &dyn reims_apfs::source::ReadAt) -> Result<(u64, u64)> {
     let t = reims_apfs::gpt::read(disk).context("read the disk's partition table")?;
     let p = t
         .partitions
@@ -1074,7 +1039,7 @@ fn isc_holds(disk: &Path, path: &str) -> Result<bool> {
 }
 
 /// The Preboot volume of the iBoot system container `c`.
-fn isc_preboot(c: &reims_apfs::Container) -> Result<reims_apfs::Volume<'_>> {
+pub(crate) fn isc_preboot(c: &reims_apfs::Container) -> Result<reims_apfs::Volume<'_>> {
     c.volumes()
         .context("read the iBoot system container's volumes")?
         .into_iter()
@@ -1177,15 +1142,14 @@ fn start_again(dir: &Path, why: Again) -> Result<Finish> {
         let f = File::open(&pre).with_context(|| format!("open {}", pre.display()))?;
         copy_sparse(&f, 0, f.metadata()?.len(), &part)?;
     }
-    flush(&part)?;
-    std::fs::rename(&part, dir.join(DISK)).context("move the restored disk back into place")?;
+    crate::sys::rename(&part, &dir.join(DISK)).context("move the restored disk back into place")?;
     let restored = std::fs::read(dir.join(EACS_AUX))
         .with_context(|| format!("read {}", dir.join(EACS_AUX).display()))?;
     put_aux(dir, &restored)?;
     // The disk is the restore's again, so no boot since has left EACS's request on it: the count
     // of those starts over.
     remove(&dir.join(EACS_AGAIN))?;
-    std::fs::write(&tries, format!("{failed}\n"))
+    crate::sys::put(&tries, format!("{failed}\n").as_bytes())
         .with_context(|| format!("write {}", tries.display()))?;
     let next = failed + 1;
     Ok(Finish::BootAgain(match why {
@@ -1220,7 +1184,7 @@ pub fn eraser_crashed(dir: &Path) -> Result<String> {
         ))
         .into());
     }
-    std::fs::write(&tries, format!("{failed}\n"))
+    crate::sys::put(&tries, format!("{failed}\n").as_bytes())
         .with_context(|| format!("write {}", tries.display()))?;
     Ok(format!(
         "macOS did not finish setting up its disk, as happens by chance: starting it again (try \
@@ -1230,16 +1194,13 @@ pub fn eraser_crashed(dir: &Path) -> Result<String> {
 }
 
 /// Writes the auxiliary storage `trimmed` as `aux.img.trimmed` and, behind VZ's header, as
-/// `aux.img`, each under a temporary name first.
+/// `aux.img`, each whole or not at all ([`crate::sys::put`]).
 fn put_aux(dir: &Path, trimmed: &[u8]) -> Result<()> {
     let mut h = aux::vz_header();
     h.extend_from_slice(trimmed);
     for (name, bytes) in [(AUX_TRIMMED, trimmed), (AUX, &h[..])] {
         let p = dir.join(name);
-        let tmp = dir.join(format!("{name}.part"));
-        std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
-        flush(&tmp)?;
-        std::fs::rename(&tmp, &p).with_context(|| format!("move {} into place", p.display()))?;
+        crate::sys::put(&p, bytes).with_context(|| format!("write {}", p.display()))?;
     }
     Ok(())
 }
@@ -1258,6 +1219,11 @@ fn machine_identifier(ecid: u64) -> Value {
 #[doc(hidden)]
 pub mod testkit {
     use super::*;
+
+    /// The length of the tests' own disks, nearly the least that has room for the three
+    /// partitions, and less than a restore's ([`MIN_DISK`]): on Windows a copy, and qemu-img, read
+    /// all of it, holes too.
+    pub const LEN: u64 = 7 << 30;
 
     /// Writes `b` at `at` in the file `p`.
     pub fn write_at(p: &Path, at: u64, b: &[u8]) {
@@ -1460,9 +1426,9 @@ pub mod testkit {
     /// `vm.toml`'s neighbours a restore writes. Returns the table, NVRAM and the trimmed
     /// auxiliary storage.
     pub fn restore_for_eacs(d: &Path) -> (Table, Nvram, Vec<u8>) {
-        let table = Table::layout(MIN_DISK).unwrap();
+        let table = Table::layout(LEN).unwrap();
         let f = Files::new(d);
-        f.make(MIN_DISK).unwrap();
+        f.make(LEN).unwrap();
         table
             .write(&mut OpenOptions::new().write(true).open(f.part(DISK)).unwrap())
             .unwrap();
@@ -1532,7 +1498,7 @@ pub mod testkit {
         let copy = d.join(EACS_ISC);
         let _ = std::fs::remove_file(&copy);
         let len: u64 = 128 << 20;
-        File::create(&copy).unwrap().set_len(len).unwrap();
+        crate::sys::set_len(&File::create(&copy).unwrap(), len).unwrap();
         let part = crate::gpt::Partition {
             kind: Uuid::nil(),
             guid: Uuid::nil(),
@@ -1668,10 +1634,11 @@ mod tests {
     fn the_auxiliary_storage_put_back_is_synced_before_its_names() {
         use crate::sys::syncs::{Holds, Synced, watch};
         let d = std::fs::canonicalize(temp_dir()).unwrap();
-        let (put, synced) = watch(|| put_aux(&d, b"nvram"));
+        let (put, mut synced) = watch(|| put_aux(&d, b"nvram"));
         put.unwrap();
+        synced.retain(|s| s.path != d);
         let want = [AUX_TRIMMED, AUX].map(|n| Synced {
-            path: d.join(format!("{n}.part")),
+            path: d.join(format!("{n}.new")),
             holds: Holds::Bytes(std::fs::read(d.join(n)).unwrap()),
         });
         assert_eq!(synced, want);

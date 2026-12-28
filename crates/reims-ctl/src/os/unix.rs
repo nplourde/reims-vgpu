@@ -260,23 +260,14 @@ pub fn memory_mib() -> Option<u64> {
         .map(|kib| kib / 1024)
 }
 
-/// The host's cores, as Linux's sysfs states them ([`crate::create::HostCores::of_sysfs`]); None
+/// The host's cores, as Linux's sysfs states them ([`crate::create::HostCores::of_files`]); None
 /// where it cannot be read, and on arm64, whose sysfs has no list of a CPU's smaller cores.
 #[cfg(target_os = "linux")]
 pub fn host_cores() -> Option<crate::create::HostCores> {
     if cfg!(target_arch = "aarch64") {
         return None;
     }
-    let read = |p: &str| std::fs::read_to_string(p).ok();
-    let online = read("/sys/devices/system/cpu/online")?;
-    let atom = read("/sys/devices/cpu_atom/cpus");
-    crate::create::HostCores::of_sysfs(&online, atom.as_deref(), |cpu| {
-        let dir = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
-        Some((
-            read(&format!("{dir}/physical_package_id"))?,
-            read(&format!("{dir}/core_id"))?,
-        ))
-    })
+    crate::create::HostCores::of_files(|p| std::fs::read_to_string(p).ok())
 }
 
 /// The host's cores: a Mac's are not read.
@@ -310,10 +301,10 @@ pub fn affinity_cpus() -> Option<u32> {
     None
 }
 
-/// Whether the computer has no network at all: no interface but the loopback's holds an address
-/// and has its link, a cable in it or a Wi-Fi network joined ([`is_network`]). A computer with
-/// only a VPN's interface, or only link-local addresses, has a network by this, whatever its
-/// routes lead to.
+/// Whether the computer has no network at all: no route leads out of it
+/// ([`reims_restore::net::no_route`]), as on one whose only addresses are its virtual networks' or
+/// link-local; or no interface but the loopback's holds an address and has its link, a cable in it
+/// or a Wi-Fi network joined ([`is_network`]), as a route can stay while its cable is out.
 #[cfg(target_os = "linux")]
 pub fn no_network() -> bool {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -332,7 +323,7 @@ pub fn no_network() -> bool {
         }
         libc::freeifaddrs(list);
     }
-    !network
+    !network || reims_restore::net::no_route()
 }
 
 /// Whether an interface with `flags` and an address of `family` is a network: up, not the
@@ -348,11 +339,11 @@ fn is_network(flags: libc::c_uint, family: Option<libc::c_int>) -> bool {
         && matches!(family, Some(libc::AF_INET | libc::AF_INET6))
 }
 
-/// Whether the computer has no network at all: not asked on a Mac, whose own interfaces to
-/// nearby devices are up with no network too.
+/// Whether the computer has no network at all: no route leads out of it. Its interfaces say nothing
+/// of that on a Mac, whose own to nearby devices are up with no network too.
 #[cfg(not(target_os = "linux"))]
 pub fn no_network() -> bool {
-    false
+    reims_restore::net::no_route()
 }
 
 /// The memory a new process can take now, in MiB, where the host says: `MemAvailable` in Linux's
@@ -480,6 +471,7 @@ pub fn private_dir(d: &Path) -> Result<()> {
 
 /// Makes the directory `d`, which must not exist, the user's alone (0700).
 pub fn create_private_dir(d: &Path) -> io::Result<()> {
+    reims_restore::sys::steps::step("create_private_dir", d)?;
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(d)
 }
@@ -798,6 +790,7 @@ pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<Detach
         });
     }
     let mut child = cmd.spawn()?;
+    #[expect(clippy::disallowed_methods, reason = "it forks and ends")]
     let _ = child.wait();
     // Its pid is in the pipe once the first child has exited; with this end closed, a pipe it
     // wrote nothing to reads empty.
@@ -990,6 +983,7 @@ pub fn run_in_terminal(mut cmd: Command) -> io::Result<ExitStatus> {
             libc::signal(libc::SIGQUIT, libc::SIG_IGN),
         )
     };
+    #[expect(clippy::disallowed_methods, reason = "a person ends it")]
     let status = cmd.status();
     unsafe {
         libc::signal(libc::SIGINT, int);
@@ -1052,15 +1046,9 @@ pub fn bytes_on_disk(p: &Path) -> io::Result<u64> {
 pub fn link_dir(to: &Path, link: &Path) -> io::Result<()> {
     let new = crate::record::beside(link);
     std::os::unix::fs::symlink(to.file_name().unwrap_or(to.as_os_str()), &new)?;
-    std::fs::rename(&new, link).inspect_err(|_| {
+    super::rename_held(&new, link, super::HELD_FILE).inspect_err(|_| {
         let _ = std::fs::remove_file(&new);
     })
-}
-
-/// Writes the directory `d`'s entries to its disk (`fsync` of the directory), so a rename in it
-/// lasts past a crash.
-pub fn sync_dir(d: &Path) -> io::Result<()> {
-    reims_restore::sys::synced(&std::fs::File::open(d)?)
 }
 
 /// The bytes of the file at `p` that no other file shares, as the file system counts its
@@ -1525,6 +1513,32 @@ mod tests {
         drop(first);
         raise(libc::SIGINT);
         assert_eq!(set(), [false, true]);
+    }
+
+    /// A process held as it ran gets the signals, and one that has its pid once it ended gets none:
+    /// here a second child, as the system gives a pid out again when it pleases.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_reaches_no_other_process_that_has_the_pid_later() {
+        let sleeper = || {
+            let mut sleep = std::process::Command::new("sleep");
+            sleep.arg("60").spawn().unwrap()
+        };
+        let (mut held, mut other) = (sleeper(), sleeper());
+        let mut to = Held::of(held.id() as i32);
+        assert!(to.keeps() && to.alive());
+        sigkill(&to);
+        held.wait().unwrap();
+        to.pid = other.id() as i32;
+        assert!(!to.alive());
+        for end in ENDS {
+            (end.send)(&to);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let ended = other.try_wait().unwrap();
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(ended.is_none(), "{ended:?}");
     }
 
     /// The terminal's close sets the flag while the guard lives and ends the process again after

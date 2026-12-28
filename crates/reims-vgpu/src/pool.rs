@@ -156,6 +156,7 @@ pub use metal2vulkan_runtime::{BlockCaptureInfo as BlockCapture, MemoryClass};
 pub(crate) use private_blocks::{
     PrivateBlocks, PrivateGive, TakeAnswer as PrivateTakeAnswer, TakeError as PrivateTakeError,
 };
+pub use reims_vgpu_vulkan::rt_platform::BlockHolds;
 pub use replay_identity::ReplayIdentity;
 pub(crate) use rt_blocks::RtBlocks;
 pub(crate) use takes::{Give, PoolLedger, TAKE_MAX};
@@ -466,10 +467,28 @@ pub trait BlockSource: Send + Sync {
     /// A block of `class` at least `len` long ([`BlockInfo::len`]). Waits only when no block is
     /// ready.
     fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError>;
+    /// Whether every Private block of the source's holds anything, whatever it was taken for: the
+    /// source has one kind of such memory for all, so a context may lay its heaps and its buffers
+    /// in the same blocks. Asked at each take, and the same for the source's life. No, where the
+    /// source does not say: its blocks hold what they were taken for.
+    fn mixes(&self) -> bool {
+        false
+    }
+    /// [`Self::take_block`] of [`MemoryClass::Private`], for what `holds` promises. A source with
+    /// one kind of such memory gives any promise the same block.
+    fn take_private_block(&self, len: u64, holds: BlockHolds) -> Result<BlockInfo, BlockError> {
+        let _ = holds;
+        self.take_block(MemoryClass::Private, len)
+    }
     /// Gives a block back, which no mapping of the guest's and no thread of the caller's touches
     /// any more: it goes back to the ready set, with its id, address and host mapping, or is
     /// freed.
     fn release_block(&self, block: BlockId) -> Result<(), BlockError>;
+
+    /// Has the source's device free at once, on this thread, what it was given back and frees
+    /// later (core's `Platform::free_given_back`), the imports of its blocks' bytes among it,
+    /// whose keeps ([`PieceKeep`]) go with them. Called with no lock of the pool's held.
+    fn free_given_back(&self) {}
 
     /// What this source's captures ([`Self::capture_block`]) mean something to, the GPU, its
     /// driver and this build: a source whose [`ReplayIdentity::bytes`] are the same can take a
@@ -2046,6 +2065,9 @@ impl Shared {
     /// ([`Pool::close`] took it out of the state before), and a hold's or a keep's drop finds its
     /// piece gone.
     fn give_all_back(&self, source: Arc<dyn BlockSource>) {
+        // An import given back keeps its piece until the platform frees it, which it does up to a
+        // second later of its own.
+        source.free_given_back();
         let (blocks, all) = self.take_all_out();
         for block in blocks {
             if let Err(e) = source.release_block(block) {

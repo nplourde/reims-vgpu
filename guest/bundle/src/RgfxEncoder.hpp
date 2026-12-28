@@ -314,6 +314,10 @@ public:
 	void renderUseResources(const RgfxResourceBinding *resources, uint32_t count, uint64_t usage);
 	void renderUseResourcesStages(const RgfxResourceBinding *resources, uint32_t count,
 	                              uint64_t usage, uint64_t stages);
+	/// `resources` in a barrier between the stages `after` and `before`, where the kext's word
+	/// says the host takes one (setBarrierResources).
+	void renderMemoryBarrierResources(const RgfxResourceBinding *resources, uint32_t count,
+	                                  uint64_t after, uint64_t before);
 
 	// --- a stage's bindings ----------------------------------------------------
 
@@ -501,6 +505,11 @@ public:
 	}
 	/// Whether the buffer's stream will start with the guest's times (stampGuestTimes).
 	bool stampsGuestTimes() const { return m_timesPending; }
+	/// Whether a render encoder's barrier over resources names them (renderMemoryBarrierResources),
+	/// where the kext's word holds kRgfxKextFeatureBarrierResources; else it is one of scopes. Set
+	/// as the buffer is made, and a segment's is its parent's.
+	void setBarrierResources(bool names) { m_barrierResources = names; }
+	bool barrierResources() const { return m_barrierResources; }
 	/// The commit was entered at `committedNs`, the guest's clock.
 	void noteCommitted(uint64_t committedNs) { m_times.committed_ns = committedNs; }
 	/// Where the command buffer keeps the objects its encoders name, as Metal's command buffer
@@ -616,7 +625,40 @@ public:
 	/// to `target`'s whole size, as each sub-encoder of a parallel pass starts from them.
 	void appendSegment(RgfxEncoder &segment, uint32_t reset, const RgfxRenderTargetSize &target);
 
+	// --- a command buffer in parts --------------------------------------------------
+
+	/// Cuts the stream in two: this builder keeps the ops so far, its encoder ended, and `rest`, an
+	/// empty builder of the same queue, opens the encoder again with the state and bindings the ops
+	/// left, for the ops to come. A render pass ends with every attachment stored, and opens again
+	/// with every one loaded. The two one after the other draw and write what the one does. `rest`
+	/// keeps on this builder's stamp what the buffer kept so far (keepStamp), and holds what this one
+	/// recorded of its uses too, as its own work may use any of it.
+	///
+	/// Null where it did, else why not, with neither builder changed: the ops so far would not come
+	/// out the same in a command buffer of their own, and no later cut of the stream would do either.
+	/// A visibility query counts, an event, a fence or a barrier is among them, an attachment
+	/// resolves, a stage but the vertex, the fragment and the compute one is bound, or a naming may
+	/// yet change (renameAt), or the CPU's writes under them are copied at the commit
+	/// (noteShadowUse).
+	const char *cut(RgfxEncoder &rest);
+	/// Whether an op came since the stream began, or since the cut that made it.
+	bool hasOps() const { return streamBytes() != m_startBytes; }
+	/// Whether a render pass is among its encoders.
+	bool renders() const { return m_renders; }
+	/// Names the command buffer its message is of from here: a cut's two builders are of two.
+	void setCommandBuffer(RgfxObjId cb_obj_id) { m_head.cb_obj_id = cb_obj_id; }
+
 private:
+	/// The state and bindings an encoder's ops leave (RgfxPassState.cpp).
+	friend class RgfxPassState;
+	/// Cuts the open render pass, at `pass`, for cut(), and answers as it does.
+	const char *cutRenderPass(uint8_t *pass, RgfxEncoder &rest);
+	/// An encoder opens with the next op.
+	void opened()
+	{
+		m_encoderOpen = true;
+		m_encoderAt = streamBytes();
+	}
 	/// Room for `bytes` more of the prefix, before the ops: the ops move up where the room the
 	/// header leaves is short. Where the bytes go.
 	uint8_t *prependRoom(size_t bytes);
@@ -783,6 +825,7 @@ private:
 	uint64_t m_sent = 0;
 	// The guest's times, to go first at finish while pending (stampGuestTimes).
 	bool m_timesPending = false;
+	bool m_barrierResources = false;
 	RgfxOpGuestTimes m_times = {};
 	RgfxMessageBlock m_block = {};
 	std::shared_ptr<RgfxMessageBlocks> m_blocks;
@@ -800,6 +843,11 @@ private:
 	uint32_t m_renderStateSet = 0;
 	// Whether an encoder is open (encoderOpen).
 	bool m_encoderOpen = false;
+	bool m_renders = false; // renders
+	// Where the latest encoder's ops begin in the stream (streamBytes), and what the stream has
+	// before its own first op (hasOps).
+	uint64_t m_encoderAt = 0;
+	uint64_t m_startBytes = 0;
 	uint64_t m_keepStamp;
 	std::vector<std::shared_ptr<void>> m_surfaceWrites;
 	std::vector<std::shared_ptr<void>> m_surfaceUses;

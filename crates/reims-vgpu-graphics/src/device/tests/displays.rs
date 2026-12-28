@@ -726,6 +726,42 @@ fn the_pointer_over_another_display_tells_the_guest_once() {
     );
 }
 
+/// A crossing that a refresh finds owed while the pointer's thread posts it is told once: the guest
+/// would put its cursor at the crossing's point again, wherever the pointer has gone since.
+///
+/// Named mistake (12-27): each thread read the owed event, then posted it, then cleared it, so a
+/// refresh in between posted it a second time.
+#[test]
+fn a_crossing_a_refresh_finds_owed_as_it_is_posted_is_told_once() {
+    let mut rig = Rig::of_displays(2);
+    take_pointer_over(&rig);
+    rig.start();
+    rig.send(get_displays());
+    rig.event().unwrap();
+    let (posting, in_post) = std::sync::mpsc::channel();
+    let (refreshed, refresh_ended) = std::sync::mpsc::channel();
+    // In the first post, which holds the ring: a refresh that posts the event too waits for the
+    // ring, as long as this waits for the refresh.
+    let mut first = true;
+    (rig.device.shared.completion.lock()).set_between(move |_, _| {
+        if std::mem::replace(&mut first, false) {
+            posting.send(()).unwrap();
+            let _ = refresh_ended.recv_timeout(Duration::from_secs(1));
+        }
+    });
+    let shared = &rig.device.shared;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            in_post.recv().unwrap();
+            shared.post_pointer(shared.epoch.load(Ordering::Acquire), true);
+            let _ = refreshed.send(());
+        });
+        rig.device.pointer_link().pointer_at(1, 100, 200, 0);
+    });
+    assert_eq!(pointer_over(&mut rig), (1, 100, 200, 0));
+    assert!(rig.event_now().is_none(), "told once");
+}
+
 /// A crossing the guest did not carry out, its cursor left on display 0, is over once the host's
 /// pointer is over display 0 again: the pointer over display 1 next is told anew, and a crossing
 /// still owed then is not sent (on 15.6.1 under TCG a missed crossing kept left every later one
@@ -1006,31 +1042,32 @@ fn a_crossing_holds_the_pointer_until_the_guest_s_cursor_is_there() {
     rig.event().unwrap();
     let link = rig.device.pointer_link();
     assert!(link.pointer_at(0, 10, 20, 0), "the cursor is on display 0");
+    let crossing = now_ns();
     assert!(
         !link.pointer_at(1, 100, 200, 0),
         "the crossing's own position"
     );
     assert_eq!(pointer_over(&mut rig), (1, 100, 200, 0));
     assert!(
-        !link.pointer_at(1, 101, 201, 0),
+        held(crossing, link.pointer_at(1, 101, 201, 0)),
         "held while the cursor stays"
     );
     assert!(
         link.pointer_at(1, 101, 201, RGFX_POINTER_BUTTON_LEFT),
         "a button's change goes on"
     );
-    assert!(!link.pointer_at(1, 102, 202, RGFX_POINTER_BUTTON_LEFT));
+    let dragged = link.pointer_at(1, 102, 202, RGFX_POINTER_BUTTON_LEFT);
+    assert!(held(crossing, dragged), "held again");
     moved(&mut rig, move_on(1, 102, 202));
     assert!(link.pointer_at(1, 103, 203, RGFX_POINTER_BUTTON_LEFT));
     // Back to display 0, the guest never showing its cursor there: held a second at most, past
     // the 100 ms an arm64 guest under TCG may take to show it.
+    let crossing = now_ns();
     assert!(!link.pointer_at(0, 5, 5, RGFX_POINTER_BUTTON_LEFT));
     assert_eq!(pointer_over(&mut rig), (0, 5, 5, RGFX_POINTER_BUTTON_LEFT));
     std::thread::sleep(Duration::from_millis(110));
-    assert!(
-        !link.pointer_at(0, 6, 6, RGFX_POINTER_BUTTON_LEFT),
-        "held past 100 ms"
-    );
+    let dragged = link.pointer_at(0, 6, 6, RGFX_POINTER_BUTTON_LEFT);
+    assert!(held(crossing, dragged), "held past 100 ms");
     std::thread::sleep(Duration::from_millis(900));
     assert!(link.pointer_at(0, 6, 6, RGFX_POINTER_BUTTON_LEFT));
     assert!(rig.quiet_for(100), "told once");

@@ -34,12 +34,14 @@
 //!   start.
 
 use crate::gpu::GpuInfo;
-use crate::paths;
+use crate::paths::{self, same_dir};
 use crate::vm::{CONFIG_FILE, Registry, Vm};
 use anyhow::{Context, Result};
+use reims_restore::sys::steps;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The migrations this reims-ctl carries: 1 to this.
 pub const CURRENT: u32 = 7;
@@ -66,7 +68,7 @@ fn state_file() -> PathBuf {
 /// ([`crate::record::old_text`]).
 fn load() -> Result<State> {
     let file = state_file();
-    match std::fs::read_to_string(&file) {
+    match steps::read_to_string(&file) {
         Ok(text) => toml::from_str(&text).with_context(|| format!("parse {}", file.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
         Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
@@ -78,17 +80,21 @@ fn load() -> Result<State> {
 /// this build can't read it or keep what it holds ([`crate::record::Refused`]).
 fn save(state: &State) -> Result<()> {
     let file = state_file();
-    std::fs::create_dir_all(file.parent().unwrap())?;
+    steps::create_dir_all(file.parent().unwrap())?;
     crate::record::save(state, &file, &[])
 }
 
-/// The migrations' lock, held until it drops; None where it can't be taken, which migrates
-/// nothing this run.
-fn lock() -> Option<File> {
+/// How long a run waits for another's migrations, which ask each of the host's GPU drivers: past
+/// it, that one stands still, as on a VM's drive that no longer answers.
+const OTHERS: Duration = Duration::from_secs(60);
+
+/// The migrations' lock, held until it drops; None where it can't be taken within `limit`, which
+/// migrates nothing this run.
+fn lock(limit: Duration) -> Option<File> {
     let file = paths::config_dir().join("migrations.lock");
-    std::fs::create_dir_all(file.parent()?).ok()?;
-    let f = File::create(&file).ok()?;
-    f.lock().is_ok().then_some(f)
+    steps::create_dir_all(file.parent()?).ok()?;
+    let f = steps::create(&file).ok()?;
+    crate::os::lock_within(&f, limit).then_some(f)
 }
 
 /// What a migration does to a VM.
@@ -98,6 +104,8 @@ enum Plan {
     Skip,
     /// It is in use, or suspended: at its next start.
     Defer,
+    /// Its settings can't be read, by this error: at its next start.
+    Unread(String),
     /// Migrations 5 and 6: its GPU's settings replaced by these.
     Gpu(crate::vm::Gpu),
     /// Migration 7: its settings saved without these, which it names, as
@@ -161,10 +169,11 @@ fn plan_6(vm: &Vm, probes: impl FnOnce() -> Vec<Vec<GpuInfo>>) -> Plan {
 /// Migration 7's plan for `vm`: the settings of [`crate::vm::RETIRED_PER_VM`] its file names,
 /// which its load read past.
 fn plan_7(vm: &Vm) -> Plan {
-    let Some(saved) = std::fs::read_to_string(vm.dir.join(CONFIG_FILE))
-        .ok()
-        .and_then(|t| t.parse::<toml::Table>().ok())
-    else {
+    let saved = match steps::read_to_string(vm.dir.join(CONFIG_FILE)) {
+        Ok(text) => text,
+        Err(e) => return Plan::Unread(e.to_string()),
+    };
+    let Ok(saved) = saved.parse::<toml::Table>() else {
         return Plan::Skip;
     };
     let named: Vec<&'static str> = crate::vm::RETIRED_PER_VM
@@ -211,15 +220,37 @@ fn plan_of(n: u32, vm: &Vm) -> Plan {
     }
 }
 
+/// What [`run`] says first, and in place of what it changed where that is nothing.
+const UPDATED: &str = "reims-ctl is updated. What the update changes in the VMs an older one made:";
+const NOTHING: &str = "nothing: each VM is as this reims-ctl makes them.";
+
+/// Those of the lines `said` by [`run`] that say what it changed or left, for a box whose title says
+/// the rest.
+pub fn changed(mut said: Vec<String>) -> Vec<String> {
+    said.retain(|s| s != UPDATED && s != NOTHING);
+    said
+}
+
 /// Runs the migrations this reims-ctl carries that have not run, on every VM in the registry,
 /// telling `say` what each did. Where none has run yet and there are VMs, the first line says the
 /// update worked. A record that can't be written is told, and the migrations run again next time.
-/// One that can't be read is told, and none runs until it can be.
+/// One that can't be read is told, and none runs until it can be. So is another reims-ctl that has
+/// them under way and does not end.
 pub fn run(say: &mut dyn FnMut(&str)) {
+    run_within(OTHERS, say)
+}
+
+/// [`run`], waiting up to `limit` for another reims-ctl's.
+fn run_within(limit: Duration, say: &mut dyn FnMut(&str)) {
     if load().is_ok_and(|state| state.done >= CURRENT) {
         return;
     }
-    let Some(_lock) = lock() else { return };
+    let Some(_lock) = lock(limit) else {
+        return say(
+            "reims-ctl's update of its VMs waits: another reims-ctl is at it, or its lock can't be \
+             taken",
+        );
+    };
     let mut state = match load() {
         Ok(state) => state,
         Err(e) => return say(&format!("reims-ctl's update of its VMs waits: {e:#}")),
@@ -232,7 +263,7 @@ pub fn run(say: &mut dyn FnMut(&str)) {
         Err(e) => return say(&format!("reims-ctl's update of its VMs waits: {e:#}")),
     };
     if !registry.vms.is_empty() {
-        say("reims-ctl is updated. What the update changes in the VMs an older one made:");
+        say(UPDATED);
     }
     let mut told = false;
     for e in &registry.vms {
@@ -269,7 +300,7 @@ pub fn run(say: &mut dyn FnMut(&str)) {
                 p if p != Plan::Skip && waits => Plan::Defer,
                 p => p,
             };
-            defer = p == Plan::Defer;
+            defer = matches!(p, Plan::Defer | Plan::Unread(_));
             if let Some(line) = carry_out(&mut vm, p, n) {
                 say(&line);
                 told = true;
@@ -285,7 +316,7 @@ pub fn run(say: &mut dyn FnMut(&str)) {
         }
     }
     if !registry.vms.is_empty() && !told {
-        say("nothing: each VM is as this reims-ctl makes them.");
+        say(NOTHING);
     }
     state.done = CURRENT;
     if let Err(e) = save(&state) {
@@ -306,7 +337,7 @@ pub fn level() -> Result<u32> {
 /// snapshot, restored, is of an older level, from before some of them ran. An error where that
 /// can't be recorded: the migrations' lock can't be taken, or their record read or written.
 pub fn defer(dir: &Path) -> Result<()> {
-    let _lock = lock().context("reims-ctl's migrations lock can't be taken")?;
+    let _lock = lock(OTHERS).context("reims-ctl's migrations lock can't be taken")?;
     let mut state = load()?;
     if !state.deferred.iter().any(|d| same_dir(d, dir)) {
         state.deferred.push(dir.to_path_buf());
@@ -324,17 +355,22 @@ pub fn at_start(vm: &mut Vm, progress: &mut dyn FnMut(&str)) {
     if !load().is_ok_and(deferred) {
         return;
     }
-    let Some(_lock) = lock() else { return };
+    let Some(_lock) = lock(OTHERS) else { return };
     let Ok(mut state) = load() else { return };
     if !state.deferred.iter().any(|d| same_dir(d, &vm.dir)) {
         return;
     }
     let name = format!("{}: ", vm.name());
+    let mut unread = false;
     for n in 1..=CURRENT {
         let p = plan_of(n, vm);
+        unread |= matches!(p, Plan::Unread(_));
         if let Some(line) = carry_out(vm, p, n) {
             progress(line.strip_prefix(&name).unwrap_or(&line));
         }
+    }
+    if unread {
+        return;
     }
     state.deferred.retain(|d| !same_dir(d, &vm.dir));
     if let Err(e) = save(&state) {
@@ -343,12 +379,6 @@ pub fn at_start(vm: &mut Vm, progress: &mut dyn FnMut(&str)) {
              start"
         ));
     }
-}
-
-/// Whether `a` and `b` are one directory: by their paths alone where either is not there, as two
-/// on a drive that is not plugged in.
-fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
 /// Carries out migration `n`'s `plan` on `vm`: the line telling what happened, or None where
@@ -362,6 +392,9 @@ fn carry_out(vm: &mut Vm, plan: Plan, n: u32) -> Option<String> {
         )),
         Plan::Defer => Some(format!(
             "{name} is in use by another reims-ctl: it is updated at its next start"
+        )),
+        Plan::Unread(why) => Some(format!(
+            "{name}: left as it was, and updated at its next start: {why}"
         )),
         Plan::Gpu(gpu) => Some(match pick_gpu(vm, gpu, n) {
             Ok(line) => format!("{name}: {line}"),
@@ -438,6 +471,29 @@ fn pick_gpu(vm: &mut Vm, gpu: crate::vm::Gpu, n: u32) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reims_restore::sys::steps::Turns;
+
+    /// A reims-ctl that stands still in its migrations holds up no other for good: that one says
+    /// so, goes on, and leaves them to the next run.
+    #[test]
+    fn migrations_that_never_end_hold_no_other_reims_ctl() {
+        let _env = crate::testenv::Env::new("migrate-stuck");
+        let other = lock(OTHERS).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            run_within(Duration::from_millis(300), &mut |l| said.push(l.to_owned()));
+            let _ = tx.send(said);
+        });
+        let said = rx.recv_timeout(Duration::from_secs(30));
+        let said = said.expect("it still waits after 30 s");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("another reims-ctl is at it"), "{said:?}");
+        assert_eq!(level().unwrap(), 0);
+        drop(other);
+        run(&mut |_| {});
+        assert_eq!(level().unwrap(), CURRENT);
+    }
 
     /// An x86-64 VM in `dir`, named after it.
     fn vm(dir: &Path) -> Vm {
@@ -886,11 +942,24 @@ mod tests {
             assert!(said.iter().any(|s| s.starts_with(line)), "{said:?}");
         }
         assert_eq!(said.len(), 4, "{said:?}");
+        assert_eq!(changed(said.clone()), said[1..]);
         let state = load().unwrap();
         assert_eq!(state.done, CURRENT);
         assert_eq!(state.deferred, waiting);
         let said = ran();
         assert!(said.is_empty(), "{said:?}");
+
+        // Where it changes none it says so, which is nothing for the desktop interface to show.
+        let _ = std::fs::remove_file(state_file());
+        let mut reg = Registry::load().unwrap();
+        let four = reg.clone();
+        reg.vms.retain(|e| e.name == "plain");
+        reg.save().unwrap();
+        let said = ran();
+        assert_eq!(said, [UPDATED, NOTHING]);
+        assert_eq!(changed(said), Vec::<String>::new());
+        four.save().unwrap();
+        save(&state).unwrap();
 
         // Free again, and back, each one's start migrates it, and only once.
         drop(another);
@@ -1009,4 +1078,66 @@ mod tests {
         assert_eq!(saved.config, v.config);
         assert_eq!(plan_of(7, &saved), Plan::Skip);
     }
+
+    /// The migrations, or those a VM's start runs, of which a step is refused or that are cut off
+    /// at it, forget no VM: its settings stay whole, and the next run or its next start changes it,
+    /// where this one didn't say that it stays as it was.
+    fn migrations_refused_or_cut_off_at_any_step_forget_no_vm(turns: Turns) {
+        let names = ["one", "two"];
+        let mut bad = Vec::new();
+        for at_a_start in [false, true] {
+            let env = std::cell::RefCell::new(None);
+            let run = |turn: &steps::Turn| {
+                drop(env.take());
+                let made = crate::testenv::Env::new("migrate-steps");
+                let dirs = names.map(|name| made.root.join(name));
+                let mut reg = Registry::default();
+                for (name, dir) in names.iter().zip(&dirs) {
+                    vm_with_a_qemu(dir);
+                    reg.add(name, dir).unwrap();
+                }
+                reg.save().unwrap();
+                env.replace(Some(made));
+                if !at_a_start {
+                    return (dirs, turn.run(ran));
+                }
+                // Both wait for their starts, of which the first's is the one.
+                save(&State {
+                    done: CURRENT,
+                    deferred: dirs.to_vec(),
+                })
+                .unwrap();
+                let mut said = Vec::new();
+                let mut first = Vm::load(&dirs[0]).unwrap();
+                turn.run(|| at_start(&mut first, &mut |s| said.push(format!("one: {s}"))));
+                (dirs, said)
+            };
+            let look = |(dirs, said): ([PathBuf; 2], Vec<String>), step: &str| {
+                let mut later = ran();
+                for (name, dir) in names.iter().zip(&dirs) {
+                    let mut vm = match Vm::load(dir) {
+                        Ok(vm) => vm,
+                        Err(e) => {
+                            bad.push(format!("{step}: {name}: {e:#}"));
+                            continue;
+                        }
+                    };
+                    at_start(&mut vm, &mut |s| later.push(s.to_string()));
+                    let told = format!("{name}: left as it was");
+                    let vm = Vm::load(dir).unwrap();
+                    if plan_of(7, &vm) != Plan::Skip && !said.iter().any(|s| s.starts_with(&told)) {
+                        bad.push(format!("{step}: {name} is forgotten: {said:?}, {later:?}"));
+                    }
+                }
+                let state = load().unwrap();
+                if state.done != CURRENT || !state.deferred.is_empty() {
+                    bad.push(format!("{step}: {state:?}"));
+                }
+            };
+            let steps = turns.take(run, look);
+            assert!(steps.len() * turns.of > 8, "{steps:#?}");
+        }
+        assert!(bad.is_empty(), "{} findings: {bad:#?}", bad.len());
+    }
+    crate::testenv::share_turns!(migrations_refused_or_cut_off_at_any_step_forget_no_vm);
 }

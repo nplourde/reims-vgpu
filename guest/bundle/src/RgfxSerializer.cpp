@@ -390,11 +390,11 @@ RgfxCreated RgfxSerializer::createHeap(uint64_t size_bytes, uint32_t options, in
 {
 	RgfxCreated out = {};
 	// In a Private block where the context takes them (a heap that is not Shared is the GPU's
-	// alone), at a multiple of kHeapAddressAlign from the block's first byte. No address left
-	// for it: no object, as Metal answers one it cannot place.
+	// alone), apart from every buffer's, at a multiple of kHeapAddressAlign from the block's first
+	// byte. No address left for it: no object, as Metal answers one it cannot place.
 	bool elsewhere = false;
-	out.gpu_address =
-	    m_ids.allocPrivateAddress(size_bytes, align, kHeapAddressAlign, &elsewhere);
+	out.gpu_address = m_ids.allocPrivateAddress(RgfxPrivateHolds::Anything, size_bytes, align,
+	                                            kHeapAddressAlign, &elsewhere);
 	if (out.gpu_address == 0)
 		return out;
 	out.obj_id = m_ids.allocObjId();
@@ -428,7 +428,40 @@ RgfxCreated RgfxSerializer::createHeapOverHostMemory(uint64_t size_bytes, uint32
 	msg.options = RgfxHostResourceOptions(options);
 	msg.heap_type = heap_type;
 	post(RGFX_CMD_HEAP_OVER_HOST_MEMORY, msg, out);
-	return out;
+	return regionImported(out);
+}
+
+RgfxCreated RgfxSerializer::createHeapOverHostMemoryAtHostAddress(uint64_t size_bytes,
+                                                                  uint32_t options,
+                                                                  int32_t heap_type,
+                                                                  uint64_t region_offset)
+{
+	RgfxCreated out = {};
+	out.obj_id = m_ids.allocObjId();
+
+	RgfxHeapOverHostMemory msg = {};
+	msg.obj_id = out.obj_id;
+	msg.gpu_address = 0; // the host's own
+	msg.region_offset = region_offset;
+	msg.size_bytes = size_bytes;
+	msg.options = RgfxHostResourceOptions(options);
+	msg.heap_type = heap_type;
+	post(RGFX_CMD_HEAP_OVER_HOST_MEMORY, msg, out);
+	if (!out.posted)
+		return out; // the caller sees it refused
+	RgfxPagesAnswer answer = {};
+	const bool answered = askAddress(out.obj_id, &answer);
+	if (answered && answer.status == RGFX_STATUS_OK && answer.gpu_address != 0) {
+		out.gpu_address = answer.gpu_address;
+		out.sharesAddress = true;
+		return out;
+	}
+	// Refused, or at an address no answer gave: no object, as Metal answers where memory runs
+	// out, and `status` the answer's (kRgfxNoAnswer for none).
+	destroy(out.obj_id);
+	RgfxCreated none = {};
+	none.status = answered ? answer.status : kRgfxNoAnswer;
+	return none;
 }
 
 RgfxCreated RgfxSerializer::createHeapOverPool(uint64_t size_bytes, uint32_t options,
@@ -469,7 +502,8 @@ RgfxCreated RgfxSerializer::createBuffer(uint64_t length, uint32_t options, uint
 	// In a Private block where the context takes them (a buffer the device makes is the GPU's
 	// alone). No address left for it: no object, as Metal answers one it cannot place.
 	bool elsewhere = false;
-	out.gpu_address = m_ids.allocPrivateAddress(length, align, 0, &elsewhere);
+	out.gpu_address =
+	    m_ids.allocPrivateAddress(RgfxPrivateHolds::Buffers, length, align, 0, &elsewhere);
 	if (out.gpu_address == 0)
 		return out;
 	out.obj_id = m_ids.allocObjId();
@@ -517,6 +551,14 @@ RgfxCreated RgfxSerializer::madeOrNone(const RgfxCreated &created, RgfxPagesAnsw
 	return RgfxCreated{};
 }
 
+RgfxCreated RgfxSerializer::regionImported(const RgfxCreated &created)
+{
+	if (m_pagesLater)
+		return created; // an import there writes nothing
+	RgfxPagesAnswer answer = {};
+	return madeOrNone(created, &answer);
+}
+
 RgfxCreated RgfxSerializer::asTold(const RgfxCreated &created, uint64_t bytes)
 {
 	bytes = std::max<uint64_t>(bytes, 1);
@@ -536,6 +578,18 @@ RgfxCreated RgfxSerializer::asTold(const RgfxCreated &created, uint64_t bytes)
 
 RgfxCreated RgfxSerializer::createBufferOverHostMemory(uint64_t length, uint32_t options,
                                                        uint64_t region_offset, uint64_t align)
+{
+	return regionImported(postBufferOverHostMemory(length, options, region_offset, align));
+}
+
+RgfxCreated RgfxSerializer::createBufferOverImportedMemory(uint64_t length, uint32_t options,
+                                                           uint64_t region_offset)
+{
+	return postBufferOverHostMemory(length, options, region_offset, kDefaultAddressAlign);
+}
+
+RgfxCreated RgfxSerializer::postBufferOverHostMemory(uint64_t length, uint32_t options,
+                                                     uint64_t region_offset, uint64_t align)
 {
 	RgfxCreated out = {};
 	// No address left for it: no object, as Metal answers one it cannot place.
@@ -568,7 +622,7 @@ RgfxCreated RgfxSerializer::createBufferOverHostMemoryAtHostAddress(uint64_t len
 	msg.length = length;
 	msg.options = RgfxHostResourceOptions(options);
 	post(RGFX_CMD_BUFFER_OVER_HOST_MEMORY, msg, out);
-	return out;
+	return regionImported(out);
 }
 
 RgfxCreated RgfxSerializer::createBufferOverSurfacePages(uint64_t length, uint32_t options,
@@ -606,21 +660,36 @@ RgfxCreated RgfxSerializer::createManagedBuffer(RgfxObjId cpu_buffer, uint64_t l
 		// The GPU copy's address, in a Private block where the context takes them, the pick
 		// holding the span from `offset` before it; no address left for it: no object, as for
 		// a buffer over host memory.
-		out.gpu_address = m_ids.allocPrivateAddress(length + offset, align);
+		out.gpu_address =
+		    m_ids.allocPrivateAddress(RgfxPrivateHolds::Buffers, length + offset, align);
 		if (out.gpu_address == 0)
 			return out;
 	}
-	out.obj_id = m_ids.allocObjId();
+	postManagedBuffer(&out, cpu_buffer, length, options, zeroFrom, out.gpu_address + offset);
+	return out;
+}
 
+RgfxCreated RgfxSerializer::createManagedBufferLater(RgfxObjId cpu_buffer, uint64_t length,
+                                                     uint32_t options, uint64_t zeroFrom)
+{
+	RgfxCreated out = {};
+	out.sharesAddress = true;
+	postManagedBuffer(&out, cpu_buffer, length, options, zeroFrom, 0);
+	return out;
+}
+
+void RgfxSerializer::postManagedBuffer(RgfxCreated *out, RgfxObjId cpu_buffer, uint64_t length,
+                                       uint32_t options, uint64_t zeroFrom, uint64_t gpu_address)
+{
+	out->obj_id = m_ids.allocObjId();
 	RgfxManagedBufferCreateWhole msg = {};
-	msg.create.obj_id = out.obj_id;
-	msg.create.gpu_address = out.gpu_address + offset;
+	msg.create.obj_id = out->obj_id;
+	msg.create.gpu_address = gpu_address;
 	msg.create.cpu_buffer_obj_id = cpu_buffer;
 	msg.create.length = length;
 	msg.create.options = RgfxHostResourceOptions(options);
 	msg.zero.zero_from = zeroFrom < length ? zeroFrom : length;
-	out.posted = postUnwaited(RGFX_CMD_MANAGED_BUFFER_CREATE, &msg, sizeof(msg), &out.seqno);
-	return out;
+	out->posted = postUnwaited(RGFX_CMD_MANAGED_BUFFER_CREATE, &msg, sizeof(msg), &out->seqno);
 }
 
 RgfxCreated RgfxSerializer::createBufferOverPages(uint64_t length, uint32_t options,

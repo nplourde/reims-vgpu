@@ -361,6 +361,7 @@ fn nothing_to_build(i: &Install, commit: &str) -> String {
 /// reims-ctl writes anything after it or starts the new reims-ctl. On Windows these are MSYS2's
 /// programs where the install ran in MSYS2's shell, and an update that ran there left a Windows
 /// Terminal's console writing reims-ctl's line ends and escape sequences as characters.
+#[expect(clippy::disallowed_methods, reason = "a build, or git's work")]
 pub(crate) fn run_on_console(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
     let _console = crate::os::keep_console_modes();
     cmd.status()
@@ -1030,7 +1031,7 @@ mod tests {
     /// runs and a detached HEAD each build.
     #[test]
     fn an_update_builds_nothing_where_the_install_is_the_remotes_latest_commit() {
-        let d = std::env::temp_dir().join(format!("reims-ctl-current-{}", std::process::id()));
+        let d = crate::testenv::git_dir().join(format!("reims-ctl-current-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let (origin, clone) = (d.join("origin"), d.join("clone"));
         std::fs::create_dir_all(&origin).unwrap();
@@ -1113,7 +1114,7 @@ mod tests {
 
     #[test]
     fn switching_fetches_and_tracks_the_channels_branch() {
-        let d = std::env::temp_dir().join(format!("reims-ctl-channel-{}", std::process::id()));
+        let d = crate::testenv::git_dir().join(format!("reims-ctl-channel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let (origin, clone) = (d.join("origin"), d.join("clone"));
         std::fs::create_dir_all(&origin).unwrap();

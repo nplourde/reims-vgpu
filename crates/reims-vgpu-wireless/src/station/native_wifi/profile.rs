@@ -34,6 +34,10 @@ impl Saved {
             "open" | "OWE" if element(login, "encryption").is_some_and(|e| e.0 == "WEP") => None,
             "open" | "OWE" => Some(Security::Open),
             "WPAPSK" | "WPA2PSK" => Some(Security::Wpa2),
+            // Windows' own profile for a network of WPA2 and WPA3 opens it by either.
+            "WPA3SAE" if element(login, "transitionMode").is_some_and(|e| e.0.trim() == "true") => {
+                Some(Security::Wpa2Wpa3)
+            }
             "WPA3SAE" => Some(Security::Wpa3),
             _ => None,
         };
@@ -275,6 +279,18 @@ mod tests {
         ] {
             let profile = Saved::read(&saved(one, login, cipher)).unwrap();
             assert!(profile.security() == told, "{login}");
+        }
+        // One of WPA2 and WPA3, as Windows' published sample has it.
+        for (mode, told) in [("true", Security::Wpa2Wpa3), ("false", Security::Wpa3)] {
+            let more = format!(
+                "</useOneX>\r\n<transitionMode xmlns=\"http://www.microsoft.com/networking/WLAN/\
+                 profile/v4\">{mode}</transitionMode>"
+            );
+            let xml = saved(one, "WPA3SAE", "AES").replace("</useOneX>", &more);
+            assert!(
+                Saved::read(&xml).unwrap().security() == Some(told),
+                "{mode}"
+            );
         }
         let whole = saved(one, "open", "none");
         assert!(Saved::read(&whole.replace("ESS", "IBSS")).is_none());

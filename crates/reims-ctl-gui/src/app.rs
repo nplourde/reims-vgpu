@@ -12,7 +12,6 @@ use reims_ctl::desktop::{
     self, Ask, Board, Dialog, Field, Form, Look, Purpose, Session, Sight, TextOf, Tone, Value,
     VmCommand,
 };
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -115,8 +114,8 @@ pub enum Message {
     Browsed(&'static str, Option<PathBuf>),
     /// Shows every option, or the ones most people need.
     Every(bool),
-    /// Shows the whole help of a field, or its first sentence.
-    Explain(&'static str),
+    /// Says no more that the VM's audio is off, until it was on.
+    Silent(String),
     /// Opens or closes the VM's advanced part.
     Advanced,
     /// Goes on with what would lose what was filled in, or not ([`App::leaving`]).
@@ -182,6 +181,9 @@ enum LaunchStep {
     Up,
 }
 
+/// The field of a snapshot's name (`view::lists::snapshot_name`).
+pub const SNAPSHOT_NAME: &str = "snapshot-name";
+
 /// How long a VM's start by its shortcut has no window to say how far it is.
 const LAUNCH_ALONE: Duration = Duration::from_secs(12);
 
@@ -190,6 +192,9 @@ pub struct App {
     session: Option<Session>,
     /// None until the session told the first one.
     pub board: Option<Board>,
+    /// The open list, of snapshots, devices or downloads, which stays in its place under what is
+    /// asked over it.
+    list: Option<Dialog>,
     mode: Mode,
     pub page: Page,
     pub filling: Option<Filling>,
@@ -197,7 +202,8 @@ pub struct App {
     /// The open log or command, whose text can be selected.
     pub log: Option<(String, text_editor::Content)>,
     pub every: bool,
-    pub explained: BTreeSet<&'static str>,
+    /// The VMs whose audio is off and which it is no longer to say so of.
+    pub silent: Vec<String>,
     pub advanced: bool,
     /// What the person did that would lose what they filled in, while they are asked whether to.
     pub leaving: Option<Box<Message>>,
@@ -222,8 +228,10 @@ pub struct App {
 impl App {
     /// With its window open, or, with `vm`, for the start of that VM by its shortcut.
     pub fn new(vm: Option<String>) -> (App, Task<Message>) {
+        let choices = desktop::choices();
         let app = App {
-            every: desktop::every_option(),
+            every: choices.every_option,
+            silent: choices.silent,
             size: WINDOW,
             scale: 1.0,
             focused: true,
@@ -324,8 +332,9 @@ impl App {
         match message {
             Message::Started(s) => self.session = Some(s),
             Message::Told(desktop::Update::Board(b)) => {
+                let was = self.filling.as_ref().map(|f| f.id);
                 self.told(*b);
-                return self.launched();
+                return Task::batch([self.named(was), self.launched()]);
             }
             Message::Told(desktop::Update::Picture(p)) => {
                 self.picture = Some(Picture {
@@ -420,12 +429,11 @@ impl App {
             Message::Browsed(_, None) => {}
             Message::Every(on) => {
                 self.every = on;
-                desktop::remember_every_option(on);
+                self.remember();
             }
-            Message::Explain(key) => {
-                if !self.explained.remove(key) {
-                    self.explained.insert(key);
-                }
+            Message::Silent(vm) => {
+                self.silent.push(vm);
+                self.remember();
             }
             Message::Advanced => self.advanced = !self.advanced,
             Message::Leave(on) => {
@@ -534,6 +542,30 @@ impl App {
         self.open()
     }
 
+    /// Gives the keyboard to the name of a snapshot as its question opens, `was` the form before
+    /// it; one that it has already is selected, for the new one to take its place.
+    fn named(&self, was: Option<u64>) -> Task<Message> {
+        match &self.filling {
+            Some(f) if was != Some(f.id) => match f.purpose {
+                Purpose::Snapshot { rename: false, .. } => operation::focus(SNAPSHOT_NAME),
+                Purpose::Snapshot { .. } => {
+                    operation::focus(SNAPSHOT_NAME).chain(operation::select_all(SNAPSHOT_NAME))
+                }
+                _ => Task::none(),
+            },
+            _ => Task::none(),
+        }
+    }
+
+    /// What is open as a page, which is the list under what is asked over it; None where the page
+    /// is the VM's or the computer's.
+    pub fn open_page<'a>(&'a self, board: &'a Board) -> Option<&'a Dialog> {
+        match &board.dialog {
+            Some(d) if is_asked(d) => self.list.as_ref(),
+            open => open.as_ref(),
+        }
+    }
+
     /// Opens the window, where it is not open.
     fn open(&self) -> Task<Message> {
         match self.window {
@@ -595,8 +627,29 @@ impl App {
         Task::none()
     }
 
+    /// Keeps the person's choices, where a session runs: a page of a test's has none to keep.
+    fn remember(&self) {
+        if self.session.is_some() {
+            desktop::remember(desktop::Choices {
+                every_option: self.every,
+                silent: self.silent.clone(),
+            });
+        }
+    }
+
     /// Takes the board the session told.
     pub fn told(&mut self, board: Board) {
+        // Once a VM's audio is on, or the VM is gone, that it is off is news again.
+        let had = self.silent.len();
+        self.silent.retain(|vm| {
+            let card = board.vms.iter().find(|c| c.name == *vm);
+            let mends = |m: &desktop::More| m.looked && !m.problems.iter().any(|p| p.no_sound);
+            let on = |c: &desktop::Card| c.more.as_ref().is_some_and(mends);
+            board.vms.is_empty() || card.is_some_and(|c| !on(c))
+        });
+        if self.silent.len() != had {
+            self.remember();
+        }
         match &board.dialog {
             Some(Dialog::Form {
                 id,
@@ -627,7 +680,6 @@ impl App {
                             None => Step::Macos,
                         },
                     });
-                    self.explained.clear();
                 }
             },
             // A question over a form is of the session's own; the form is gone with it.
@@ -671,16 +723,14 @@ impl App {
         {
             self.picture = None;
         }
-        let asks = matches!(
-            board.dialog,
-            Some(
-                Dialog::Question { .. }
-                    | Dialog::Text {
-                        kind: TextOf::Note,
-                        ..
-                    }
-            )
-        );
+        let asks = board.dialog.as_ref().is_some_and(is_asked);
+        self.list = match &board.dialog {
+            Some(Dialog::Snapshots { .. } | Dialog::Given { .. } | Dialog::Downloads { .. }) => {
+                board.dialog.clone()
+            }
+            Some(d) if is_asked(d) => self.list.take(),
+            _ => None,
+        };
         self.board = Some(board);
         // A menu goes where another entry would come under the pointer, as "Start VM" where the VM
         // just stopped, and where a question opens.
@@ -689,6 +739,16 @@ impl App {
         {
             self.menu = None;
         }
+    }
+}
+
+/// Whether `d` lies over the page: a question, a note, and the name of a snapshot.
+fn is_asked(d: &Dialog) -> bool {
+    match d {
+        Dialog::Question { .. } => true,
+        Dialog::Text { kind, .. } => *kind == TextOf::Note,
+        Dialog::Form { purpose, .. } => matches!(purpose, Purpose::Snapshot { .. }),
+        _ => false,
     }
 }
 
@@ -756,10 +816,17 @@ fn fits(screen: Size) -> bool {
 }
 
 /// Has the system's dialog ask for the path of the form's field `key`: a folder for a VM's
-/// storage, a file for the rest.
+/// storage or a VM to copy, a file for the rest. A Mac takes a folder of UTM's for a file.
 fn browse(key: &'static str) -> Task<Message> {
     let dialog = rfd::AsyncFileDialog::new();
-    if key == "dir" {
+    #[cfg(target_os = "macos")]
+    if key == "vm_folder" {
+        let asked = dialog.pick_file_or_folder();
+        return Task::perform(asked, move |f| {
+            Message::Browsed(key, f.map(|f| f.path().to_path_buf()))
+        });
+    }
+    if ["dir", "vm_folder"].contains(&key) {
         let asked = dialog.pick_folder();
         return Task::perform(asked, move |f| {
             Message::Browsed(key, f.map(|f| f.path().to_path_buf()))

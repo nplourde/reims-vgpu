@@ -188,22 +188,7 @@ void armLater(const std::shared_ptr<RgfxRingLater> &later)
 	                 new std::shared_ptr<RgfxRingLater>(later), &laterFire);
 }
 
-// The thread's innermost RgfxRingLaterArms, where one lives.
-thread_local RgfxRingLaterArms *t_laterArms = nullptr;
-
 } // namespace
-
-RgfxRingLaterArms::RgfxRingLaterArms() : m_outer(t_laterArms)
-{
-	t_laterArms = this;
-}
-
-RgfxRingLaterArms::~RgfxRingLaterArms()
-{
-	t_laterArms = m_outer;
-	for (const std::shared_ptr<RgfxRingLater> &later : m_arms)
-		armLater(later);
-}
 
 RgfxRingWriter::RgfxRingWriter(volatile uint8_t *ring_base, uint32_t data_size, uint32_t ring_id,
                                RgfxDoorbell doorbell, void *doorbell_context)
@@ -282,12 +267,8 @@ bool RgfxRingWriter::postLater(uint32_t type, const void *message, uint32_t size
 		arm = !later->armed;
 		later->armed = true;
 	}
-	if (arm) {
-		if (t_laterArms != nullptr)
-			t_laterArms->m_arms.push_back(m_later);
-		else
-			armLater(m_later);
-	}
+	if (arm)
+		armLater(m_later);
 	return true;
 }
 
@@ -510,10 +491,16 @@ void RgfxRingWriter::noteSleep(std::chrono::steady_clock::time_point from, bool 
 
 void RgfxRingWriter::logSleeps(const RgfxRingRoomSleeps &seen) const
 {
-	os_log(rgfxLog(),
-	       "RGFX: ring %u room: %llu sleeps (%llu ended by a SUBMIT_ROOM record), %llu us asleep "
-	       "in all, %llu us at most",
-	       m_ringId, seen.sleeps, seen.woken, seen.sleptNs / 1000, seen.mostNs / 1000);
+	const uint32_t ring = m_ringId;
+	const RgfxRingRoomSleeps s = seen;
+	// The first comes with a post that waited for room: the post goes on, whatever the log waits
+	// for.
+	rgfxLogReport(^{
+		os_log(rgfxLog(),
+		       "RGFX: ring %u room: %llu sleeps (%llu ended by a SUBMIT_ROOM record), %llu us "
+		       "asleep in all, %llu us at most",
+		       ring, s.sleeps, s.woken, s.sleptNs / 1000, s.mostNs / 1000);
+	});
 }
 
 bool RgfxRingWriter::tryPost(uint32_t type, const void *message, uint32_t size, uint64_t *out_seqno,
@@ -570,9 +557,11 @@ bool RgfxRingWriter::tryPost(uint32_t type, const void *message, uint32_t size, 
 		// The held messages go first, and the kext publishes this ring after them, as below: one
 		// call where two were made (the held, then the doorbell).
 		const RgfxQueuePublish publish = {via->queue, m_produced, answered,
-		                                  answered && m_doorbellAsks};
+		                                  answered && m_doorbellAsks, seqno, via->writes,
+		                                  via->writeCount};
 		switch (via->control->flushPublishing(publish, RGFX_CMD_OBJECT_DESTROY)) {
 		case RgfxHeldPublish::kPublished:
+			via->named = via->writeCount != 0;
 			if (out_seqno)
 				*out_seqno = seqno;
 			return true;

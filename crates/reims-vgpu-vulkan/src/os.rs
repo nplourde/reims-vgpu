@@ -15,8 +15,9 @@
 //! (`wsi.rs`), each OS naming its own surface extensions. The user's cache directory, where the
 //! library keeps what later processes reuse, is each OS's own too ([`user_cache_directory`]), and
 //! so is how a pipeline compile's helper process is capped and ended (`compile_helper.rs`), and
-//! what follows a heavy pipeline make ([`make_ended`]: on Linux with glibc, the heap it left free
-//! handed back, `os/linux/heap_trim.rs`; nothing elsewhere).
+//! what follows a pipeline make ([`make_ended`]: on Linux, the code it ran kept in memory,
+//! `os/linux/code.rs`, and with glibc the heap a heavy one left free handed back,
+//! `os/linux/heap_trim.rs`; nothing elsewhere).
 
 /// Pipeline compiles in a helper process, capped and ended with the library's process
 /// (`os/compile_helper.rs`).
@@ -27,12 +28,29 @@ pub(crate) mod compile_helper;
 pub fn free_memory_beside_guest() -> Option<u64> {
     compile_helper::room_of_host()
 }
+/// What the host can give now, in bytes, the guest's RAM not resident yet included, so never less
+/// than [`free_memory_beside_guest`], and read at once; `None` where the OS does not say.
+pub fn free_memory() -> Option<u64> {
+    compile_helper::free_memory()
+}
+/// The host's physical memory, in bytes; `None` where the OS does not say.
+pub fn host_memory() -> Option<u64> {
+    compile_helper::host_memory()
+}
+/// What a VM leaves a host of `host` bytes of memory for itself, past the guest's RAM: 2 GiB and a
+/// sixteenth, or 2 GiB where the OS does not say. The one figure of what a device whose GPU shares
+/// the host's memory may hold (`rt_platform::device`) and of the host's copies of a program's pages
+/// (`reims-vgpu`'s `graphics::decode::surface_pages::copy_room`).
+pub fn kept_for_host(host: Option<u64>) -> u64 {
+    (2 << 30) + (host.unwrap_or(0) >> 4)
+}
 /// The longest a pipeline compile's helper process may run, its time cap: also the most the
 /// device's reset waits for the GPU work committed before it (`reims-vgpu`'s graphics device's
 /// settle).
 pub use compile_helper::TIME_MOST as COMPILE_HELPER_TIME_MOST;
 #[cfg(any(target_os = "linux", windows))]
 mod files;
+mod helper_work;
 #[cfg(unix)]
 mod home;
 #[cfg(target_os = "linux")]
@@ -69,6 +87,8 @@ pub(crate) fn threads_ended() -> bool {
 pub(crate) fn write_stderr(bytes: &[u8]) {
     let _ = std::io::Write::write_all(&mut std::io::stderr(), bytes);
 }
+/// Work other than a compile in the library's helper program (`os/helper_work.rs`).
+pub use helper_work::{HelperProcess, HelperWork, ask_helper};
 
 #[cfg(unix)]
 use home::cache_directory as host_cache_directory;
@@ -95,13 +115,30 @@ pub use host_os::ask_wake_slice;
 /// Asks for the wake slice for the process's threads of a name, on Linux (`os/linux/hints.rs`).
 #[cfg(target_os = "linux")]
 pub(crate) use host_os::give_wake_slice;
+/// The program's code and constants, and those of the GPU driver, whose function is given, put in
+/// memory of the process's own, which Linux does not drop as it drops pages of files, on a thread
+/// of its own, once in the process (`os/linux/code.rs`); nothing on other hosts.
+#[cfg(target_os = "linux")]
+pub use host_os::keep_code_in_memory;
+/// The code stays pages of its files on this host.
+#[cfg(not(target_os = "linux"))]
+pub fn keep_code_in_memory(_driver: usize) {}
+/// [`keep_code_in_memory`] for the libraries of NVIDIA's video, each named by a function it holds,
+/// each once in the process, from the guest's first use of video.
+#[cfg(target_os = "linux")]
+pub use host_os::keep_video_code_in_memory;
+/// The code stays pages of its files on this host.
+#[cfg(not(target_os = "linux"))]
+pub fn keep_video_code_in_memory(_functions: &[usize]) {}
 /// The calling thread keeps its whole name for the pacing line, which Linux cuts at 15 bytes
 /// (`os/linux/thread_times.rs`).
 #[cfg(target_os = "linux")]
 pub(crate) use host_os::keep_thread_name;
-/// A compile-pool make ended after `took` of wall time: on Linux with glibc, a make of 250 ms or
-/// more is followed by a trim of the heap on a thread of its own, which hands back to Linux the
-/// memory the make's translation left free (`os/linux/heap_trim.rs`); nothing on other hosts.
+/// A compile-pool make ended after `took` of wall time. On Linux the code it ran of the loaded
+/// libraries is put in memory of the process's own, on a thread of its own, where the process keeps
+/// its code there ([`keep_code_in_memory`], `os/linux/code.rs`); and with glibc, a make of 250 ms or
+/// more is followed by a trim of the heap on another, which hands back to Linux the memory the
+/// make's translation left free (`os/linux/heap_trim.rs`). Nothing on other hosts.
 pub use host_os::make_ended;
 /// The calling thread, one on the guest's wake path, asks the scheduler for the shortest CPU slice
 /// it grants, on Linux (`os/linux/hints.rs`, "The wake slice"); and the slice it asks.
@@ -121,7 +158,7 @@ pub fn ask_wake_slice() {}
 pub(crate) use host_os::thread_cpu_ns;
 /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
 /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
-/// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
+/// on macOS, and from a process thread snapshot and `GetThreadTimes` on Windows
 /// (`os/<os>/thread_times.rs`).
 pub(crate) use host_os::thread_times;
 /// The views mapped from their files as more than one dma-buf holds, and the most runs of one, on
@@ -135,7 +172,7 @@ pub(crate) use host_os::views_past_one_dma_buf;
 pub(crate) use host_os::{FreshImports, imports_need_files, several_dma_bufs_refused};
 pub use host_os::{
     GuestMemoryLease, OsClock, OsThreads, OsVm, default_driver_sizes, default_registry_id,
-    install_process_services, lease_guest_memory,
+    host_version, install_process_services, lease_guest_memory,
 };
 /// Dma-bufs of host memory lent to a device outside the runtime, and that memory mapped from its
 /// files for one that pins a pointer's pages, held so while it does, on Linux

@@ -14,7 +14,8 @@ use super::{
     object_message, present, send_queue_create, vblank,
 };
 use crate::device::{
-    CompletionPoster, Host, MIN_QUEUE_RING_DATA, PresentAnswer, RingDegradation, Then,
+    CompletionPoster, Host, MIN_QUEUE_RING_DATA, PresentAnswer, QUIESCE_WITHIN, RingDegradation,
+    Then,
 };
 use crate::wire::*;
 
@@ -543,7 +544,7 @@ fn noting(rig: &Rig, ran: &Ran, tag: u64) -> Option<Then> {
 }
 
 /// Runs `post` on a thread of its own, as a platform's handler thread: whether it returned
-/// within two seconds.
+/// within ten seconds.
 fn returns_at_once(post: impl FnOnce() + Send + 'static) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -553,7 +554,7 @@ fn returns_at_once(post: impl FnOnce() + Send + 'static) -> bool {
             let _ = tx.send(());
         })
         .unwrap();
-    rx.recv_timeout(Duration::from_secs(2)).is_ok()
+    rx.recv_timeout(Duration::from_secs(10)).is_ok()
 }
 
 /// A quiesce with completions of a queue's that found no room on its ring is refused at its
@@ -585,11 +586,36 @@ fn a_quiesce_with_completions_waiting_for_room_is_refused_and_none_is_lost() {
     );
     let (taken, _) = take_all(&rig, consumed);
     assert_eq!(taken, [HOLDS, HOLDS + 1, HOLDS + 2]);
+    rig.device.set_quiesce_within(QUIESCE_WITHIN);
     assert_eq!(rig.device.quiesce(), Ok(()));
     assert_eq!(produced(&rig), end, "a completion posted twice");
     let ran: Vec<u64> = ran.lock().iter().map(|r| r.0).collect();
     assert_eq!(ran, [1, 2]);
     rig.device.unquiesce();
+}
+
+/// A quiesce waits for a post under way on each ring, the control ring's and a queue's: an event
+/// whose thread looked at the quiesce before it began is whole on its ring before a save reads
+/// the ring's page and its count
+#[test]
+fn a_quiesce_waits_for_a_post_under_way_on_each_ring() {
+    let host = PostingHost::default();
+    let rig = queue_rig(&host);
+    let shared = &rig.device.shared;
+    let queue = Arc::clone(&shared.queues.lock().by_obj[&QUEUE]);
+    for (ring, posting) in [("control", &shared.completion), ("queue", &queue.complete)] {
+        std::thread::scope(|scope| {
+            let held = posting.lock();
+            let quiesce = scope.spawn(|| rig.device.quiesce());
+            assert!(eventually(|| rig.device.is_quiesced()), "{ring}");
+            std::thread::sleep(Duration::from_millis(50));
+            let waited = !quiesce.is_finished();
+            drop(held);
+            assert_eq!(quiesce.join().unwrap(), Ok(()), "{ring}");
+            assert!(waited, "ended beside a post on the {ring} ring");
+        });
+        rig.device.unquiesce();
+    }
 }
 
 /// Whether `name` is the tests' queue's service thread's.

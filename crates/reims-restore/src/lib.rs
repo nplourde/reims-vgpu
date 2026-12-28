@@ -3,9 +3,13 @@
 //! decompresses its images as it copies them, asks Apple's TSS for the VM's tickets, and writes
 //! the disk, its auxiliary storage and the VM's ECID itself, on any host.
 
+// Tests rename and wait as they like: nextest ends one that stands still.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod aea;
 mod ahead;
 pub mod anchors;
+pub mod asif;
 // The file is not `aux.rs`: AUX is a device name Windows keeps, which no file there takes, so git
 // for Windows checks out no tree holding it.
 #[path = "aux_storage.rs"]
@@ -18,10 +22,13 @@ pub mod gpt;
 pub mod http;
 pub mod image;
 pub mod img4;
+pub mod import;
 pub mod ipsw;
 pub mod kernelcache;
 pub mod manifest;
 pub mod mtree;
+pub mod net;
+pub mod own_patches;
 pub mod pipeline;
 pub mod plan;
 pub mod policy;

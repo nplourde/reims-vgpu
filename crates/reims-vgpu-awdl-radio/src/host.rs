@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::shown;
 
@@ -27,6 +28,9 @@ pub struct Seat {
     wifi: PathBuf,
     /// And of the device it is.
     device: PathBuf,
+    /// For tests: where its crashes are, in place of the kernel's folder.
+    #[cfg(test)]
+    pub crashes: Option<PathBuf>,
 }
 
 fn word(path: &Path) -> Option<String> {
@@ -62,6 +66,10 @@ impl Seat {
     /// minutes (drivers/base/devcoredump.c). One more than before is a crash since, which the driver
     /// may have mended by itself.
     pub fn dumps(&self) -> BTreeSet<OsString> {
+        #[cfg(test)]
+        if let Some(crashes) = &self.crashes {
+            return self.dumps_in(crashes);
+        }
         self.dumps_in(Path::new("/sys/class/devcoredump"))
     }
 
@@ -72,6 +80,29 @@ impl Seat {
         };
         let all = fs::read_dir(all).into_iter().flatten().flatten();
         all.filter(its).map(|dump| dump.file_name()).collect()
+    }
+
+    /// For tests: that of a card which no computer has.
+    #[cfg(test)]
+    pub fn made_up(driver: &str) -> Seat {
+        Seat {
+            name: "made up".into(),
+            driver: driver.into(),
+            numbers: String::new(),
+            wifi: PathBuf::from("/nowhere/wifi"),
+            device: PathBuf::from("/nowhere/device"),
+            crashes: None,
+        }
+    }
+
+    /// For tests: one whose device is at `device`, and whose crashes leave something in `crashes`.
+    #[cfg(test)]
+    pub fn made_up_at(driver: &str, device: &Path, crashes: &Path) -> Seat {
+        Seat {
+            device: device.into(),
+            crashes: Some(crashes.into()),
+            ..Seat::made_up(driver)
+        }
     }
 
     fn within(cards: &Path, card: u32) -> Option<Seat> {
@@ -94,6 +125,8 @@ impl Seat {
             numbers,
             wifi,
             device,
+            #[cfg(test)]
+            crashes: None,
         })
     }
 
@@ -128,7 +161,10 @@ pub fn up(name: &str) -> bool {
 }
 
 /// Whether the interface named `name` carries what is sent: a station's does once its connection
-/// stands, its keys agreed on (RFC 2863's "up", which who joins tells the kernel then).
+/// stands, its keys agreed on. That is RFC 2863's "up", which the program that joins tells the kernel
+/// then and no sooner (wpa_supplicant at its state COMPLETED). By one that leaves it to the kernel an
+/// interface is up from the association on: with that the link could be back while the keys are agreed
+/// on.
 pub fn carries(name: &str) -> bool {
     let is = word(&Path::new("/sys/class/net").join(name).join("operstate"));
     is.is_some_and(|is| !["down", "dormant", "lowerlayerdown", "notpresent"].contains(&&*is))
@@ -142,6 +178,21 @@ pub fn release() -> String {
 /// What tells this start of the computer from another.
 pub fn start() -> String {
     word(Path::new("/proc/sys/kernel/random/boot_id")).unwrap_or_default()
+}
+
+/// How long the computer runs since that, in microseconds, the time asleep among it.
+pub fn runs() -> u64 {
+    let mut up = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the time is live. It is left at 0 where there is no such clock.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut up) };
+    let up = Duration::new(
+        up.tv_sec.try_into().unwrap_or(0),
+        up.tv_nsec.try_into().unwrap_or(0),
+    );
+    up.as_micros().try_into().unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

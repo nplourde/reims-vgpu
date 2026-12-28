@@ -11,7 +11,8 @@
 //! with its coded buffer, context and surfaces, is kept until the GPU is
 //! done with the coded buffer and the display's call thread with what it
 //! has (an upload's map of a derived image is made there). Then the encoder
-//! makes another at its next frame ([`Accelerator::renew`]).
+//! makes another at its next frame ([`Accelerator::renew`]), as it does
+//! where the driver lost the session's context (`super::super::losses`).
 //!
 //! A dropped encoder's session that coded a picture, and a stalled one's
 //! once the GPU is done with it, is kept open, in [`KEPT`], until a picture
@@ -33,6 +34,11 @@
 //! the level the driver took ([`QualityLevel`]) and sends it alone from
 //! then on. iHD 26.3.5's HEVC encoder refuses levels 2, 3, 5 and 6 of the
 //! 7 its config lists, where its H.264 encoder and radeonsi take them.
+//!
+//! **A change of what an HEVC stream asks of the driver** here (the config's
+//! attributes, the surfaces, the buffers and their order) raises
+//! [`super::trial::HEVC_TRIAL`]: a verdict on the driver's encoder is kept
+//! for the requests its trial made.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +53,7 @@ use super::super::target::Target;
 use super::super::wait::{self, Work};
 use super::kept::Kept;
 use super::params;
+use super::picture_qp::{self, PictureQp};
 use super::surfaces::{Lent, Pool, Uploader};
 use crate::codec::encode::encoder::{
     Accelerator, Headers, PackedKind, PictureParams, StreamParams,
@@ -129,8 +136,15 @@ pub(crate) fn quality_choices(asked: u32, range: Option<u32>) -> Vec<u32> {
 }
 
 impl Session {
-    fn context_id(&self) -> ffi::VAContextID {
-        self.context.as_ref().map_or(ffi::VA_INVALID_ID, |c| c.id)
+    /// Its context, which it has until it drops.
+    fn context(&self) -> Result<&Context, Error> {
+        (self.context.as_ref())
+            .ok_or_else(|| Error::Unsupported("an encode on a session let go".to_owned()))
+    }
+
+    /// Whether the driver has lost its context.
+    fn is_lost(&self) -> bool {
+        self.context.as_ref().is_some_and(Context::is_lost)
     }
 
     /// The bytes of its surfaces' samples and its coded buffer: the driver's own memory for the
@@ -197,6 +211,8 @@ pub(crate) struct VaAccelerator {
     packed_headers: u32,
     /// `VAConfigAttribEncQualityRange`: the quality levels the config lists, `1..=range`.
     quality_range: Option<u32>,
+    /// Whose QP the driver codes an HEVC P picture at ([`picture_qp`]).
+    picture_qp: PictureQp,
     session: Option<Session>,
     /// The picture the GPU did not finish by its deadline, once it has not
     /// (module docs), and whether it was since found done with it.
@@ -210,6 +226,7 @@ impl VaAccelerator {
         entrypoint: Entrypoint,
         packed_headers: u32,
         quality_range: Option<u32>,
+        picture_qp: PictureQp,
     ) -> Self {
         Self {
             display: display.clone_ref(),
@@ -217,6 +234,7 @@ impl VaAccelerator {
             entrypoint,
             packed_headers,
             quality_range,
+            picture_qp,
             session: None,
             stalled: None,
         }
@@ -314,6 +332,7 @@ impl Accelerator for VaAccelerator {
 
     fn renew(&mut self) -> bool {
         (self.stalled.as_ref()).is_some_and(|(_, done)| done.load(Ordering::Acquire))
+            || (self.session.as_ref()).is_some_and(Session::is_lost)
     }
 
     fn configure(&mut self, stream: &StreamParams<'_>) -> Result<(), Error> {
@@ -381,7 +400,7 @@ impl Accelerator for VaAccelerator {
             (settings.width, settings.height),
             (width, height),
         );
-        self.session = Some(Session {
+        let last = self.session.replace(Session {
             display: self.display.clone_ref(),
             context: Some(context),
             coded_buffer,
@@ -398,6 +417,8 @@ impl Accelerator for VaAccelerator {
             quality: None,
             delay: Delay::none(),
         });
+        // One whose context the driver lost: closed as a dropped encoder's is (module docs).
+        keep_open(last);
         self.stalled = None;
         Ok(())
     }
@@ -435,7 +456,7 @@ impl Accelerator for VaAccelerator {
             let coded = code_picture(
                 &self.display,
                 session,
-                (self.packed_headers, self.quality_range),
+                (self.packed_headers, self.quality_range, self.picture_qp),
                 input,
                 p,
                 &reconstructed,
@@ -476,17 +497,17 @@ impl Accelerator for VaAccelerator {
 /// parameter buffers, its quality level first and alone where it sends one
 /// (module docs), its submission, and its coded buffer's bytes, waited for
 /// by the frame's deadline (`super::super::wait`). `config` is the config's
-/// packed header bits and quality range.
+/// packed header bits and quality range, and whose QP the driver codes an HEVC P picture at.
 fn code_picture(
     display: &Display,
     session: &mut Session,
-    config: (u32, Option<u32>),
+    config: (u32, Option<u32>, PictureQp),
     input: &Input,
     p: &PictureParams<'_>,
     reconstructed: &Lent,
 ) -> Result<Vec<u8>, Error> {
-    let (packed_headers, quality_range) = config;
-    let context = session.context_id();
+    let (packed_headers, quality_range, whose_qp) = config;
+    let context = session.context()?.id;
     // The quality level's choices, where the picture sends its misc buffers (module docs): the
     // level the driver took for the same ask alone, else the ask's choices in turn.
     let misc = p.frame_type == FrameType::Idr || p.rate_control_changed;
@@ -570,16 +591,26 @@ fn code_picture(
                 session.coded_buffer,
                 &surface_of,
             );
+            let slice = params::hevc_slice(p, sps, slice, &surface_of);
+            if let Some((pic, slice)) = picture_qp::ahead(whose_qp, &pic, &slice) {
+                out.push(enc::VAEncPictureParameterBufferType, &pic)?;
+                out.push(enc::VAEncSliceParameterBufferType, &slice)?;
+            }
             out.push(enc::VAEncPictureParameterBufferType, &pic)?;
             out.push_packed(packed_headers, p)?;
-            let slice = params::hevc_slice(p, sps, slice, &surface_of);
             out.push(enc::VAEncSliceParameterBufferType, &slice)?;
         }
     }
     let buffers = out.buffers;
     let all: Vec<&Buffer<'_>> = buffers.iter().collect();
     let choice_refs: Vec<&Buffer<'_>> = choices.iter().collect();
-    let taken = render_encode(display, context, input.id(), &choice_refs, &[&all])?;
+    let taken = render_encode(
+        display,
+        session.context()?,
+        input.id(),
+        &choice_refs,
+        &[&all],
+    )?;
     if let (Some(asked), false) = (p.settings.quality_level, levels.is_empty()) {
         let taken = taken.and_then(|index| levels.get(index).copied());
         session.quality = Some(QualityLevel { asked, taken });
@@ -699,7 +730,8 @@ fn read_coded(display: &Display, session: &Session, deadline: MonoTime) -> Resul
     let (buffer, capacity) = (session.coded_buffer, session.coded_buffer_size);
     // A coded buffer of this display, with a picture ended into it.
     let work = Work::Buffer(buffer);
-    wait::wait_for_delayed(display, work, deadline, "an encode in time", session.delay)?;
+    let done = wait::wait_for_delayed(display, work, deadline, "an encode in time", session.delay);
+    display.noted(session.context()?.era, done)?;
     let mut mapped: *mut core::ffi::c_void = core::ptr::null_mut();
     check(
         "vaMapBuffer",
@@ -753,5 +785,9 @@ fn read_coded(display: &Display, session: &Session, deadline: MonoTime) -> Resul
             "the driver flagged a bad bitstream".into(),
         ));
     }
-    Ok(out)
+    // The wait for a picture lost with its context answers as for one that is done.
+    match session.is_lost() {
+        true => Err(Error::Lost),
+        false => Ok(out),
+    }
 }

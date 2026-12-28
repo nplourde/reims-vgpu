@@ -45,6 +45,7 @@ pub struct ObjId(pub u64);
 /// explicit way to take another counted reference, and `Drop` is the release.
 pub trait Handle: Send + Sync + 'static {
     /// One more reference to the same object (`[x retain]`, `CFRetain`).
+    #[cfg_attr(debug_assertions, track_caller)]
     fn clone_ref(&self) -> Self
     where
         Self: Sized;
@@ -168,6 +169,16 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Every OS thread core creates (D35).
     fn threads(&self) -> &dyn Threads;
 
+    // The platform's own memory.
+    /// No Metal counterpart: frees at once, on the calling thread, what the platform's GPU device
+    /// was given back and frees later, once no GPU work uses it: the imports of the host's memory
+    /// among it, each of whose deallocators ([`device::NoCopyDeallocator`]) then runs on this
+    /// thread. For a caller that waits for what a deallocator lets go of. A deallocator another
+    /// thread runs meanwhile may still run as this returns. Called with no lock held that a
+    /// deallocator takes, and never from one. Answers how many of the device's allocations it
+    /// freed: 0 where no device was made.
+    fn free_given_back(&self) -> usize;
+
     // The process's exit.
     /// No Metal counterpart: stops what the platform runs on its GPU devices, its threads and
     /// their GPU work, for a process about to exit, and answers whether it may then call `exit`.
@@ -178,6 +189,7 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// with `_exit`, running no exit handler, the driver's included (on NVIDIA's driver an exit
     /// with a device live can end in `SIGSEGV` in the driver's exit handler). The caller keeps
     /// the first answer, and makes no later call.
+    #[must_use]
     fn quiesce(&self, bound: std::time::Duration) -> bool;
 }
 

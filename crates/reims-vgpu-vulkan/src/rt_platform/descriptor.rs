@@ -29,7 +29,8 @@
 //!     and renders a set that comes to the defaults as none (rt's docs). A draw into a pass of
 //!     other positions whose fragment function interpolates at a sample is rt's gap
 //!     (`Draw-SamplePositions`), nothing drawn. **Unbuilt** ([`Unbuilt::RenderPass`]): other
-//!     positions in a pass with a depth attachment, which rt refuses, as it refuses those the
+//!     positions in a pass that resolves its depth attachment, or that has one on a device without
+//!     unified image layouts (`unifiedImageLayouts`), which rt refuses, as it refuses those the
 //!     device has none of and more of them than the pass's samples
 //!     ([`refuses_sample_positions`]). The pass then renders at the default positions, counted,
 //!     the process's first line of the piece naming the positions' count and each of them
@@ -327,9 +328,15 @@ impl RenderPassDesc<'_, RtPlatform> {
         self.attached().map(one).collect()
     }
 
-    /// The tiled textures the pass's attachments render, each attachment's (`super::tiled`).
+    /// The tiled textures the pass's attachments render and resolve into (`super::tiled`).
     pub fn tiled(&self) -> Vec<std::sync::Arc<Tiled>> {
-        (self.attached().filter_map(|a| a.texture.tiled().cloned())).collect()
+        let textures = self.attached().flat_map(|a| {
+            let resolve = a.resolve.map(|resolve| resolve.0);
+            std::iter::once(a.texture).chain(resolve)
+        });
+        textures
+            .filter_map(|texture| texture.tiled().cloned())
+            .collect()
     }
 
     /// Notes in `used` the copies the pass's attachments, their resolves and its visibility
@@ -424,10 +431,10 @@ fn texel_bytes(format: rt::PixelFormat) -> u64 {
 pub struct RecordedPassDescriptor;
 
 /// Whether rt refused a pass for its sample positions alone: rt builds no pass that sets other
-/// than the default ones and has a depth attachment (`Gap::RenderPass` of `SamplePositions`), and
-/// takes none on a device that has no programmable ones, nor more of them than the pass has
-/// samples (`Refusal::SamplePositions`). Without them the pass is rt's, or refused for another
-/// cause.
+/// than the default ones and resolves its depth attachment (`Gap::RenderPass` of
+/// `SamplePositions`), and takes none on a device that has no programmable ones, as one without
+/// unified image layouts, nor more of them than the pass has samples
+/// (`Refusal::SamplePositions`). Without them the pass is rt's, or refused for another cause.
 pub fn refuses_sample_positions(error: &rt::Error) -> bool {
     matches!(
         error,

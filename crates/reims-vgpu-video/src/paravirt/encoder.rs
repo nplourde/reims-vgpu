@@ -2,7 +2,8 @@
 //! own ([`crate::paravirt::session`]), over the host's video arm ([`EncoderBackend`]).
 //!
 //! Each message is answered on the session's thread, in order: a reply (flag `REPLY_TO_GUEST`),
-//! or for a message whose parameters do not read, nothing, and the guest's wait times out.
+//! or for a message whose parameters do not read, nothing, and the guest's wait times out. A reply
+//! that would come past that wait is not sent ([`crate::paravirt::session::asks`]).
 //!
 //! - **The properties** (`esup`, `ecop`, `eset`, `emul`) are [`properties`]'. A set the running
 //!   encoder cannot take ([`BackendEncoder::reconfigure`]) is refused with the backend's status,
@@ -95,7 +96,10 @@ use crate::paravirt::plist::Value;
 use crate::paravirt::sample_buffer::{
     MEDIA_TYPE_VIDEO, SampleBuffer, SampleTiming, SerializedFormatDescription, SerializedValue,
 };
-use crate::paravirt::session::{Handled, Job, LentSurface, Link, Ready, Session, Shared, reply_to};
+use crate::paravirt::session::asks::{Arrivals, Patience, Waits};
+use crate::paravirt::session::{
+    Begin, Handled, Job, LentSurface, Link, Ready, Session, SessionKind, Shared, Work, reply_to,
+};
 use crate::paravirt::status::{self, OsStatus};
 use crate::paravirt::{ENCODER_PROPERTY_REFUSED, WireError, names};
 
@@ -138,9 +142,6 @@ const INFO_FRAME_DROPPED: u32 = 1 << 1;
 /// The presentation times the session remembers, to give a sample's decode time back as the
 /// guest's own: ours, past the frames any encoder holds back.
 const TIMES_KEPT: usize = 64;
-
-/// The thread a session's messages run on.
-const THREAD_NAME: &str = "reims-vgpu-video.vt-encoder";
 
 /// An encoder the host's video arm runs, as the encoder list names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,6 +220,23 @@ pub fn encoded_size(width: u32, height: u32) -> (u32, u32) {
     (width & !1, height & !1)
 }
 
+/// How long an encoder session's messages wait for their replies.
+struct EncoderArrivals(Patience);
+
+impl Arrivals for EncoderArrivals {
+    fn waits(&self, message: &Message<'_>) -> Waits {
+        match &message.header().message_type.to_be_bytes() {
+            // A frame's, a tile's, and the ends of either's.
+            b"efrm" | b"emif" | b"ecfr" | b"etil" | b"ecti" => self.0.coded(),
+            _ => Waits::MOST,
+        }
+    }
+
+    fn patience(&self) -> Patience {
+        self.0
+    }
+}
+
 /// Starts an encoder session for `uuid` on `encoder`, its thread on `runtime`, encoding on
 /// `backend`; `guest_version` is the guest's protocol, from its `+enc`.
 pub(crate) fn start(
@@ -230,25 +248,34 @@ pub(crate) fn start(
     link: Option<Arc<dyn Link>>,
 ) -> std::io::Result<Session> {
     let thread_runtime = Arc::clone(&runtime);
-    Session::start(uuid, THREAD_NAME, &*runtime, link, move |shared, jobs| {
-        Worker {
-            shared,
-            runtime: thread_runtime,
-            backend,
-            properties: Properties::new(encoder.codec, encoder.profiles.clone()),
-            encoder,
-            guest_version,
-            running: None,
-            dimensions: None,
-            asked: None,
-            pending: BTreeMap::new(),
-            times: VecDeque::new(),
-            last_pts: None,
-            format: None,
-            counts: Counts::default(),
-        }
-        .run(&jobs);
-    })
+    let kind = SessionKind::Encoder;
+    Session::start(
+        uuid,
+        kind,
+        Begin::default(),
+        &runtime,
+        Arc::new(EncoderArrivals(Patience::of(Some(guest_version)))),
+        link,
+        move |shared, jobs| {
+            Worker {
+                shared,
+                runtime: thread_runtime,
+                backend,
+                properties: Properties::new(encoder.codec, encoder.profiles.clone()),
+                encoder,
+                guest_version,
+                running: None,
+                dimensions: None,
+                asked: None,
+                pending: BTreeMap::new(),
+                times: VecDeque::new(),
+                last_pts: None,
+                format: None,
+                counts: Counts::default(),
+            }
+            .run(&jobs);
+        },
+    )
 }
 
 /// A frame the guest handed the host, until it has been both encoded and emitted.
@@ -383,7 +410,13 @@ impl Counts {
 impl Worker {
     fn run(mut self, jobs: &Receiver<Job>) {
         let shared = Arc::clone(&self.shared);
-        self.counts.unread = shared.serve(&mut self, jobs, Self::handle, Self::emit_what_came_out);
+        let work = Work {
+            handle: Self::handle,
+            ready: Self::emit_what_came_out,
+            // The encoder's state is the hardware's, and no save writes it.
+            save: |_, _| None,
+        };
+        self.counts.unread = shared.serve(&mut self, jobs, VecDeque::new(), &work);
         let held = (self.pending.values())
             .filter(|pending| pending.submitted && !pending.emitted)
             .count();
@@ -439,7 +472,7 @@ impl Worker {
                 let mut reply = reply_to(&message.header());
                 reply.s32(names::FRAME_PROPERTIES, 0);
                 reply.s32(names::ERROR, status::UNIMPLEMENTED);
-                self.shared.post(&reply.finish());
+                self.shared.reply(reply);
                 Ok(())
             }
             b"esav" | b"ebps" | b"ests" | b"epti" | b"etil" | b"ecti" => {

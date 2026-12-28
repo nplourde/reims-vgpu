@@ -144,12 +144,12 @@ their build (`cargo nextest run --workspace`, 2260 tests).
 | the video crate (`crates/reims-vgpu-video`), or its arms in `reims-vgpu` | the library's checks; the ignored tests on a VA-API host and on an NVIDIA host (2); where the `vaapi` module's decoders change, the conformance suite, `crates/reims-vgpu-video/tools/h264-check.sh` and `hevc-check.sh`, on a VA-API host (2); where the `videotoolbox` module or its arm changes, `crates/reims-vgpu-video/tools/vt-check.sh` on a Mac (3) |
 | Windows-only code (`cfg(windows)` files) | the library's lints; after the landing, `scripts/internal/windows-tests.sh -p <crate>` for the crate's tests on homelab-mac-mini-2018 (4) |
 | `xtask/` | the library's lints; `cargo nextest run -p xtask` |
-| `crates/reims-ctl`, `crates/reims-ctl-gui` or `crates/reims-restore` | `scripts/internal/mac-lints.sh ctl` and the three workspaces' tests on one Linux host (5); where the change is to the QEMU command reims-ctl builds, or to `scripts/install-ctl.sh` or `scripts/install.ps1`, an install and a VM boot on each host it touches (6) |
+| `crates/reims-ctl`, `crates/reims-ctl-gui` or `crates/reims-restore` | `scripts/internal/mac-lints.sh ctl` and the three workspaces' tests on one Linux host (5), and on a Mac too where it copies files or sets their lengths and holes; where the change is to the QEMU command reims-ctl builds, or to `scripts/install-ctl.sh` or `scripts/install.ps1`, an install and a VM boot on each host it touches (6) |
 | what reims-ctl's build or tests read elsewhere, which `cargo xtask check --since` names (the guest sets, `firmware/`, the wireless crates, whose log lines reims-ctl lists, `scripts/`, some docs) | reims-ctl's tests on one Linux host |
 | `guest/` (kext, bundle, rgfxgate, loader) | GitHub's CI, `make -C guest test` (7); where a source the sets are built from changes, `make -C guest prebuilt` and `make -C guest prebuilt-arm64e`, committing `guest/prebuilt` and `guest/prebuilt-arm64e` with it |
 | `firmware/`, the option ROM | `make -C firmware`; where what `ReimsGraphics.rom` is built from changes, `make -C firmware prebuilt` on a Mac, committing the ROM and record it writes (8) |
 | `firmware/ambrosia` | `make -C firmware/ambrosia bundle`; where what it does with the device changes, an arm64 guest's boot on Ambrosia with the device and the module ([docs/qemu.md](docs/qemu.md), "arm64 guests") |
-| `vendor/qemu` | GitHub's CI, which builds it and starts every command of reims-ctl's on it with the guest standing still; where `hw/display/reims-graphics-pci.c` or what QEMU calls changes, a VM boot ([docs/lessons.md](docs/lessons.md), [docs/qemu.md](docs/qemu.md)) |
+| `vendor/qemu` | GitHub's CI, which builds it and starts every command of reims-ctl's on it with the guest standing still; where `hw/display/reims-graphics-pci.c` or what QEMU calls changes, a VM boot, and with it `qtest/reims-graphics-load-test` where the interrupt, a load or the first run does ([docs/lessons.md](docs/lessons.md), [docs/qemu.md](docs/qemu.md)) |
 | `README.md` | the library's lints (its length, and its links) |
 | other docs | nothing |
 
@@ -157,12 +157,14 @@ The table's notes:
 1. "A boot is the only check", below, says why and how.
 2. "The video crates' checks", below.
 3. `vt-check.sh` checks the hardware decoders against ffmpeg's MD5s.
-4. `cargo xtask check` on the Mac or Linux clippy-checks the Windows target.
+4. `cargo xtask check` on the Mac or Linux clippy-checks the Windows target,
+   and the Linux targets that are not the host's own (arm64 Linux among them,
+   where C's `char` is unsigned).
    `windows-tests.sh` runs two potluck jobs on the mini: the build, which
    starts from the mini's kept base build (`MINIBASE=0` builds from
    nothing), then the tests holding its UHD 630 (`--gpu 8086:3e9b`; the
    tests' job peaked at 14.7 to 20.7 GiB of commit charge, and reserves
-   26 GiB).
+   26 GiB, or 8 where a filter names the tests).
 5. `make check-ctl` runs rustfmt, clippy and rustdoc, the last two for
    `x86_64-pc-windows-gnullvm` too, and then the tests under nextest, in each
    of the three workspaces, `crates/reims-ctl`, `crates/reims-ctl-gui` and
@@ -176,9 +178,9 @@ The table's notes:
    `AR_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-ar`; where
    `x86_64-w64-mingw32-gcc` is not on the PATH, a Linux host's among them,
    the target says so and fails. `scripts/internal/mac-lints.sh ctl` runs the
-   target on Linux for Linux, Windows and the Mac, with a compiler that makes
-   empty objects in MinGW's place and the Mac's, as clippy and rustdoc link
-   nothing.
+   target on Linux for x86-64 and arm64 Linux, Windows and the Mac, with a
+   compiler that makes empty objects in the other targets' place, as clippy
+   and rustdoc link nothing.
 6. The install and boot run before the landing on each Linux and Mac host the
    change touches. On Windows they run after it ("Landing work"), and the
    lane's request to land says "not run: Windows".
@@ -349,6 +351,12 @@ agents' and queues' included.
   QEMU's or a conformance case. Where none can hold it, the commit's message
   has a line `No test: <why>`; `land.py` refuses a fix with neither, and
   prints each reason.
+- **A fix keeps its kind from coming back.** The message of such a commit has
+  a line `Guard: <what>`: the type that can't hold the mistake, the lint that
+  refuses it, or the test or check that finds the next one, best in that
+  order. Where nothing cheap would, it is `Guard: none, <why>`. The line may
+  stand in a later commit of the branch. `land.py` refuses a fix without it,
+  and prints it.
 - **The window's features are a register.** What a display's window does
   for the person at the host is listed in
   `crates/reims-vgpu-window/features.md`, each entry with its guard: a named
@@ -466,7 +474,15 @@ concurrent work.
   itself adds. Contention under such a policy is the code's to fix.
 - **A GPU test can fail beside GPU work or heavy load elsewhere on the
   host**, a check's own included: one that failed under load runs once more
-  alone before it counts, and passing alone, it is not a failure.
+  alone before it counts, and passing alone, it is not a failure. A test
+  process that died by a signal is one at once, whatever it does alone: load
+  makes a test late, and doesn't make it crash. So is a red of the tests a
+  landing repeats on one card, up to 20 rounds of those it adds or changes (no
+  round starts that would end past two minutes): each passed once there
+  already. The lane that owns the change mends it, in the test or in the code.
+  Where the cause is shown to lie outside both, as a lost card or a machine
+  out of memory does, whoever lands says so in the landing's record and
+  repeats the run.
 - **potluck is the only scheduler.** Every build, test, boot and copy on a
   machine shared with other projects is a potluck job, and what it asks for is
   the only lock and the only order: no permit, token, booking or fence beside

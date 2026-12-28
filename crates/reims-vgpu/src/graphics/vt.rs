@@ -1,7 +1,7 @@
 //! VideoToolbox's paravirtual decoders on the host's hardware video ([`VtBackend`]): the backend
 //! of the decoder sessions of [`Host`](reims_vgpu_video::paravirt::Host), which an arm64 guest's
-//! VideoToolbox runs over the device's `VT_MESSAGE`s; the host lists an x86-64 guest no decoder
-//! (`vt_lists` in `graphics.rs`). Each
+//! VideoToolbox, and an x86-64 macOS 14 guest's where the host decodes AV1 (`vt_lists` in
+//! `graphics.rs`), runs over the device's `VT_MESSAGE`s. Each
 //! session's decoder is one of the video arm's [`GuestDecoder`]s, and each of its pictures lands
 //! in the IOSurface the guest's kext lent for it ([`GuestSurface`]), through a view of the
 //! surface's guest RAM pages
@@ -55,9 +55,9 @@ use reims_vgpu_video::core::runtime::Runtime;
 use reims_vgpu_video::core::surfaces::{PlaneLayout, SurfaceLayout};
 use reims_vgpu_video::paravirt::status::{self, OsStatus};
 use reims_vgpu_video::paravirt::{
-    Backend, BackendDecoder, BackendEncoder, Codec, Decoded, DecoderConfig, EncoderBackend,
-    EncoderConfig, LentSurface, OutputAlignment, Ready, SourceFrame, Stream, TileLimits,
-    TileRegion,
+    Backend, BackendDecoder, BackendEncoder, Codec, DecodeError, Decoded, DecoderConfig,
+    EncoderBackend, EncoderConfig, LentSurface, OutputAlignment, Ready, SourceFrame, Stream,
+    TileLimits, TileRegion,
 };
 use reims_vgpu_vulkan::core::num::ToUsize as _;
 use reims_vgpu_vulkan::core::platform::{Handle as _, Platform};
@@ -214,6 +214,8 @@ impl<P: Platform> Backend for VtBackend<P> {
             clock: Arc::clone(&self.clock),
             kept: VecDeque::new(),
             tiles,
+            told_slow: false,
+            landed: false,
         }))
     }
 }
@@ -229,7 +231,25 @@ struct VtDecoder<P: Platform> {
     kept: Kept<OnceCell<Result<P::Buffer, String>>>,
     /// The tiles it decodes into regions of an output, where the arm lands parts of pictures.
     tiles: Option<TileLimits>,
+    /// Whether a decode of [`SLOW_DECODE`] was logged: a session's first one is.
+    told_slow: bool,
+    /// Whether a picture landed: the driver's code its decodes used is then in memory.
+    landed: bool,
 }
+
+/// Keeps what of the driver's code a session that landed a picture had in use, for the next one's
+/// first decode.
+impl<P: Platform> Drop for VtDecoder<P> {
+    fn drop(&mut self) {
+        if self.landed {
+            reims_vgpu_video::library_pages::remember_used();
+        }
+    }
+}
+
+/// How long a decode takes, from the surface's mapping to its picture landed, to be logged with
+/// the steps it stood in: a person sees such a picture come late.
+const SLOW_DECODE: Duration = Duration::from_secs(1);
 
 /// The views (`V`) a decoder or encoder keeps, by their runs and bytes, the newest last, each
 /// with what it made of the view (`T`: an encoder's buffer over it).
@@ -279,6 +299,16 @@ fn decode_failed(status: OsStatus, why: &str) -> OsStatus {
     status
 }
 
+/// [`decode_failed`], ahead of the decoder.
+fn untaken(status: OsStatus, why: &str) -> DecodeError {
+    DecodeError::Untaken(decode_failed(status, why))
+}
+
+/// [`decode_failed`], by the decoder, which its next pictures' decodes take into account.
+fn taken(status: OsStatus, why: &str) -> DecodeError {
+    DecodeError::Taken(decode_failed(status, why))
+}
+
 /// The answer to a picture whose reference picture the decoder does not hold, for `why`: counted
 /// ([`VT_DECODE_REFERENCE_MISSING`]) and logged once a boot, and answered
 /// [`Decoded::ReferenceMissing`], which the session emits as `kVTVideoDecoderReferenceMissingErr`
@@ -303,8 +333,12 @@ impl<P: Platform> BackendDecoder for VtDecoder<P> {
         parameter_sets: &[u8],
         access_unit: &[u8],
         output: &dyn LentSurface,
-    ) -> Result<Decoded, OsStatus> {
+    ) -> Result<Decoded, DecodeError> {
         self.land(parameter_sets, access_unit, output, None)
+    }
+
+    fn forget_pictures(&mut self) {
+        self.decoder.forget_pictures();
     }
 
     fn tile_limits(&self) -> Option<TileLimits> {
@@ -317,9 +351,9 @@ impl<P: Platform> BackendDecoder for VtDecoder<P> {
         access_unit: &[u8],
         output: &dyn LentSurface,
         region: TileRegion,
-    ) -> Result<Decoded, OsStatus> {
+    ) -> Result<Decoded, DecodeError> {
         if self.tiles.is_none() {
-            return Err(status::UNIMPLEMENTED);
+            return Err(DecodeError::Untaken(status::UNIMPLEMENTED));
         }
         self.land(parameter_sets, access_unit, output, Some(region))
     }
@@ -327,31 +361,30 @@ impl<P: Platform> BackendDecoder for VtDecoder<P> {
 
 impl<P: Platform> VtDecoder<P> {
     /// Decodes `access_unit` after `parameter_sets` into `output`: its picture into the whole
-    /// surface, or `region` of it at the region's place.
+    /// surface, or `region` of it at the region's place. An output that takes no picture leaves the
+    /// access unit to be handed over again ([`DecodeError::Untaken`]).
     fn land(
         &mut self,
         parameter_sets: &[u8],
         access_unit: &[u8],
         output: &dyn LentSurface,
         region: Option<TileRegion>,
-    ) -> Result<Decoded, OsStatus> {
+    ) -> Result<Decoded, DecodeError> {
         let Some(GuestSurface(surface, _)) = output.as_any().downcast_ref::<GuestSurface>() else {
-            return Err(decode_failed(status::PARAMETER, "an output no guest lent"));
+            return Err(untaken(status::PARAMETER, "an output no guest lent"));
         };
         let layout = match layout_of(&surface.surface) {
             Ok(layout) => layout,
             Err(why) => {
-                return Err(decode_failed(
-                    status::VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT,
-                    &why,
-                ));
+                return Err(untaken(status::VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT, &why));
             }
         };
         let layout = match region.map(|region| region_layout(&layout, region)) {
             None => layout,
             Some(Ok(layout)) => layout,
-            Some(Err(why)) => return Err(decode_failed(status::PARAMETER, &why)),
+            Some(Err(why)) => return Err(untaken(status::PARAMETER, &why)),
         };
+        let began = self.clock.now();
         let (view, buffer) = match view_of(
             &mut self.kept,
             &self.views,
@@ -359,7 +392,7 @@ impl<P: Platform> VtDecoder<P> {
             surface.surface.length,
         ) {
             Ok(view) => view,
-            Err(why) => return Err(decode_failed(status::VIDEO_DECODER_MALFUNCTION, &why)),
+            Err(why) => return Err(untaken(status::VIDEO_DECODER_MALFUNCTION, &why)),
         };
         // A buffer over the surface's pages, for a decoder whose GPU writes every picture, or
         // over an 8-bit 4:4:4 surface's, for one whose GPU writes those; for any other, made at
@@ -394,22 +427,40 @@ impl<P: Platform> VtDecoder<P> {
         };
         let since = KeptMark::here();
         let region = region.map(|r| [r.source_x, r.source_y, r.width, r.height]);
+        let mapped = self.clock.now();
         let decoded = (self.decoder).decode(parameter_sets, access_unit, &output, region);
+        let answered = self.clock.now();
         let decoded = answered_once_written(&*self.clock, since, STALL_HOLD, decoded);
+        let took = self.clock.elapsed_since(began);
+        if took >= SLOW_DECODE && !self.told_slow {
+            self.told_slow = true;
+            let (mapping, decode) = (
+                mapped.saturating_duration_since(began),
+                answered.saturating_duration_since(mapped),
+            );
+            log::info!(
+                "hardware video: a VideoToolbox picture took {:.0} ms: {:.0} ms to map its \
+                 surface, {:.0} ms to decode, {:.0} ms held for a late write (a session's first \
+                 of over a second)",
+                took.as_secs_f64() * 1e3,
+                mapping.as_secs_f64() * 1e3,
+                decode.as_secs_f64() * 1e3,
+                took.saturating_sub(mapping + decode).as_secs_f64() * 1e3
+            );
+        }
+        self.landed |= matches!(decoded, Ok(Decoded::Landed(_)));
         match decoded {
             Ok(decoded) => Ok(decoded),
             Err(VideoError::SkippedLeadingPicture(_)) => Ok(Decoded::Skipped),
             Err(VideoError::MissingReference(why)) => Ok(reference_missing(&why)),
-            Err(VideoError::BadData(why)) => {
-                Err(decode_failed(status::VIDEO_DECODER_BAD_DATA, &why))
+            Err(VideoError::BadData(why)) => Err(taken(status::VIDEO_DECODER_BAD_DATA, &why)),
+            Err(VideoError::Unsupported(why)) => {
+                Err(taken(status::VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT, &why))
             }
-            Err(VideoError::Unsupported(why)) => Err(decode_failed(
-                status::VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT,
+            Err(VideoError::Malfunction(why)) => Err(DecodeError::Lost(decode_failed(
+                status::VIDEO_DECODER_MALFUNCTION,
                 &why,
-            )),
-            Err(VideoError::Malfunction(why)) => {
-                Err(decode_failed(status::VIDEO_DECODER_MALFUNCTION, &why))
-            }
+            ))),
         }
     }
 }
@@ -640,7 +691,7 @@ pub(super) fn layout_of(record: &RgfxVtSurface) -> Result<SurfaceLayout, String>
 /// or row, is refused, as is a surface of a format other than the two-plane ones a picture lands
 /// in ([`PixelFormat`]): a tile session starts only on a stream of pictures the arm decodes
 /// (`reims_vgpu_video::paravirt`'s decoder refuses the rest at the session's `dsts`), and its
-/// `TDrs` names their format.
+/// `TDsr` names their format.
 pub(super) fn region_layout(
     layout: &SurfaceLayout,
     region: TileRegion,
@@ -970,7 +1021,7 @@ mod tests {
             answered_once_written(&*runtime, since, within, Ok(true)),
             Ok(true)
         );
-        assert!(runtime.elapsed_since(started) < Duration::from_secs(1));
+        assert!(runtime.elapsed_since(started) < within, "held for nothing");
         assert_eq!(counted(VT_DECODE_STALL_HELD), held);
         for done in [&before, &elsewhere] {
             done.store(true, Ordering::SeqCst);
@@ -985,6 +1036,8 @@ mod tests {
     }
 
     impl GuestDecoder<FakePlatform> for StallingArm {
+        fn forget_pictures(&mut self) {}
+
         fn decode(
             &mut self,
             _parameter_sets: &[u8],
@@ -1045,6 +1098,8 @@ mod tests {
             clock,
             kept: VecDeque::new(),
             tiles: None,
+            told_slow: false,
+            landed: false,
         };
         let record = nv12();
         let surface = GuestSurface::new(VtSurface {
@@ -1088,10 +1143,107 @@ mod tests {
             done.load(Ordering::SeqCst),
             "answered once the device was done"
         );
-        assert_eq!(answer, Ok(Err(status::VIDEO_DECODER_MALFUNCTION)));
+        assert_eq!(
+            answer,
+            Ok(Err(DecodeError::Lost(status::VIDEO_DECODER_MALFUNCTION)))
+        );
         assert_eq!(counted(VT_DECODE_STALL_HELD), held + 1);
         // The session lets go of it with its `rels`, which this test stands in for.
         surface.letting_go();
+    }
+
+    /// An arm whose every decode takes over [`SLOW_DECODE`].
+    struct SlowArm;
+
+    impl GuestDecoder<FakePlatform> for SlowArm {
+        fn forget_pictures(&mut self) {}
+
+        fn decode(
+            &mut self,
+            _parameter_sets: &[u8],
+            _au: &[u8],
+            _output: &GuestOutput<'_, FakePlatform>,
+            _region: Option<[u32; 4]>,
+        ) -> Result<Decoded, VideoError> {
+            std::thread::sleep(SLOW_DECODE);
+            Ok(Decoded::Skipped)
+        }
+    }
+
+    /// A session's first decode of over a second is logged with the step it stood in, and no
+    /// later one.
+    #[test]
+    fn a_session_s_first_slow_decode_is_logged_with_its_step() {
+        let lines = reims_vgpu_vulkan::core::testkit::logs::written(log::LevelFilter::Info);
+        let Lent {
+            mut decoder,
+            surface,
+            ..
+        } = lent(Box::new(SlowArm), StdRuntime::shared());
+        for _ in 0..2 {
+            let answer = decoder.decode(&[], &[0, 0, 0, 1, 0x41, 0x9a], &surface);
+            assert_eq!(answer, Ok(Decoded::Skipped));
+        }
+        let lines = lines.end();
+        let said: Vec<&String> = (lines.iter())
+            .filter(|line| line.contains("a VideoToolbox picture took"))
+            .collect();
+        let decode = (said.first())
+            .and_then(|line| line.split("surface, ").nth(1)?.split(" ms").next())
+            .and_then(|ms| ms.parse::<u64>().ok());
+        assert_eq!(said.len(), 1, "{lines:?}");
+        assert!(decode >= Some(1000), "{said:?}");
+        surface.letting_go();
+    }
+
+    /// An arm whose every picture lands.
+    #[cfg(target_os = "linux")]
+    struct LandingArm;
+
+    #[cfg(target_os = "linux")]
+    impl GuestDecoder<FakePlatform> for LandingArm {
+        fn forget_pictures(&mut self) {}
+
+        fn decode(
+            &mut self,
+            _parameter_sets: &[u8],
+            _au: &[u8],
+            _output: &GuestOutput<'_, FakePlatform>,
+            _region: Option<[u32; 4]>,
+        ) -> Result<Decoded, VideoError> {
+            Ok(Decoded::Landed(
+                reims_vgpu_video::paravirt::LandedBy::Hardware,
+            ))
+        }
+    }
+
+    /// A session that landed a picture keeps what of the driver's code it had in use as it ends,
+    /// for the next one's to be read ahead; one that landed none leaves what was kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_that_landed_a_picture_keeps_the_code_it_used() {
+        use reims_vgpu_video::library_pages::testkit::DriverLibrary;
+
+        let end_of = |arm: Box<dyn GuestDecoder<FakePlatform>>| {
+            let Lent {
+                mut decoder,
+                surface,
+                ..
+            } = lent(arm, StdRuntime::shared());
+            decoder
+                .decode(&[], &[0, 0, 0, 1, 0x41, 0x9a], &surface)
+                .unwrap();
+            drop(decoder);
+            surface.letting_go();
+        };
+        let library = DriverLibrary::loaded();
+        assert!(!library.is_kept());
+        end_of(Box::new(LandingArm));
+        assert!(library.is_kept());
+        // The process has few of its pages in use now.
+        library.take_back();
+        end_of(Box::new(NoReferenceArm));
+        assert!(library.is_kept());
     }
 
     /// An arm whose decoder holds no reference picture for any picture it is given, as a
@@ -1099,6 +1251,8 @@ mod tests {
     struct NoReferenceArm;
 
     impl GuestDecoder<FakePlatform> for NoReferenceArm {
+        fn forget_pictures(&mut self) {}
+
         fn decode(
             &mut self,
             _parameter_sets: &[u8],

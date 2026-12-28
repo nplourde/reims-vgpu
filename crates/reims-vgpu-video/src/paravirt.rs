@@ -48,16 +48,17 @@ pub mod names;
 mod names;
 pub(crate) mod plist;
 pub mod sample_buffer;
+mod saved;
 mod session;
 pub mod status;
 
 pub use decoder::{
-    Backend, BackendDecoder, Decoded, DecoderConfig, LandedBy, OutputAlignment, Stream, TileLimits,
-    TileRegion,
+    Backend, BackendDecoder, DecodeError, Decoded, DecoderConfig, LandedBy, OutputAlignment,
+    Stream, TileLimits, TileRegion,
 };
 pub use encoder::{BackendEncoder, Encoder, EncoderBackend, EncoderConfig, SourceFrame};
-pub use host::{Answer, Codec, Decoder, Host};
-pub use session::{LentSurface, Link, Ready, surface_release};
+pub use host::{Answer, Codec, Decoder, Host, SavedSession};
+pub use session::{Lend, LentSurface, Link, Ready, SessionKind, surface_release};
 
 /// Why guest bytes could not be read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

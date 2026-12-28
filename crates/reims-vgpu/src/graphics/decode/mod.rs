@@ -65,6 +65,8 @@
 //!   caches' users until its commit returns; a download with nothing to copy is answered under
 //!   it. A view's mapping and import are made with
 //!   neither held ([`surface_pages::SurfaceViews::surface_pages`]).
+//! - `copy_room` ([`surface_pages::copy_room::CopyRoom`]), the host's room for copies of read-only
+//!   pages, while a `SURFACE_PAGES` has the host read it; before `surface_views`.
 //! - `unsettled` ([`worker::Unsettled`]), the blocks whose `SURFACE_PAGES` the surface
 //!   worker has yet to carry out, or whose view, made after its answer, the views worker has yet
 //!   to make, taken alone; a message that names one waits for it holding no
@@ -138,26 +140,27 @@ use reims_vgpu_graphics::wire::{
     RGFX_RENDER_PIPELINE_PRIVATE_STATE, RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED,
     RGFX_RENDER_PIPELINE_SUPPORT_ICB, RGFX_RENDER_PIPELINE_TESSELLATION_FACTOR_SCALE,
     RGFX_RESOURCE_ID_LIMIT, RGFX_RESOURCE_ID_SMALL_CHUNK, RGFX_RESOURCE_ID_SMALL_CHUNKS,
-    RGFX_SAMPLER_CREATE_EXT_OFFSET, RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_OK,
-    RGFX_STATUS_REFUSED, RGFX_SURFACE_FACTS_OFFSET, RGFX_SURFACE_NO_WRITERS,
+    RGFX_SAMPLER_CREATE_EXT_OFFSET, RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_NO_MEMORY,
+    RGFX_STATUS_OK, RGFX_STATUS_REFUSED, RGFX_SURFACE_FACTS_OFFSET, RGFX_SURFACE_NO_WRITERS,
     RGFX_SURFACE_PAGES_ATTACH, RGFX_SURFACE_PAGES_CACHED, RGFX_SURFACE_PAGES_COPY_ON_WRITE,
     RGFX_SURFACE_PAGES_DEFERRED, RGFX_SURFACE_PAGES_PRIVATE, RGFX_SURFACE_PAGES_READ_ONLY,
-    RGFX_SURFACE_PAGES_UNCHANGING, RGFX_SURFACE_PAGES_WHY_MASK, RGFX_YCBCR_MATRIX_DCI_P3,
-    RGFX_YCBCR_MATRIX_ITU_R_601_4, RGFX_YCBCR_MATRIX_ITU_R_709_2, RGFX_YCBCR_MATRIX_ITU_R_2020,
-    RGFX_YCBCR_MATRIX_NONE, RGFX_YCBCR_MATRIX_OTHER, RGFX_YCBCR_MATRIX_P3_D65,
-    RGFX_YCBCR_MATRIX_SMPTE_240M_1995, RgfxBufferAtOffset, RgfxBufferCreate,
-    RgfxBufferOverHostMemory, RgfxBufferOverPages, RgfxCbComplete, RgfxCbScheduled,
-    RgfxCbSubmitted, RgfxColorAttachmentDesc, RgfxComputePipelineCreate, RgfxDepthStencilCreate,
-    RgfxEventSignalled, RgfxFunctionConstant, RgfxHeapCreate, RgfxHeapOverHostMemory,
-    RgfxHeapTextureSizeAndAlign, RgfxLinearTextureFromBuffer, RgfxLinkedFunction,
-    RgfxMeshPipelineReflection, RgfxMeshRenderPipelineCreate, RgfxMsgHeader, RgfxObjectCreate,
-    RgfxObjectDestroy, RgfxPageRun, RgfxPipelineReflection, RgfxQueueCreate, RgfxQueueCreateFlags,
-    RgfxRenderPipelineCreate, RgfxRenderPipelinePrivateState, RgfxResourceIdChunk,
-    RgfxSamplerCreate, RgfxSamplerCreateExt, RgfxSamplerState, RgfxSharedEventCreate,
-    RgfxSharedEventSetValue, RgfxSizeAndAlign, RgfxStencilDescriptor, RgfxSurfaceFacts,
-    RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxSurfaceWriter, RgfxSurfaceWriters,
-    RgfxTextureCreate, RgfxTextureDescriptor, RgfxTextureDidModifyData, RgfxTextureFromBuffer,
-    RgfxTextureFromIOSurface, RgfxVertexAttribute, RgfxVertexBufferLayout, RgfxVideoSessionCreate,
+    RGFX_SURFACE_PAGES_REFUSABLE, RGFX_SURFACE_PAGES_UNCHANGING, RGFX_SURFACE_PAGES_WHY_MASK,
+    RGFX_YCBCR_MATRIX_DCI_P3, RGFX_YCBCR_MATRIX_ITU_R_601_4, RGFX_YCBCR_MATRIX_ITU_R_709_2,
+    RGFX_YCBCR_MATRIX_ITU_R_2020, RGFX_YCBCR_MATRIX_NONE, RGFX_YCBCR_MATRIX_OTHER,
+    RGFX_YCBCR_MATRIX_P3_D65, RGFX_YCBCR_MATRIX_SMPTE_240M_1995, RgfxBufferAtOffset,
+    RgfxBufferCreate, RgfxBufferOverHostMemory, RgfxBufferOverPages, RgfxCbComplete,
+    RgfxCbScheduled, RgfxCbSubmitted, RgfxColorAttachmentDesc, RgfxComputePipelineCreate,
+    RgfxDepthStencilCreate, RgfxEventSignalled, RgfxFunctionConstant, RgfxHeapCreate,
+    RgfxHeapOverHostMemory, RgfxHeapTextureSizeAndAlign, RgfxLinearTextureFromBuffer,
+    RgfxLinkedFunction, RgfxMeshPipelineReflection, RgfxMeshRenderPipelineCreate, RgfxMsgHeader,
+    RgfxObjectCreate, RgfxObjectDestroy, RgfxPageRun, RgfxPipelineReflection, RgfxQueueCreate,
+    RgfxQueueCreateFlags, RgfxRenderPipelineCreate, RgfxRenderPipelinePrivateState,
+    RgfxResourceIdChunk, RgfxSamplerCreate, RgfxSamplerCreateExt, RgfxSamplerState,
+    RgfxSharedEventCreate, RgfxSharedEventSetValue, RgfxSizeAndAlign, RgfxStencilDescriptor,
+    RgfxSurfaceFacts, RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxSurfaceWriter,
+    RgfxSurfaceWriters, RgfxTextureCreate, RgfxTextureDescriptor, RgfxTextureDidModifyData,
+    RgfxTextureFromBuffer, RgfxTextureFromIOSurface, RgfxVertexAttribute, RgfxVertexBufferLayout,
+    RgfxVideoSessionCreate,
 };
 use reims_vgpu_video::core::device_memory::{DeviceMemory, MemoryLife};
 use reims_vgpu_vulkan::answer::{Most, Timed};
@@ -201,7 +204,8 @@ const SURFACE_PAGES_FLAGS: u32 = RGFX_SURFACE_PAGES_CACHED
     | RGFX_SURFACE_PAGES_READ_ONLY
     | RGFX_SURFACE_PAGES_UNCHANGING
     | RGFX_SURFACE_PAGES_COPY_ON_WRITE
-    | RGFX_SURFACE_PAGES_WHY_MASK;
+    | RGFX_SURFACE_PAGES_WHY_MASK
+    | RGFX_SURFACE_PAGES_REFUSABLE;
 
 /// Where a heap over a block of the Shared pool lies, as its entry's span names it: this plus its
 /// offset in the pool ([`RGFX_CMD_HEAP_OVER_POOL`]). Past any offset in the region, so no region
@@ -236,6 +240,7 @@ mod helpers;
 mod icb;
 mod imports;
 mod lane;
+mod late_pages;
 mod library;
 mod managed;
 mod names;
@@ -266,16 +271,18 @@ mod views_let_go;
 mod work;
 pub(crate) mod worker;
 
+pub(crate) use video::EncodeEntry;
 #[cfg(windows)]
 pub(crate) use video::LaterCodec;
+pub(crate) use video::RegionMemory;
 pub use video::SurfaceTarget;
 pub(crate) use video::running_takes;
 pub use video::{
-    Decoded, GraphicsVideo, GraphicsVideoSession, GuestDecoder, GuestEncoder, GuestOutput,
-    GuestSource, Landed, PlanePages, VideoDecode, VideoEncode, VideoPlane,
+    CacheImports, Decoded, GraphicsVideo, GraphicsVideoSession, GuestDecoder, GuestEncoder,
+    GuestOutput, GuestSource, Landed, PlanePages, VideoDecode, VideoEncode, VideoPlane,
 };
 #[cfg(any(target_os = "linux", windows))]
-pub(crate) use video::{rate_past_first_frame, same_rate_mode};
+pub(crate) use video::{codec_decode_caps, rate_past_first_frame, same_rate_mode};
 
 use age_timer::{AgeStop, AgeTimer};
 use answers::{answered, create_refused};
@@ -298,10 +305,13 @@ use library::{Libraries, LibraryRef};
 pub(crate) use library::{LibraryJob, LibraryStart, MadeLibrary, complete, make_library};
 use managed::{STORAGE_MODE_MANAGED, storage_mode};
 pub(crate) use pipeline_key::PipelineKey;
+pub(crate) use region_stretch::Unit;
 use sequencer::Sequencer;
 pub(crate) use sequencer::Ticket;
 #[cfg(test)]
 pub(crate) use surface_cache::LARGEST as surface_cache_largest;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use surface_cache::exported::{video_planes, video_surface};
 pub(crate) use surface_cache::shapes::ShapesLive;
 pub(crate) use surface_cache::{CacheLive, CachesLive, FillHook, FillWait};
 // The VA-API arm's test of a tile in a video cache makes the cache as long as the caches do.
@@ -647,6 +657,9 @@ enum ObjHandle<P: Platform> {
     Sampler(P::SamplerState),
     DepthStencil(P::DepthStencilState),
     Buffer(P::Buffer),
+    /// A small no-copy buffer over a guest's pages, not made until something names it as a buffer
+    /// ([`late_pages`]): [`GraphicsDecoder::entry`] answers what it was made as.
+    Late(Box<late_pages::Late<P>>),
     Texture(P::Texture),
     Heap(P::Heap),
     RenderPipeline(P::RenderPipeline),
@@ -729,6 +742,7 @@ impl<P: Platform> ObjHandle<P> {
             ObjHandle::Sampler(_) => "Sampler",
             ObjHandle::DepthStencil(_) => "DepthStencil",
             ObjHandle::Buffer(_) => "Buffer",
+            ObjHandle::Late(_) => "Late",
             ObjHandle::Texture(_) => "Texture",
             ObjHandle::Heap(_) => "Heap",
             ObjHandle::RenderPipeline(_) => "RenderPipeline",
@@ -972,7 +986,8 @@ fn slow_cache(split: &surface_cache::CopySplit) -> String {
 
 /// What a slow answer's line says of its copy phase ([`surface_cache::CopySplit`]): the copy it
 /// came with, its own or one in flight, how it reaches the pages, and the phase split into the
-/// time before the GPU had run it, the GPU's run of it, and a staging buffer's copy after it.
+/// time before the GPU had run it, with its part before the copy went to the GPU where the
+/// platform tells it, the GPU's run of it, and a staging buffer's copy after it.
 fn slow_copy(split: &surface_cache::CopySplit) -> String {
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
     let which = match (split.copies, split.users) {
@@ -984,12 +999,21 @@ fn slow_copy(split: &surface_cache::CopySplit) -> String {
         (copies, None) => format!("{copies} copies already in flight, by {}", split.into),
     };
     let times = match (split.wait, split.transfer) {
-        (Some(wait), Some(transfer)) => format!(
-            "{:.1} ms before the GPU had run it (the GPU's wait for those command buffers, and the \
-             transfer queue's work before it), {:.1} ms on the GPU",
-            ms(wait),
-            ms(transfer)
-        ),
+        (Some(wait), Some(transfer)) => {
+            let first = split.on_gpu_queue.map_or_else(String::new, |on_gpu| {
+                format!(
+                    "{:.1} ms until it went to the GPU, which it does after those command \
+                     buffers, then ",
+                    ms(wait.saturating_sub(on_gpu))
+                )
+            });
+            format!(
+                "{:.1} ms before the GPU had run it ({first}the GPU's wait for those command \
+                 buffers, and the transfer queue's work before it), {:.1} ms on the GPU",
+                ms(wait),
+                ms(transfer)
+            )
+        }
         _ => "the platform gave no GPU times".to_owned(),
     };
     format!(
@@ -1211,6 +1235,10 @@ impl<P: Platform> TableWalk<P> {
     }
 }
 
+/// The bytes a device may still hold of the host's memory (`ApiPlatform::memory_room`), `None` where
+/// it has no limit.
+type DeviceRoom<P> = fn(&<P as Platform>::Device) -> Option<u64>;
+
 /// What the decoder keeps for every context, behind locks of its own (the module doc's list).
 pub(crate) struct Shared<P: Platform> {
     /// The platform whose device the decoder drives, held for the descriptor builders
@@ -1281,7 +1309,10 @@ pub(crate) struct Shared<P: Platform> {
     /// The views of the IOSurfaces whose blocks name their own guest pages ([`surface_pages`]),
     /// under their lock, whose long holds are logged ([`surface_pages::ViewsLock`]).
     surface_views: surface_pages::ViewsLock<P>,
-    /// The region's stretches imported whole ([`region_stretch`]).
+    /// The host's room for its copies of read-only pages, where the device has it asked
+    /// ([`GraphicsDecoder::set_copy_room`]); without it, no block is refused for want of room.
+    copy_room: OnceLock<(surface_pages::copy_room::CopyRoom, DeviceRoom<P>)>,
+    /// The region's stretches or blocks imported whole ([`region_stretch`]).
     region_stretches: Mutex<region_stretch::Stretches<P>>,
     /// The device's resets so far, the views' count ([`surface_pages::SurfaceViews::resets`]):
     /// raised under the views' lock at the reset, and read without it, Acquire, at a
@@ -1340,6 +1371,9 @@ pub(crate) struct Shared<P: Platform> {
     /// The contexts with a command buffer whose parts are out, which hold the contexts' other
     /// commits and range messages until its last commit ([`split`]).
     split_gate: Arc<split::SplitGate>,
+    /// The GPU time a thread of the guest's dispatches, whatever process's ([`split`], "What a
+    /// part's GPU time is estimated from").
+    thread_rate: Arc<split::ThreadRate>,
     /// The queues' surface timelines, which order command buffers of different queues over the
     /// IOSurfaces they share ([`surface_order`]).
     surface_order: Mutex<surface_order::SurfaceOrder<P>>,
@@ -1902,6 +1936,9 @@ pub struct GraphicsDecoder<P: Platform> {
     /// its block and once, each held until the buffer's finish marks it dirty
     /// ([`Self::note_shape`]).
     shapes_written: RefCell<Vec<(u64, surface_cache::shapes::ShapeRef)>>,
+    /// The shapes, by block and id, whose whole extent was already copied into their cache's
+    /// buffer after their last write in the command buffer being walked ([`Self::reconcile_shapes`]).
+    shapes_in_buffer: RefCell<Vec<(u64, u64)>>,
     /// The shapes, each by its block and id, whose views the command buffer being walked named so
     /// far, written or not, each once ([`Self::note_shape`], [`Self::note_slot_shape`]): a write
     /// the walk did not see is not taken as one of these, whose access the walk judged
@@ -2162,6 +2199,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 ),
                 Arc::clone(&views_now),
             ),
+            copy_room: OnceLock::new(),
             region_stretches: Mutex::default(),
             views_resets,
             guest_memory: OnceLock::new(),
@@ -2186,6 +2224,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             )),
             sequencer: Arc::default(),
             split_gate: Arc::default(),
+            thread_rate: Arc::default(),
             surface_order: Mutex::new(surface_order::SurfaceOrder::new()),
             completed_ahead: Arc::default(),
             commit_cancel,
@@ -2273,6 +2312,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             recent: Recent::new(),
             recording: record::Recording::default(),
             shapes_written: RefCell::new(Vec::new()),
+            shapes_in_buffer: RefCell::new(Vec::new()),
             shapes_named: RefCell::new(Vec::new()),
             over_caches: RefCell::new(Vec::new()),
             failed: Cell::new(Failure::None),
@@ -2344,6 +2384,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.shapes_written.replace(pieces.shapes_written.take());
         self.shapes_named.replace(pieces.shapes_named.take());
         self.over_caches.replace(pieces.over_caches.take());
+        (self.shapes_in_buffer).replace(pieces.shapes_in_buffer.take());
         self.failed.set(pieces.failed.get());
         self.told.set(pieces.told.get());
         self.encoder_shapes.replace(pieces.encoder_shapes.take());
@@ -2658,6 +2699,14 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.surface_caches.make_pieces_ahead();
     }
 
+    /// Has the images of large IOSurfaces made ahead of the messages that name them, on a thread
+    /// of their own, each make under the device's reset `gate` (`surface_cache::images_ahead`):
+    /// set once, at the device's make, after [`Self::set_surface_shapes`] and before any surface is
+    /// named.
+    pub(crate) fn make_surface_images_ahead(&self, gate: Arc<parking_lot::RwLock<()>>) {
+        (self.surface_caches).make_images_ahead(Arc::clone(&self.platform), gate);
+    }
+
     /// The platform's clock as a `SURFACE_PAGES` begins on ring 0, which the time to its answer
     /// is counted from ([`Self::surface_pages_answered`]).
     pub(crate) fn surface_pages_begun(&self) -> MonoTime {
@@ -2913,6 +2962,52 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.shared.surface_views.lock().set_view_imports(imports);
     }
 
+    /// Optional zero-remap scattered multi-run import path for read-only and unchanging pages
+    /// blocks ([`crate::platform::ViewRunImports`]).
+    pub(crate) fn set_view_run_imports(&self, imports: crate::platform::ViewRunImports<P>) {
+        self.shared
+            .surface_views
+            .lock()
+            .set_view_run_imports(imports);
+    }
+
+    /// `room` is asked for the host's copy of each large read-only pages block the guest can do
+    /// without ([`RGFX_SURFACE_PAGES_REFUSABLE`]), and refuses one it has no room for. Set once, at
+    /// the device's make. `device_room` says what the device may still hold of the host's memory
+    /// (`ApiPlatform::memory_room`), of which the copies are a part.
+    pub(crate) fn set_copy_room(
+        &self,
+        room: surface_pages::copy_room::CopyRoom,
+        device_room: DeviceRoom<P>,
+    ) {
+        // A second is the caller's mistake, and the first stands.
+        let _ = self.shared.copy_room.set((room, device_room));
+    }
+
+    /// Whether the host, and what `device` may hold of its memory, have room for the copy of the
+    /// read-only pages block `pages` names by `runs`, its process mapping them as `access`: the
+    /// views' cache's copy, where it keeps one, or one of its own ([`surface_pages::copy_room`]).
+    fn has_copy_room(
+        &self,
+        device: &P::Device,
+        pages: &RgfxSurfacePages,
+        runs: &[RgfxPageRun],
+        access: PagesAccess,
+    ) -> bool {
+        let Some((room, device_room)) = self.shared.copy_room.get() else {
+            return true;
+        };
+        let views = &self.shared.surface_views;
+        pages.length < surface_pages::copy_room::LEAST
+            || (views.lock()).keeps_copy(&self.platform, pages, runs, access)
+            || room.take(
+                pages.length,
+                self.platform.clock().now_mono(),
+                device_room(device),
+                views,
+            )
+    }
+
     /// Carries out the `SURFACE_PAGES` `settle` began: the view of `runs` for the block `pages`
     /// names, which its `BUFFER_OVER_SURFACE_PAGES` buffers lie over, with a buffer over it on
     /// `device` that holds its import: [`RGFX_STATUS_OK`], else [`RGFX_STATUS_REFUSED`] with
@@ -2926,7 +3021,10 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// a block of pages that never change, which the platform's known import reads once,
     /// [`RGFX_SURFACE_PAGES_COPY_ON_WRITE`] saying the process maps them copy-on-write (one
     /// marked unchanging and not read-only, or copy-on-write and not unchanging, is
-    /// [`RGFX_STATUS_INVALID_ARGUMENT`]); else
+    /// [`RGFX_STATUS_INVALID_ARGUMENT`]), and one marked [`RGFX_SURFACE_PAGES_REFUSABLE`] with it
+    /// a block the guest can do without: [`RGFX_STATUS_NO_MEMORY`], with nothing made, where the
+    /// host has no room for its copy of the pages ([`surface_pages::copy_room`]; one so marked and
+    /// not read-only is [`RGFX_STATUS_INVALID_ARGUMENT`]); else
     /// one marked [`RGFX_SURFACE_PAGES_CACHED`] may be given a device cache, and with it one
     /// marked [`RGFX_SURFACE_PAGES_DEFERRED`] or [`RGFX_SURFACE_PAGES_ATTACH`] is a deferred
     /// block or its pages ([`Self::deferred_surface_pages`]); and one with a flag outside
@@ -3128,6 +3226,20 @@ impl<P: Platform> GraphicsDecoder<P> {
             (true, false) => PagesAccess::ReadOnly,
             (true, true) => PagesAccess::Unchanging { copy_on_write },
         };
+        // Only a read-only block's pages are copied, so only one of those is refused for want of
+        // memory.
+        let refusable = flags & RGFX_SURFACE_PAGES_REFUSABLE != 0;
+        if refusable && !read_only {
+            log::warn!(
+                "the IOSurface block at {:#x}: marked refusable with flags {flags:#x}, which are no \
+                 read-only pages': refused",
+                pages.block_offset
+            );
+            return Some(RGFX_STATUS_INVALID_ARGUMENT);
+        }
+        if refusable && !self.has_copy_room(device, pages, runs, access) {
+            return Some(RGFX_STATUS_NO_MEMORY);
+        }
         // A cached block's own layout lays out its cache.
         let carried = match layout {
             Some(layout) if cached && !private => {
@@ -3614,6 +3726,8 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         // What the host's video devices made of the block's memory goes with its life.
         drop(self.shared.block_lives.lock().remove(&offset));
+        // And so does the platform's import of it, which frees once the GPU's work in it ended.
+        self.region_block_released(offset);
         let worker = Arc::clone(&self.shared.let_go_worker);
         let let_go = Box::new(move |cache| worker.drop_later(offset, offset, cache));
         let region = Arc::clone(&self.shared.region);
@@ -3894,8 +4008,18 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// The entry of `obj_id` the message sees (its view of the object's context's table, taken
     /// at its first naming of an object there where not before; [`tables`]), where it is the
     /// current context's to name: a process names only its own objects, and an id of another's
-    /// resolves to nothing (a bad reference where it is named).
+    /// resolves to nothing (a bad reference where it is named). A no-copy buffer not made yet
+    /// ([`late_pages`]) is made, and its entry as a buffer answered.
     fn entry(&self, obj_id: u64) -> Option<&Entry<P>> {
+        let entry = self.entry_unforced(obj_id)?;
+        Some(match &entry.handle {
+            ObjHandle::Late(late) => self.late_made(obj_id, entry, late),
+            _ => entry,
+        })
+    }
+
+    /// [`Self::entry`], a no-copy buffer not made yet left so.
+    fn entry_unforced(&self, obj_id: u64) -> Option<&Entry<P>> {
         if let Some(at) = self.recent.get(obj_id) {
             // SAFETY: an entry a view of `views` found below, which the view lends for its own
             // life; the view stays there until the message ends, which empties the cache first.
@@ -3979,6 +4103,14 @@ impl<P: Platform> GraphicsDecoder<P> {
         let block = ledger.block_of(self.holder(), pin, length)?;
         self.record_pin(pin, length);
         Some(block.get())
+    }
+
+    /// Whether any of the `length` bytes at GPU address `pin` lie in a Private block the current
+    /// context took for buffers alone (`RGFX_PRIVATE_HOLDS_BUFFERS`), or any context did where
+    /// there is none, as for [`Self::pin_block`].
+    fn in_buffers_block(&self, pin: u64, length: u64) -> bool {
+        (self.shared.private.get())
+            .is_some_and(|ledger| ledger.buffers_alone(self.holder(), pin, length))
     }
 
     /// The `count` records of `stride` bytes from region offset `offset`, where they lie in one
@@ -4437,6 +4569,13 @@ impl<P: Platform> GraphicsDecoder<P> {
         );
     }
 
+    /// Leaves the pages block at `block`, whose `SURFACE_PAGES` was answered with no address,
+    /// without a view until a buffer over it is used as one, where that pays on `device`
+    /// ([`late_pages`]): whether it did.
+    pub(crate) fn leave_late(&self, device: &P::Device, block: u64) -> bool {
+        device.tiles_over_pages() && self.shared.surface_views.lock().leave_late(block)
+    }
+
     /// The surface worker (for the tests).
     #[cfg(test)]
     pub(crate) fn surface_worker(&self) -> &worker::Worker {
@@ -4802,6 +4941,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 *holder = None;
             }
         }
+        self.shared.stands.closed(context);
         let mut dropped = 0;
         let mut objects = Vec::new();
         let queues = self.shared.surface_order.lock().queues_of(context);
@@ -4851,6 +4991,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             .map(|(_, life)| life)
             .collect();
         drop(lives);
+        self.region_context_closed();
         let libraries = self.shared.libraries.lock().ids_of(context);
         for id in libraries {
             if let Err(refusal) = refusals::refusing(|| self.forget_library(id)) {
@@ -5083,6 +5224,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             );
         }
         shared.surface_views.lock().reset();
+        self.region_reset();
         // And every life of a block of the region: the kext grants the blocks afresh, of other
         // sizes at the same offsets, and a life kept across would give a block granted after it
         // the identity of a mapping of another length, for which a device keeps its imports (an
@@ -5402,7 +5544,8 @@ impl<P: Platform> GraphicsDecoder<P> {
                             drop_refused(m.obj_id, spare);
                         }
                         let lane = Lane::holding(m.obj_id, count, Arc::clone(&self.shared.lanes));
-                        entry.queue = Some(QueueCounts::on(lane, order));
+                        let rate = split::QueueRate::of(Arc::clone(&self.shared.thread_rate));
+                        entry.queue = Some(QueueCounts::on(lane, order, rate));
                         self.store(m.obj_id, entry);
                         Ok(())
                     }
@@ -5478,10 +5621,11 @@ impl<P: Platform> GraphicsDecoder<P> {
                 // BUFFER_CREATE's is.
                 let pin = (m.gpu_address != 0).then_some(m.gpu_address);
                 let span = (m.region_offset, m.length);
-                let made = self.region_stretch(device, span).and_then(|stretch| {
-                    let options = m.options.into();
+                let options = m.options.into();
+                let whole = self.region_import(device, span, region_stretch::Over::Buffer, options);
+                let made = whole.and_then(|whole| {
                     unkept::Kind::Region
-                        .making(|| self.buffer_over_block(device, span, options, pin, stretch))
+                        .making(|| self.buffer_over_block(device, span, options, pin, whole))
                 });
                 let buffer = match made {
                     Ok(buffer) => buffer,
@@ -5538,6 +5682,12 @@ impl<P: Platform> GraphicsDecoder<P> {
                 // A device-placed heap at a guest-picked GPU address (0 lets the
                 // host choose). Heaps over host memory land with that region's decode.
                 let pin = (m.gpu_address != 0).then_some(m.gpu_address);
+                // The platform may have given a block for buffers alone memory that no heap's
+                // texture can lie in.
+                if pin.is_some_and(|pin| self.in_buffers_block(pin, m.size_bytes)) {
+                    heap_among_buffers(m.obj_id, m.gpu_address, m.size_bytes);
+                    return Err(DecodeError::Refused.into());
+                }
                 let desc = HeapDesc {
                     pin_block: self.pin_block(pin, m.size_bytes),
                     ..heap_desc(m.size_bytes, m.heap_type, m.options, pin)
@@ -5569,7 +5719,23 @@ impl<P: Platform> GraphicsDecoder<P> {
                     )
                 };
                 let (region, span) = (Arc::clone(&self.region), (m.region_offset, length));
-                self.heap_over(device, &m, unkept::Kind::Region, bytes, region, span, None)
+                let options = m.options.into();
+                let whole = self.region_import(device, span, region_stretch::Over::Heap, options);
+                let whole = match whole {
+                    Ok(whole) => whole,
+                    Err(cause) => return Err(DecodeError::refused_for(cause).into()),
+                };
+                let at = whole.as_ref().and_then(|whole| whole.at);
+                let keep = (whole, region);
+                self.heap_over(
+                    device,
+                    &m,
+                    unkept::Kind::Region,
+                    (bytes, at),
+                    keep,
+                    span,
+                    None,
+                )
             }
             RGFX_CMD_HEAP_OVER_POOL => {
                 let m = message_of::<RgfxHeapOverHostMemory>(message)?;
@@ -5598,7 +5764,15 @@ impl<P: Platform> GraphicsDecoder<P> {
                     // it, holds off.
                     let bytes = unsafe { HostRange::new(at, length) };
                     let (span, ram) = ((span, length), Some((at, length)));
-                    self.heap_over(device, &m, unkept::Kind::Pool, bytes, keep, span, ram)
+                    self.heap_over(
+                        device,
+                        &m,
+                        unkept::Kind::Pool,
+                        (bytes, None),
+                        keep,
+                        span,
+                        ram,
+                    )
                 });
                 made.unwrap_or_else(|| Err(DecodeError::BadReference.into()))
             }
@@ -5718,6 +5892,15 @@ impl<P: Platform> GraphicsDecoder<P> {
                 };
                 let desc = self.texture_asked(device, m.obj_id, m.resource_id, &m.desc)?;
                 let descriptor = self.platform.texture_descriptor(&desc);
+                let bytes = texture_bytes(&m.desc, m.bytes_per_row, bytes_per_image);
+                // A tiled one over a small no-copy buffer nothing used yet lies over its pages.
+                let rows = (m.offset, m.bytes_per_row, bytes);
+                if tiled
+                    && let Some(entry) = self.tiled_over_late(&descriptor, m.buffer_obj_id, rows)
+                {
+                    self.store(m.obj_id, entry);
+                    return Ok(());
+                }
                 self.texture_over_cache(device, m.buffer_obj_id)?;
                 // The texture reads the guest's named buffer; a buffer the host
                 // does not hold is a guest protocol error, not a refusal.
@@ -5749,7 +5932,6 @@ impl<P: Platform> GraphicsDecoder<P> {
                     }
                     made
                 };
-                let bytes = texture_bytes(&m.desc, m.bytes_per_row, bytes_per_image);
                 let range = (m.offset, bytes);
                 Ok(self.store_over_buffer((m.obj_id, made), m.buffer_obj_id, &m.desc, range)?)
             }
@@ -5888,6 +6070,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
             RGFX_CMD_VIDEO_SESSION_CREATE => {
                 let m = message_of::<RgfxVideoSessionCreate>(message)?;
+                reims_vgpu_video::library_pages::read_ahead(
+                    &crate::video::runtime::PlatformRuntime::of(&self.platform),
+                );
                 let Some(session) =
                     (self.shared.video.get()).and_then(|video| video.session(m.codec, m.direction))
                 else {
@@ -6060,16 +6245,17 @@ impl<P: Platform> GraphicsDecoder<P> {
     }
 
     /// Makes the heap `m` asks for over `bytes` of the guest's memory, of `kind`, and stores it over
-    /// the `span` they are, at `ram` where they are the guest's RAM ([`Self::heap_made`]). The
-    /// heap's deallocator holds `keep`, which keeps the bytes mapped, until the platform let go of
-    /// its import of them.
+    /// the `span` they are, at `ram` where they are the guest's RAM ([`Self::heap_made`]). Where a
+    /// block the platform knows holds the bytes, `at` is their GPU address in it, and the heap a
+    /// range of it, else at the guest's address where the platform keeps it. The heap's deallocator
+    /// holds `keep`, which keeps the bytes mapped, until the platform let go of its import of them.
     #[allow(clippy::too_many_arguments)] // the two creates' answers to where the bytes lie
     fn heap_over(
         &self,
         device: &P::Device,
         m: &RgfxHeapOverHostMemory,
         kind: unkept::Kind,
-        bytes: HostRange,
+        (bytes, at): (HostRange, Option<u64>),
         keep: impl Send + 'static,
         span: (u64, u64),
         ram: Option<(HostPtr, u64)>,
@@ -6078,6 +6264,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let desc = heap_desc(m.size_bytes, m.heap_type, m.options, pin);
         let made = kind.making(|| {
             let deallocator: NoCopyDeallocator = Box::new(move || drop(keep));
+            let desc = heap_desc(m.size_bytes, m.heap_type, m.options, at.or(pin));
             device.new_heap_over_host_memory(bytes, &desc, Some(deallocator))
         });
         self.heap_made(m.obj_id, &desc, kind, made, Some(span), ram)
@@ -6577,6 +6764,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     pub(crate) fn prepare_pipeline(&self, message: &[u8]) -> Result<PipelineJob<P>, DecodeError> {
         self.record_create(message);
         let mut job = self.read_pipeline(message)?;
+        job.names = function_names(message);
         job.record = self.take_record(job.obj_id);
         Ok(job)
     }
@@ -6622,6 +6810,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 seen_from: self.table_clock(m.obj_id),
                 key: self.pipeline_key(message),
                 what,
+                names: String::new(),
                 record: None,
                 shape: PipelineShape::Compute {
                     kernel,
@@ -6669,6 +6858,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             seen_from: self.table_clock(m.obj_id),
             key: self.pipeline_key(message),
             what,
+            names: String::new(),
             record: None,
             shape: PipelineShape::Render {
                 vertex,
@@ -6780,6 +6970,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             seen_from: self.table_clock(m.obj_id),
             key: None,
             what,
+            names: String::new(),
             record: None,
             shape: PipelineShape::Mesh(Box::new(MeshShape {
                 object,
@@ -6884,6 +7075,9 @@ pub(crate) struct PipelineJob<P: Platform> {
     /// What its compile is handed with ([`describe`]): its kind, formats, layout and functions'
     /// keys, never a name of the guest's.
     what: String,
+    /// Its functions by name ([`function_names`]), for the log's lines of what stands and of what
+    /// is refused.
+    names: String,
     /// The pipeline's record, where records are kept ([`record`]).
     record: Option<Arc<record::Record<P>>>,
     /// The pipeline's functions and descriptor.
@@ -6895,6 +7089,11 @@ impl<P: Platform> PipelineJob<P> {
     /// thread's record of it name (`crate::graphics::compile`, "The compile in flight").
     pub(crate) fn what(&self) -> &str {
         &self.what
+    }
+
+    /// Its functions by name ([`function_names`]).
+    pub(crate) fn names(&self) -> &str {
+        &self.names
     }
 
     /// The create's key, where it has one.
@@ -6921,6 +7120,7 @@ impl<P: Platform> PipelineJob<P> {
             seen_from: self.seen_from,
             key: self.key,
             what: self.what.clone(),
+            names: self.names.clone(),
             record: self.record.clone(),
             shape: PipelineShape::Compute {
                 kernel: (library.clone_ref(), name.clone(), constants.clone()),
@@ -7232,6 +7432,9 @@ pub(crate) struct CompiledPipeline<P: Platform> {
     key: Option<PipelineKey>,
     /// Why it was refused, for the host's log; `None` for a made pipeline.
     refusal: Option<String>,
+    /// A refused pipeline's functions by name ([`function_names`]), for the same line; empty for a
+    /// made one.
+    names: String,
     /// A made pipeline's record, where records are kept ([`record`]).
     record: Option<Arc<record::Record<P>>>,
 }
@@ -7247,6 +7450,7 @@ impl<P: Platform> CompiledPipeline<P> {
             mesh: None,
             key: None,
             refusal: Some(reason.into()),
+            names: String::new(),
             record: None,
         }
     }
@@ -7260,6 +7464,7 @@ impl<P: Platform> CompiledPipeline<P> {
             mesh: None,
             key: None,
             refusal: None,
+            names: String::new(),
             record: None,
         }
     }
@@ -7287,6 +7492,11 @@ impl<P: Platform> CompiledPipeline<P> {
     /// Why the platform made no pipeline; `None` for a made one.
     pub(crate) fn refusal(&self) -> Option<&str> {
         self.refusal.as_deref()
+    }
+
+    /// A refused pipeline's functions by name ([`function_names`]); empty for a made one.
+    pub(crate) fn names(&self) -> &str {
+        &self.names
     }
 
     /// The second step of a made pipeline's make ([`ComputePipeline::finish`],
@@ -7335,13 +7545,14 @@ pub(crate) const FINISH_FAILED: &str = "pipeline-finish-failed";
 /// [`compile_pipeline`] in the lane's refusal scope ([`refusing`]): a platform refusing the
 /// compile refuses the create, and a refusal's reason gives the pipeline's functions by their
 /// stages and the constants each was specialised with, for the host's log
-/// ([`PipelineFunctions`]), and no name of the guest's.
+/// ([`PipelineFunctions`]); their names are beside it ([`CompiledPipeline::names`]).
 pub(crate) fn compile_refusing<P: Platform>(
     device: &P::Device,
     job: PipelineJob<P>,
 ) -> CompiledPipeline<P> {
     let (obj_id, seqno, kind, key) = (job.obj_id, job.seqno, job.kind(), job.key);
     let functions = job.functions();
+    let names = job.names.clone();
     let record = job.record.clone();
     let mut compiled = match refusing(|| compile_pipeline::<P>(device, job)) {
         Ok(compiled) => compiled,
@@ -7354,16 +7565,15 @@ pub(crate) fn compile_refusing<P: Platform>(
     }
     if let Some(reason) = compiled.refusal.as_mut() {
         reason.push_str(&format!("; its functions: {functions}"));
+        compiled.names = names;
     }
     compiled
 }
 
 /// A pipeline create's functions, for the host's log: each stage's function by its stage and the
 /// constants it is specialised with, then each linked function's by its stage's linked list. No
-/// function's name is in it: a name is the guest's, and the host's log carries none of the
-/// guest's names. The diagnostics that do name them write files of their own, which stay on the
-/// host and never reach the log (`REIMS_VGPU_REFUSED_AIR_DIR` for a state the translator refused,
-/// `REIMS_VGPU_RECORD` for every call; docs/api.md, "The environment"). A constant reads
+/// function's name is in it: what tells refusals apart holds none of the guest's names. The log's
+/// line names the stages' functions beside it ([`function_names`]). A constant reads
 /// `index:Type=value (bytes)`, its value as its lanes read it, little-endian (an integer's in hex,
 /// a float's in decimal in as few digits as read back to it, a bool's as `true` or `false`; a
 /// vector's lanes in parentheses), then its bytes in the order they come:
@@ -7443,7 +7653,7 @@ fn write_lane(
 }
 
 /// The `float` an IEEE 754 binary16 `half` of bits `h` reads as, exactly.
-fn half_to_f32(h: u16) -> f32 {
+pub(super) fn half_to_f32(h: u16) -> f32 {
     let sign = u32::from(h & 0x8000) << 16;
     let exponent = u32::from((h >> 10) & 0x1f);
     let fraction = u32::from(h & 0x3ff);
@@ -7819,6 +8029,57 @@ fn set_str_tail(message: &[u8], offset: u32, len: u32) -> Result<Option<String>,
         return Ok(None);
     }
     Ok(Some(str_tail(message, offset, len)?.to_owned()))
+}
+
+/// The most characters of a function's name a line of the log has ([`function_names`]).
+const NAME_SHOWN: usize = 128;
+
+/// The functions pipeline create `message` names, each by its stage and its name in its library, for
+/// the log's lines of a create that stands or is refused, so a user's log says which of an app's
+/// pipelines it was: `kernel blur`, `vertex main_v, fragment main_f`. The guest's names are cut to
+/// [`NAME_SHOWN`] characters, a control character in one shown as `?`, so none starts a line of its
+/// own. Empty for a message of another type; a name its message does not hold is left out.
+pub(crate) fn function_names(message: &[u8]) -> String {
+    let stages = |stages: &[(&str, u32, u32)]| {
+        let mut out = String::new();
+        for &(stage, offset, len) in stages {
+            let Ok(name @ [_, ..]) = tail(message, offset, len, 1) else {
+                continue;
+            };
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(stage);
+            out.push(' ');
+            let name = String::from_utf8_lossy(name);
+            let shown = |c: char| if c.is_control() { '?' } else { c };
+            out.extend(name.chars().take(NAME_SHOWN).map(shown));
+        }
+        out
+    };
+    match read::<RgfxMsgHeader>(message).map(|header| header.r#type) {
+        Some(RGFX_CMD_COMPUTE_PIPELINE_CREATE) => read(message)
+            .map(|m: RgfxComputePipelineCreate| stages(&[("kernel", m.name_offset, m.name_len)])),
+        Some(RGFX_CMD_RENDER_PIPELINE_CREATE) => {
+            read(message).map(|m: RgfxRenderPipelineCreate| {
+                stages(&[
+                    ("vertex", m.vertex_name_offset, m.vertex_name_len),
+                    ("fragment", m.fragment_name_offset, m.fragment_name_len),
+                ])
+            })
+        }
+        Some(RGFX_CMD_MESH_RENDER_PIPELINE_CREATE) => {
+            read(message).map(|m: RgfxMeshRenderPipelineCreate| {
+                stages(&[
+                    ("object", m.object_name_offset, m.object_name_len),
+                    ("mesh", m.mesh_name_offset, m.mesh_name_len),
+                    ("fragment", m.fragment_name_offset, m.fragment_name_len),
+                ])
+            })
+        }
+        _ => None,
+    }
+    .unwrap_or_default()
 }
 
 /// The reflection reply for a made render pipeline: the state's own queries (the
@@ -8522,6 +8783,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         {
             noted.push((used.block, used.reference.clone_ref()));
         }
+        self.shapes_in_buffer
+            .borrow_mut()
+            .retain(|&(block, sid)| !(block == used.block && sid == id));
         let mut encoder = self.encoder_shapes.borrow_mut();
         if let Some(at) = encoder.iter().position(|(_, s)| s.id() == id) {
             let again = encoder.remove(at);
@@ -8604,6 +8868,17 @@ fn shared_heap_refused(obj_id: u64, size: u64, heap_type: i32, options: u32) {
         "heap {obj_id:#x} not made: a Shared heap ({size:#x} bytes of type {heap_type}, options \
          {options:#x}), which an x86-64 guest's Mac makes none of: its Metal ends the process at \
          the heap's descriptor (\"Shared storage mode disallowed\"), and the platform is not asked"
+    );
+}
+
+/// Logs a `HEAP_CREATE` refused unmade, as it lies in a Private block its context took for buffers
+/// alone: the guest's bundle keeps its heaps in blocks of their own.
+#[cold]
+#[inline(never)]
+fn heap_among_buffers(obj_id: u64, gpu_address: u64, size: u64) {
+    log::warn!(
+        "heap {obj_id:#x} not made: its {size:#x} bytes at {gpu_address:#x} lie in a Private block \
+         its context took for buffers alone, and the platform is not asked"
     );
 }
 
@@ -8901,6 +9176,64 @@ fn stencil(s: &RgfxStencilDescriptor) -> StencilDesc {
 #[cfg(test)]
 mod tests {
 
+    /// A quiesce's wait for the workers ends once every job is done, those a worker's job hands to
+    /// another among them: a save would else read the decoder's tables beside one
+    #[test]
+    fn a_wait_for_the_workers_waits_for_what_their_jobs_hand_on() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use reims_vgpu_graphics::region::Region;
+        use reims_vgpu_graphics::wire::RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+        use reims_vgpu_vulkan::core::testkit::FakePlatform;
+
+        use super::worker::Worker;
+
+        type Shared = super::Shared<FakePlatform>;
+        type Of = fn(&Shared) -> &Worker;
+        // Each worker with those its jobs hand work to behind it.
+        const CHAINS: [&[Of]; 2] = [
+            &[
+                |shared| &shared.surface_worker,
+                |shared| &shared.view_worker,
+                |shared| &shared.let_go_worker,
+                |shared| shared.views_let_go.worker(),
+            ],
+            &[
+                |shared| &shared.close_worker,
+                |shared| &shared.video_worker,
+                |shared| &shared.let_go_worker,
+                |shared| shared.views_let_go.worker(),
+            ],
+        ];
+        /// Has each of `chain`'s workers take a while over a job, then hand the next its own.
+        fn hand_on(shared: &Arc<Shared>, chain: &'static [Of], done: &Arc<AtomicUsize>) {
+            let Some((first, rest)) = chain.split_first() else {
+                done.fetch_add(1, Ordering::SeqCst);
+                return;
+            };
+            let (next, done) = (Arc::clone(shared), Arc::clone(done));
+            let job = move || {
+                std::thread::sleep(Duration::from_millis(30));
+                hand_on(&next, rest, &done);
+            };
+            first(shared).submit(1, Box::new(job));
+        }
+
+        let size = usize::try_from(RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x10_0000).unwrap();
+        let decoder = super::GraphicsDecoder::<FakePlatform>::new(
+            Arc::new(FakePlatform::new()),
+            Arc::new(Region::new(size).unwrap()),
+        );
+        for chain in CHAINS {
+            let done = Arc::new(AtomicUsize::new(0));
+            hand_on(&decoder.shared, chain, &done);
+            decoder.flush_workers();
+            assert_eq!(done.load(Ordering::SeqCst), 1);
+        }
+    }
+
     /// A texture's destroy forgets its name of its surface and its copy's writers, and leaves the
     /// surface's other textures, in the order made, and every other surface's; one that names no
     /// surface changes nothing, and an id that names another surface now is that one's alone
@@ -8992,6 +9325,7 @@ mod tests {
             users: Some(2),
             copies: 1,
             wait: Some(ms(560)),
+            on_gpu_queue: Some(ms(150)),
             transfer: Some(ms(33)),
             staged: ms(0),
         };
@@ -9002,8 +9336,9 @@ mod tests {
         assert_eq!(
             super::slow_copy(&own),
             " (its own copy, by runs, after the command buffers of 2 queues that used the cache: \
-             560.0 ms before the GPU had run it (the GPU's wait for those command buffers, and \
-             the transfer queue's work before it), 33.0 ms on the GPU, 0.0 ms copying a staging \
+             560.0 ms before the GPU had run it (410.0 ms until it went to the GPU, which it does \
+             after those command buffers, then the GPU's wait for those command buffers, and the \
+             transfer queue's work before it), 33.0 ms on the GPU, 0.0 ms copying a staging \
              buffer into the pages)"
         );
         let behind = CopySplit {
@@ -9012,6 +9347,7 @@ mod tests {
             users: None,
             copies: 2,
             wait: None,
+            on_gpu_queue: None,
             transfer: None,
             staged: ms(4),
         };
@@ -12522,6 +12858,26 @@ lacks {part}"
         for reason in [kernel, made_none, state] {
             assert!(!reason.contains(secret), "{reason}");
         }
+    }
+
+    /// A create's functions are named for the log by their stages, a name with a line's end in it
+    /// on one line and a long one cut, and a name past its message left out
+    #[test]
+    fn a_create_s_functions_are_named_for_the_log() {
+        let named = |name: &str| super::function_names(&compute_create_named(100, name));
+        assert_eq!(named("blur"), "kernel blur");
+        assert_eq!(named("a\nreims-vgpu: b"), "kernel a?reims-vgpu: b");
+        assert_eq!(
+            named(&"n".repeat(1000)),
+            format!("kernel {}", "n".repeat(super::NAME_SHOWN))
+        );
+        let mut past = compute_create_named(100, "blur");
+        edit_head(&mut past, |m: &mut RgfxComputePipelineCreate| {
+            m.name_len = 1 << 20;
+        });
+        assert_eq!(super::function_names(&past), "");
+        assert_eq!(super::function_names(&[0; 4]), "");
+        assert_eq!(super::function_names(&[0; 64]), "");
     }
 
     /// A linked function the guest gave a specialized name is made by descriptor with that name,
@@ -16157,6 +16513,7 @@ lacks {part}"
         ledger.take(
             1,
             0x2_0000,
+            crate::pool::BlockHolds::Anything,
             Box::new(move |taken| {
                 let _ = tx.send(taken);
             }),
@@ -16242,6 +16599,69 @@ lacks {part}"
         ] {
             assert_eq!(dec.gpu_address_of(obj_id), Some(pin), "{obj_id:#x}");
         }
+        ledger.close();
+    }
+
+    /// A `HEAP_CREATE` that touches a Private block its context took for buffers alone is refused,
+    /// the platform not asked, and makes nothing, while a buffer there is made; a heap in a block
+    /// for anything is made, and so is another context's at an address in the first block, its own
+    /// pick, which the platform places outside every block of the context's.
+    #[test]
+    fn a_heap_in_a_block_for_buffers_alone_is_refused_unmade() {
+        use crate::pool::BlockHolds;
+        use reims_vgpu_graphics::wire::{RGFX_CONTEXT_OBJ_ID_SHIFT, RgfxHeapCreate};
+        use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
+        let p = Arc::new(FakePlatform::new());
+        let device = p.device();
+        let mut dec = GraphicsDecoder::<FakePlatform>::new(
+            Arc::clone(&p),
+            Arc::new(Region::new(0x10000).unwrap()),
+        );
+        let ledger = PrivateBlocks::new(None, Box::new(|| MonoTime::from_nanos(0)));
+        dec.set_private_blocks(ledger.clone());
+        let take = |holds| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let answer = Box::new(move |taken| {
+                let _ = tx.send(taken);
+            });
+            ledger.take(1, 0x2_0000, holds, answer);
+            rx.try_recv().expect("answered at once").expect("a block")
+        };
+        let (anything, _) = take(BlockHolds::Anything);
+        let (buffers, len) = take(BlockHolds::Buffers);
+        let obj = |context: u64, n: u64| (context << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
+        let heap = |obj_id, gpu_address| RgfxHeapCreate {
+            header: RgfxMsgHeader::of(RGFX_CMD_HEAP_CREATE, size_of::<RgfxHeapCreate>(), 0),
+            obj_id,
+            gpu_address,
+            size_bytes: 0x4000,
+            options: 0x20,
+            heap_type: 0,
+        };
+        dec.set_context(Some(1));
+        // At its start, and over its first and its last bytes.
+        for at in [buffers, buffers - 0x2000, buffers + len - 0x2000] {
+            let mark = p.call_log().mark();
+            let refused = dec.decode(&device, heap(obj(1, 1), at).as_bytes()).unwrap();
+            assert_eq!(refused, Err(DecodeError::Refused), "{at:#x}");
+            let asked = p.call_log().sels_since(mark);
+            assert!(asked.is_empty(), "{asked:?}");
+            assert_eq!(dec.gpu_address_of(obj(1, 1)), None);
+        }
+        let buffer = RgfxBufferCreate {
+            header: RgfxMsgHeader::of(RGFX_CMD_BUFFER_CREATE, size_of::<RgfxBufferCreate>(), 0),
+            obj_id: obj(1, 2),
+            gpu_address: buffers,
+            length: 0x4000,
+            options: 0x20,
+            ..RgfxBufferCreate::default()
+        };
+        assert_eq!(dec.decode(&device, buffer.as_bytes()).unwrap(), Ok(()));
+        let made = heap(obj(1, 3), anything);
+        assert_eq!(dec.decode(&device, made.as_bytes()).unwrap(), Ok(()));
+        dec.set_context(Some(2));
+        let other = heap(obj(2, 1), buffers + 0x1_0000);
+        assert_eq!(dec.decode(&device, other.as_bytes()).unwrap(), Ok(()));
         ledger.close();
     }
 

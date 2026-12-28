@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""dispatch.sh: which jobs it refuses, and the cards and drivers that a job it sends is shown. A stand-in for
+potluck notes what it was given, and made-up reports stand in for Windows'. xtask's tests run it."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+NONE = "/nonexistent/this-job-asked-for-no-gpu.json"
+NODES = [{"facts": {"node": "both", "os": "linux", "gpus": [
+    {"alias": "big", "id": "1002:744c@0000:03:00.0", "vendor": "1002"},
+    {"alias": "stuck", "id": "10de:2204@0000:0a:00.0", "vendor": "10de"}]}},
+    {"facts": {"node": "plain", "os": "linux", "gpus": [
+        {"alias": "stuck", "id": "10de:1e87@0000:66:00.0", "vendor": "10de"}]}},
+    {"facts": {"node": "pair", "os": "linux", "gpus": [
+        {"alias": "big", "id": "1002:744c@0000:03:00.0", "vendor": "1002"},
+        {"alias": "small", "id": "1002:15bf@0000:c8:00.0", "vendor": "1002"},
+        {"alias": "2080", "id": "10de:1e87@0000:66:00.0", "vendor": "10de"}]}},
+    {"facts": {"node": "desk", "os": "macos", "gpus": []}},
+    {"facts": {"node": "win", "os": "windows", "gpus": [
+        {"alias": "uhd", "id": "8086:3e9b@0000:00:02.0", "vendor": "8086"}]}}]
+POTLUCK = """#!/bin/sh
+[ "$1" = nodes ] && { cat "$SAID/nodes"; exit; }
+[ "$1" = status ] && { cat "$SAID/status"; exit; }
+for word; do printf '%s\\0' "$word"; done > "$SAID/sent"
+"""
+
+
+class Dispatch(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name).resolve()
+        (self.root / "potluck").write_text(POTLUCK)
+        (self.root / "potluck").chmod(0o755)
+        (self.root / "nodes").write_text(json.dumps(NODES))
+        self.env = {**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}", "SAID": str(self.root),
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+        # A job that runs this has the drivers that dispatch.sh gave it.
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "VK_DRIVER_FILES",
+                     "VK_ICD_FILENAMES"):
+            self.env.pop(name, None)
+        self.git("init", "-q")
+        self.git("config", "--add", "land.never", "theirs")
+        self.git("config", "--add", "land.never-gpu", "Both 10DE")
+
+    def git(self, *words):
+        subprocess.run(["git", *words], cwd=self.root, env=self.env, check=True)
+
+    def call(self, *words):
+        """(the exit code, the words potluck was given or None, what was said)."""
+        sent = self.root / "sent"
+        sent.unlink(missing_ok=True)
+        ran = subprocess.run([HERE / "dispatch.sh", *words], cwd=self.root, env=self.env, capture_output=True, text=True)
+        return ran.returncode, sent.read_text().split("\0")[:-1] if sent.exists() else None, ran.stderr
+
+    def sent(self, *words):
+        code, sent, said = self.call(*words)
+        self.assertEqual((code, said), (0, ""))
+        self.assertEqual(sent[0], "dispatch")
+        return sent[1:]
+
+    def refused(self, *words):
+        code, sent, said = self.call(*words)
+        self.assertEqual((code, sent), (64, None))
+        return said
+
+    def given(self, words):
+        """The environment that WORDS give a job, by --env."""
+        return dict(b.split("=", 1) for a, b in zip(words, words[1:]) if a == "--env")
+
+    def test_a_job_names_a_machine_that_takes_ours(self):
+        self.assertIn("names no machine", self.refused("--ram", "1", "--", "true"))
+        self.assertIn("land.never", self.refused("--on", "node=theirs", "--", "true"))
+        self.assertIn("land.never", self.refused("--workspace", "theirs-w3", "--gpu", "any", "--", "true"))
+
+    def has(self, state="running", ram=2048, source=None, key=None, workspace=None, on=None, node="desk"):
+        """The machine of a person has this one job."""
+        job = {"id": "a-7", "node": node if state == "running" else None, "workspace": workspace, "spec": {
+            "on": on or {"node": node}, "workspace": None, "key": key, "labels": {"lane": "x"}, "request": {"ram_mib": ram},
+            "repo": {"source": source or str(self.root / ".git")}}}
+        (self.root / "status").write_text(json.dumps({"nodes": NODES, "running": [], "queued": [], state: [job]}))
+
+    def test_a_persons_machine_takes_one_job_of_ours_at_a_time(self):
+        self.git("config", "--add", "land.onejob", "Desk")
+        big = ["--on", "node=desk", "--ram", "8", "--", "true"]
+        self.has()
+        said = self.refused(*big)
+        self.assertIn("a-7 (lane=x) runs there. Send yours again", said)
+        for words in (["--on=macos", "--ram=1", "--", "true"], ["--workspace", "desk-w3", "--", "true"],
+                      ["--on", "node=desk", "--ram", "1024MiB", "--", "true"]):
+            self.refused(*words)
+        for on in ({"node": "desk"}, {"macos": ""}):
+            self.has("queued", on=on)
+            self.assertIn("a-7 (lane=x) waits there", self.refused(*big))
+        # A small job, and one for another machine.
+        for words in (["--on", "node=desk", "--ram", "0.5"], ["--on", "node=desk", "--ram=180M"], ["--on", "node=plain"]):
+            self.sent(*words, "--", "true")
+        # The job that a second call of its key joins, and the step that waits behind it in its workspace.
+        self.has(key="k", workspace="desk-w3")
+        self.sent("--on", "node=desk", "--key", "k", "--", "true")
+        self.sent("--workspace", "desk-w3", "--", "true")
+        # Beside a small job, another project's, and one elsewhere.
+        for there in ({"ram": 180}, {"source": "/theirs/.git"}, {"node": "plain"}):
+            self.has(**there)
+            self.sent(*big)
+
+    def test_two_calls_at_once_send_one(self):
+        """Each looked before the other's job was there, and both were sent (12-27)."""
+        self.git("config", "--add", "land.onejob", "desk")
+        self.has(node="plain")
+        empty = (self.root / "status").read_text()
+        self.has()
+        (self.root / "after").write_text((self.root / "status").read_text())
+        (self.root / "status").write_text(empty)
+        # A dispatch takes a while until the daemon has the job.
+        (self.root / "potluck").write_text(POTLUCK.replace(
+            "for word;", 'sleep 1; echo sent >> "$SAID/count"; cp "$SAID/after" "$SAID/status"\nfor word;'))
+        calls = [subprocess.Popen([HERE / "dispatch.sh", "--on", "node=desk", "--ram", "8", "--", "true"], cwd=self.root,
+                                  env=self.env, stderr=subprocess.PIPE, text=True) for _ in range(3)]
+        said = [call.communicate()[1] for call in calls]
+        self.assertEqual(sorted(call.returncode for call in calls), [0, 64, 64], said)
+        self.assertEqual((self.root / "count").read_text(), "sent\n")
+
+    def test_a_machine_nobody_named_takes_any_number(self):
+        self.has()
+        self.sent("--on", "node=desk", "--ram", "8", "--", "true")
+
+    def test_a_job_that_asks_for_no_card_finds_no_driver(self):
+        for node, more in (("plain", {}), ("both", {"__EGL_VENDOR_LIBRARY_FILENAMES": NONE})):
+            sent = self.sent("--on", f"node={node}", "--ram", "1", "--", "cargo", "test", "--gpu", "any")
+            self.assertEqual(self.given(sent), {"VK_DRIVER_FILES": NONE, "VK_ICD_FILENAMES": NONE,
+                                                "CUDA_VISIBLE_DEVICES": "-1", **more})
+            self.assertEqual(sent[:4], ["--on", f"node={node}", "--ram", "1"])
+            self.assertEqual(sent[-5:], ["--", "cargo", "test", "--gpu", "any"])
+
+    def test_a_job_that_names_its_driver_keeps_it(self):
+        for form in (["--env", "VK_DRIVER_FILES=/lvp.json"], ["--env=VK_DRIVER_FILES=/lvp.json"]):
+            sent = self.sent("--on=node=plain", *form, "--", "true")
+            self.assertEqual(sent, ["--on=node=plain", *form, "--env", "CUDA_VISIBLE_DEVICES=-1", "--", "true"])
+
+    def test_a_job_is_told_its_card_and_sent_as_it_is(self):
+        for asked in (["--gpu", "stuck"], ["--gpu=10de:1e87"], ["--exclusive"]):
+            words = ["--on", "node=plain", *asked]
+            self.assertEqual(self.sent(*words, "--", "true"),
+                             [*words, "--env", "JOB_GPU=10de:1e87@0000:66:00.0", "--", "true"])
+
+    def test_an_exclusive_job_is_told_the_card_it_named_not_the_first(self):
+        """It holds every card, which POTLUCK_GPUS lists: boots on the first ran on the wrong one (12-27)."""
+        for name in ("small", "1002:15bf", "1002:15BF@0000:C8:00.0"):
+            for form in (["--gpu", name, "--exclusive"], ["--exclusive", f"--gpu={name}"]):
+                sent = self.sent("--on", "node=pair", *form, "--", "true")
+                self.assertEqual(self.given(sent), {"JOB_GPU": "1002:15bf@0000:c8:00.0"})
+        sent = self.sent("--on", "node=pair", "--exclusive", "--gpu", "small", "--gpu", "nvidia", "--", "true")
+        self.assertEqual(self.given(sent), {"JOB_GPU": "1002:15bf@0000:c8:00.0,10de:1e87@0000:66:00.0"})
+
+    def test_an_exclusive_job_names_its_card_where_there_are_several(self):
+        self.assertIn("big, small, 2080", self.refused("--on", "node=pair", "--exclusive", "--", "true"))
+        for name in ("amd", "any", "1002"):
+            self.assertIn("name the one", self.refused("--on", "node=pair", "--exclusive", "--gpu", name, "--", "true"))
+        # Without the whole machine it holds one, which potluck picks.
+        self.assertEqual(self.given(self.sent("--on", "node=pair", "--gpu", "amd", "--", "true")), {})
+        # A card that no job may touch is none to choose from.
+        self.assertEqual(self.given(self.sent("--on", "node=both", "--exclusive", "--", "true")),
+                         {"JOB_GPU": "1002:744c@0000:03:00.0"})
+
+    def test_a_card_that_no_job_may_touch_is_refused(self):
+        for name in ("any", "nvidia", "stuck", "10de:2204", "10de:2204@0000:0a:00.0", "10DE:ffff"):
+            for form in (["--gpu", name], [f"--gpu={name}"], ["--gpu", "big", "--gpu", name]):
+                self.assertIn("land.never-gpu", self.refused("--on", "node=both", *form, "--", "true"))
+        self.assertIn("after --", self.refused("--on", "node=both", "--gpu", "big", "recipe"))
+
+    def covered(self, mount, *more):
+        """What a job with the other card there does on a machine made up in files, where MOUNT stands in for
+        mount, and unshare for one that only runs its command."""
+        for name in ("etc", "usr", "egl", "dev/dri", "dev/nvidia-caps", "sys", "bin"):
+            (self.root / name).mkdir(parents=True)
+        for name in ("etc/nvidia_icd.json", "usr/nouveau_icd.x86_64.json", "usr/radeon_icd.x86_64.json",
+                     "usr/lvp_icd.json", "usr/intel_icd.x86_64.json", "usr/intel_hasvk_icd.x86_64.json",
+                     "egl/10_nvidia.json", "egl/50_mesa.json", "dev/nvidia0", "dev/nvidiactl",
+                     "dev/nvidia-caps/nvidia-cap1", "dev/dri/card0"):
+            (self.root / name).touch()
+        for node, vendor in (("card1", "10de"), ("renderD128", "10de"), ("card2", "1002"), ("renderD129", "1002")):
+            (self.root / f"dev/dri/{node}").write_text("a card")
+            (self.root / f"sys/{node}/device").mkdir(parents=True)
+            (self.root / f"sys/{node}/device/vendor").write_text(f"0x{vendor}\n")
+        (self.root / "sys/card0/device").mkdir(parents=True)  # the firmware's framebuffer
+        (self.root / "sys/card1-DP-1").mkdir()
+        for name, text in (("mount", mount), ("unshare", 'while [ "${1#--}" != "$1" ]; do shift; done; exec "$@"')):
+            (self.root / f"bin/{name}").write_text(f"#!/bin/sh\n{text}\n")
+            (self.root / f"bin/{name}").chmod(0o755)
+        sent = self.sent("--on", "node=both", *more, "--", "sh", "-c", 'env; echo "of=$1"', "sh", "two words")
+        command = sent[sent.index("--") + 1:]
+        for there, here in (("/sys/class/drm", "sys"), ("/dev/dri", "dev/dri"), ("/dev/nvidia", "dev/nvidia"),
+                            ("/etc/vulkan/icd.d", "etc"), ("/usr/share/vulkan/icd.d", "usr"),
+                            ("/usr/local/share/vulkan/icd.d", "none"), ("/usr/share/glvnd/egl_vendor.d", "egl"),
+                            ("/etc/glvnd/egl_vendor.d", "none")):
+            self.assertRegex(command[2], f"[ (=]{there}")
+            command[2] = re.sub(f"([ (=]){there}", rf"\1{self.root}/{here}", command[2])
+        ran = subprocess.run(command, capture_output=True, text=True,
+                             env={**self.env, "PATH": f"{self.root}/bin:{self.env['PATH']}"})
+        return ran, dict(line.split("=", 1) for line in ran.stdout.splitlines() if "=" in line)
+
+    MOUNT = 'if [ "$1" = -t ]; then rm "$4"/*; else rm "$3" && ln -s "$2" "$3"; fi'
+
+    def test_no_process_of_a_job_there_can_open_the_barred_card(self):
+        ran, env = self.covered(self.MOUNT, "--gpu", "big")
+        self.assertEqual((ran.returncode, ran.stderr, env["of"]), (0, "", "two words"))
+        dev = self.root / "dev"
+        for node in ("dri/card1", "dri/renderD128", "nvidia0", "nvidiactl"):
+            self.assertTrue((dev / node).samefile("/dev/null"), node)
+        self.assertEqual(list((dev / "nvidia-caps").iterdir()), [])
+        for node in ("dri/card2", "dri/renderD129"):
+            self.assertEqual((dev / node).read_text(), "a card")
+        # Intel's Vulkan driver opens cards that are not Intel's.
+        driver = f"{self.root}/usr/radeon_icd.x86_64.json"
+        self.assertEqual((env["VK_DRIVER_FILES"], env["VK_ICD_FILENAMES"]), (driver, driver))
+        self.assertEqual(env["__EGL_VENDOR_LIBRARY_FILENAMES"], f"{self.root}/egl/50_mesa.json")
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "-1")
+
+    def test_a_job_with_the_machine_to_itself_is_covered_too(self):
+        ran, _ = self.covered(self.MOUNT, "--exclusive")
+        self.assertEqual(ran.returncode, 0)
+        self.assertTrue((self.root / "dev/dri/renderD128").samefile("/dev/null"))
+
+    def test_a_job_runs_nothing_where_the_card_stays_open(self):
+        for mount in ("exit 1", "exit 0"):  # refused, or said to be done
+            with self.subTest(mount):
+                ran, env = self.covered(mount, "--gpu", "big")
+                self.assertEqual((ran.returncode, env), (64, {}))
+                self.assertIn("is not covered", ran.stderr)
+            self.setUp()
+
+    def on_windows(self, command, *hangs, before=(), log="", late="0"):
+        """What a job with a card of a Windows machine does there, which COMMAND is, where Windows' reports and
+        its System log are made up: BEFORE stands there as the job starts, and HANGS are a report each that the
+        command itself has Windows make."""
+        reports = self.root / "WER"
+        for name in ("ReportArchive", "ReportQueue", *(f"ReportQueue/{name}" for name in before)):
+            (reports / name).mkdir(parents=True, exist_ok=True)
+        (self.root / "wevtutil.exe").write_text(f"#!/bin/sh\ncat <<'E'\n{log}\nE\n")
+        (self.root / "wevtutil.exe").chmod(0o755)
+        (self.root / "find").write_text("#!/bin/sh\necho 'FIND: Parameter format not correct' >&2\nexit 2\n")
+        (self.root / "find").chmod(0o755)
+        sent = self.sent("--on", "windows", "--gpu", "uhd", "--", "bash", "-c",
+                         "".join(f'mkdir "$GPU_REPORTS/{name}"; ' for name in hangs) + command, "sh", "two words")
+        self.assertEqual(sent[:6], ["--on", "windows", "--gpu", "uhd", "--env", "JOB_GPU=8086:3e9b@0000:00:02.0"])
+        ran = subprocess.run(sent[sent.index("--") + 1:], capture_output=True, text=True, timeout=60,
+                             env={**self.env, "GPU_REPORTS": str(reports), "GPU_LATE": late})
+        return ran.returncode, ran.stdout
+
+    def test_a_windows_job_with_a_card_ends_once_the_gpu_hung(self):
+        """Runs hung the video engine once a round for half an hour, and their own check for a reset, which knew
+        of event 4101 alone, let them go on (12-28)."""
+        for name, event in (("ReportQueue/Kernel_141_d5a_1", "141"), ("ReportArchive/Kernel_117_9f0_2", "117")):
+            with self.subTest(name):
+                code, said = self.on_windows("echo begun; for i in {1..25}; do sleep 1; done; echo went on", name)
+                self.assertEqual(code, 70, said)
+                self.assertIn(f"THE GPU HUNG: a LiveKernelEvent {event} came", said)
+                self.assertIn("begun", said)
+                self.assertNotIn("went on", said)
+
+    def test_a_windows_job_fails_for_a_hang_told_after_its_end(self):
+        code, said = self.on_windows('(sleep 3; mkdir "$GPU_REPORTS/ReportQueue/Kernel_141_d5a_1") & exit 0', late="20")
+        self.assertEqual(code, 70, said)
+        self.assertIn("LiveKernelEvent 141", said)
+
+    def test_a_windows_job_fails_for_a_reset_in_the_system_log(self):
+        log = "Event[0]:\n  Log Name: System\n  Source: Display\n  Event ID: 4101\n  Level: Warning"
+        code, said = self.on_windows("true", log=log)
+        self.assertEqual(code, 70, said)
+        self.assertIn("event 4101", said)
+
+    def test_a_windows_job_without_a_hang_ends_as_its_command_does(self):
+        # A hang of the job before it is told and is not this one's, nor is a report of something else.
+        code, said = self.on_windows('echo "of=$1"; exit 3', "ReportQueue/Kernel_1cc_21d_1",
+                                     before=["Kernel_141_d5a_1"])
+        self.assertEqual(code, 3, said)
+        self.assertIn("of=two words", said)
+        if hasattr(os.stat(self.root), "st_birthtime"):  # find has no time of a file's making on every Linux
+            self.assertIn("before this job (Kernel_141_d5a_1)", said)
+        self.assertNotIn("THE GPU HUNG", said)
+
+    def test_a_windows_job_is_watched_only_where_it_has_a_card(self):
+        sent = self.sent("--on", "node=win", "--", "true")
+        self.assertEqual(sent[-2:], ["--", "true"])
+        self.assertIn("after --", self.refused("--on", "node=win", "--gpu", "uhd", "recipe"))
+
+
+if __name__ == "__main__":
+    unittest.main()

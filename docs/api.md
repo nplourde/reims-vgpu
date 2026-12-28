@@ -154,7 +154,7 @@ hot-unplug, and their RAM is a shared mapping, which KSM does not merge.
 | inside | may call |
 |---|---|
 | `raise_interrupt` | `rvg_status_message` and the `rvg_graphics_device_*` functions, except the release of its own device |
-| `route_doorbell` | nothing |
+| `route_doorbell`, `guest_sets_clock` | nothing |
 | `cursor_glyph`, `cursor_show`, `cursor_move` | every function: the library never waits for the display thread |
 | a window callback (`pointer`, `key`, `close`, `scroll`, `resume`) | every function; it must not block (section 5) |
 
@@ -242,10 +242,41 @@ puts them on stderr then, so the caller waits for no disk. It takes no handle, s
 process's, and waits for no thread of the library's. QEMU calls it, under the BQL, when its device's
 `x-write-counts` property is set to true over QMP, which `reims-ctl report` does on a running VM
 before it zips QEMU's log, so the zip has the counts as of the report. Each call also writes the
-library's build line, `reims-vgpu: build <commit> on metal2vulkan <commit>`, and, where the call
+library's build line, `reims-vgpu: build <commit> on metal2vulkan <commit>`, the lines of each
+window's late frames ([conventions.md](conventions.md), "The late frames"), and, where the call
 before it was 2 to 60 s earlier, the pacing line of the span between them
 ([conventions.md](conventions.md), "The pacing line"), for which it reads each of the process's
 threads' CPU time; `reims-ctl report` calls it twice, 10 s apart.
+
+### The GPU check
+
+`rvg_check_gpu` tells whether the host's GPU and its driver answer right: some thirty small pieces
+of work whose every answer is known, on the platform a device runs on and the GPU the library picks
+for the process. SPIR-V of our own that loops over a load after its own store, kernels with atomics,
+threadgroup memory, two dispatches in order and a store after branches, a noisy and a flat picture
+in each kind of texture, a photo-sized picture written as a buffer and read as the texture over it,
+and the other way round, draws with depth, blending and a resolve, half-precision arithmetic of the
+kinds an app icon's drawing is made of, H.264 and HEVC streams of ours through the video decoder a
+VM takes, each picture read back in every way a guest reads one, and a surface through the display's
+own draw. It writes the library's build, the GPU and its driver, its memory's heaps and types, then
+a line a check, on stdout:
+
+```
+compute-atomics: right (2 ms)
+texture-bc7: wrong: noise, tiled, copied out: 3 of 16384 words, first at 512: expected 0xff201008, got 0x00000000; right: noise, tiled, in a kernel (11 ms)
+draw-reads-its-target: not run: the pipeline of add_fragment was refused (0 ms)
+```
+
+`texture-over-imported-buffer` only says what it finds, for whoever looks into a wrong
+`texture-over-large-buffer`, and counts neither as right nor as wrong. A check's name is written
+before the check runs, so one that crashes the process or hangs is the last name there. No check
+starts once the ones before it took 20 s, and the first to lose the device ends the run. The
+photo-sized picture's takes 447 MiB of the GPU's memory for its time, and doesn't run where the
+process may hold less than twice that. The checks are in `reims-vgpu`'s `graphics::gpu_check`. A
+host calls it in a process of its own, with a limit on its time: QEMU does for
+`-object reims-gpu-check,id=check`, before it makes a machine, and exits (0 where every check that
+ran was right, else 1). `reims-ctl report` runs the VM's QEMU so and puts what it wrote into the
+zip's gpu-check.txt.
 
 ### The GPU's line
 
@@ -327,8 +358,13 @@ guest's graphics drivers are of another build than the host, so the desktop runs
 - `reims-vgpu: guest bundle used: <why>` where a later boot of the same run found the host's
   bundle after a `guest bundle not used` line: the guest's restart let RgfxGate replace it.
 
-A guest whose kexts and bundle are the host's build gets none of them. reims-ctl reads them from
-QEMU's log, and says what to do in its start's output, its `show` and its pane.
+Two more say whether macOS's clock was set, each time the VM comes back from a suspend or a stop, or
+the host from its sleep ([graphics-kext/design.md](graphics-kext/design.md), "The resume"):
+- `reims-vgpu: guest clock set: <why>` where the guest's graphics driver had macOS's kernel set it;
+- `reims-vgpu: guest clock not set: <why>` where it found no way to, so the clock may be behind.
+
+A guest whose kexts and bundle are the host's build gets none of the first three. reims-ctl reads
+them from QEMU's log, and says what to do in its start's output, its `show` and its pane.
 
 ### The reset's lines
 
@@ -346,7 +382,9 @@ process writes its fatal line in place of the second (section 1, "Deaths").
 
 The Wi-Fi station's guest shares the one connection the host's radio has. The guest is told of it as
 its Wi-Fi comes on and at each change, whoever made it, and a join of the guest's is the host's: the
-host stays on that network after the guest turned its Wi-Fi off or the VM ended.
+host stays on that network after the guest turned its Wi-Fi off or the VM ended. While the host
+has a connection it made itself, a request to join another network fails with
+`RWL_JOIN_FAILED_OTHER`. A request for the current network still succeeds and leaves it with the host.
 
 A join is over for the guest once the network has let the host in, while the host may still wait for
 its own address: the guest has its address from the VM's network at once, and reaches the internet
@@ -452,8 +490,8 @@ Everything a host can set that shapes what the library does, beside the guest's 
   | `REIMS_VGPU_LOG` | the library's log lines to stderr, filtered by a level and `target=level` pairs (core's `logging`); unset, nowhere |
   | `REIMS_VGPU_WINDOW_SCREENS`, `_BORDERLESS` | a window's screen, whose refresh rate is the rate of the mode its display offers, and its style (`reims-vgpu-window`) |
   | `REIMS_VGPU_WINDOW_REFRESH_RATE` | a refresh rate in hertz, above 0 and at most 1000, such as `60` or `59.94`: every window's display offers the guest each of its sizes at that one rate alone, titled or borderless, lowered to its screen's rate where that is lower, with a warning in the log; unset, the screen's rates as above (`reims-vgpu-window`). A headless display stays at 60 Hz |
-  | `REIMS_VGPU_WINDOW_HOST_DRAG_URL`, `_TOKEN` | a Windows window's live host-drag endpoint: the literal loopback URL `http://127.0.0.1:<port>/<path>` where its own OLE drop target reports enter (with the dragged host paths), over, leave and drop as JSON, and the bearer token those reports carry, or none. An answer other than 2xx to an enter refuses the drag, and the host shows that the files cannot drop there. The host is told of a copy as the files drop, without a wait for the launcher; the drop's answer names the effect (`copy`, `move`, `link` or `none`), which goes to the log alone. Any other URL leaves it off; unset, off, and a window takes no files, as on any other host (`reims-vgpu-window`) |
-  | `REIMS_VGPU_WINDOW_DRAG_OUT_DIR` | a hook for launchers on a Windows host: the full path of a directory where a launcher stages files and folders that are being dragged in the guest and writes a request, for the window to hand them to the host's own drag as the guest's reaches an edge of its desktop. A folder goes out whole with its tree, no links, at most 64 top-level items and 4096 entries, 16 GiB together. The format is `crates/reims-vgpu-window/src/drag_out.rs`'s. Nothing in this repository writes requests, QEMU and reims-ctl included, so without a launcher that does the variable does nothing. Whatever can write to the directory can have its files dragged out; every regular file is marked as from the internet. A target may still read them after `dropped`, so a launcher keeps them a while. Unset, or on another host, off (`reims-vgpu-window`) |
+  | `REIMS_VGPU_WINDOW_HOST_DRAG_URL`, `_TOKEN` | the live host-drag endpoint of a window on a Windows host, an X server or a Wayland compositor: the literal loopback URL `http://127.0.0.1:<port>/<path>` where its own drop target, OLE's, XDND's or `wl_data_device`'s, reports enter (with the dragged host paths), over, leave and drop as JSON, and the bearer token those reports carry, or none. An answer other than 2xx to an enter refuses the drag, and the host shows that the files cannot drop there. The host is told of a copy as the files drop, without a wait for the launcher; the drop's answer names the effect (`copy`, `move`, `link` or `none`), which goes to the log alone. On an X server the window speaks XDND 5, and with sources of version 3 up, and asks for `text/uri-list` as the drag comes over it: the local, absolute `file://` paths alone, and a drag of none or of more than 64 is refused. On Wayland the window accepts `text/uri-list` and copy actions on its own `wl_data_device` and reads it at enter over a pipe while the drag is held: the local, absolute `file://` paths alone, and a drag of none or of more than 64 is refused. Where the compositor gives a drag to the client's first data device alone, which is SDL's (KWin before Plasma 6.7), the endpoint hears of it only as it drops, an enter and the drop at once. Any other URL leaves it off; unset, off, and a window takes no files, as on macOS (`reims-vgpu-window`) |
+  | `REIMS_VGPU_WINDOW_DRAG_OUT_DIR` | a hook for launchers on a Windows host, an X server or a Wayland compositor: the full path of a directory where a launcher stages files and folders that are being dragged in the guest and writes a request, for the window to hand them to the host's own drag as the guest's reaches an edge of its desktop. The drag is a copy, on Windows OLE's (`CF_HDROP`), on an X server XDND's (`text/uri-list`) and on Wayland a `wl_data_source` (`text/uri-list`) started from the window's surface with the left pointer press serial, its events arriving over later UI passes. A folder goes out whole with its tree, no links, at most 64 top-level items and 4096 entries, 16 GiB together. The format is `crates/reims-vgpu-window/src/drag_out.rs`'s. Nothing in this repository writes requests, QEMU and reims-ctl included, so without a launcher that does the variable does nothing. Whatever can write to the directory can have its files dragged out; on Windows every regular file is marked as from the internet. A target may still read them after `dropped`, so a launcher keeps them a while. Unset, or on macOS, off; on a compositor with no `wl_data_device_manager` of version 3 a request is answered `cancelled` (`reims-vgpu-window`) |
   | `REIMS_VGPU_BLUETOOTH_SETS` | read as each Bluetooth device is made: `1` says that its guest uses LE Extended Advertising's advertising sets (`reims-vgpu-wireless`'s `sharing`): the sharing service tells such a guest alone that the host's adapter has them. reims-ctl sets it where it gave the guest's macOS the boot argument that has it use them, and only there: with one and not the other macOS neither advertises nor scans over LE, or does as without both |
   | `MESA_VK_DEVICE_SELECT`, `DRI_PRIME`, `VK_LOADER_DEVICE_SELECT` | the Vulkan platform: which of the host's GPUs the library opens: the one the first variable to name a usable GPU names, by its IDs or its PCI address (the Vulkan crate's `device_choice`, which says what it opens where none names one). Mesa's device-select layer and the Vulkan loader read them too |
   | `REIMS_VGPU_TRACE` | the Vulkan platform, a diagnostic for profiling: a timeline of the device's work, a line per event, written to the file it names (core's `trace`) |

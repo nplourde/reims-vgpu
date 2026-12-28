@@ -24,9 +24,9 @@
 //! the suffix [`RENAMED`] (`SDL_Init.rvg`), in each object that defines or uses it, and its
 //! `__imp_` name with it: no name of the host's own (a C name, or another Rust library's) is one
 //! of them, while each of the archive's references binds where it bound before. Of the archive's
-//! 2561 members, 729 are objects (67176 globals, 3203 of them SDL's); the other 1832 are
-//! rustc's raw-dylib imports, short import members named after their DLL, which stay as they
-//! were. `dist` checks that the objects define no other global but the C API's functions.
+//! 7536 members, 767 are objects; the other 6769 are rustc's raw-dylib imports, short import
+//! members named after their DLL, which stay as they were: one for each function the crates of
+//! Windows' bindings declare, of which a host's link takes those the objects call. `dist` checks that the objects define no other global but the C API's functions.
 
 use std::path::{Path, PathBuf};
 
@@ -60,10 +60,30 @@ pub fn build_dir(target_dir: &Path) -> PathBuf {
     target_dir.join(TARGET)
 }
 
+/// What the archive's objects are named to end in.
+const OBJECT_ENDINGS: [&str; 2] = ["o", "obj"];
+
+/// What the images that Windows' bindings import from are named to end in: `kernel32.dll`, and
+/// `winspool.drv`, `ntoskrnl.exe` and `clfs.sys`, DLLs by other endings.
+const IMAGE_ENDINGS: [&str; 7] = ["dll", "drv", "exe", "sys", "cpl", "ocx", "ax"];
+
 /// Whether an archive's member is one of rustc's raw-dylib import members, which it names after
-/// their DLL.
-fn is_import(member: &str) -> bool {
-    member.to_ascii_lowercase().ends_with(".dll")
+/// their DLL, and not an object. A member that is neither by its name is an error that names it:
+/// an import taken for an object fails `llvm-objcopy`, which says no name, and an object taken for
+/// an import would keep its globals' names unseen.
+fn is_import(member: &str) -> Res<bool> {
+    let ending = member.rsplit_once('.').map_or("", |(_, ending)| ending);
+    let one_of = |endings: &[&str]| endings.iter().any(|of| ending.eq_ignore_ascii_case(of));
+    if one_of(&OBJECT_ENDINGS) {
+        Ok(false)
+    } else if one_of(&IMAGE_ENDINGS) {
+        Ok(true)
+    } else {
+        Err(format!(
+            "the archive's member {member} is by its name neither an object nor an import of a \
+             DLL's: xtask/src/dist/windows.rs has the endings of each"
+        ))
+    }
 }
 
 /// Writes `archive`, the archive installed, from `built`, Cargo's, in `work` (module doc): its
@@ -80,7 +100,14 @@ pub fn localize(
     archive: &Path,
 ) -> Res<()> {
     let members = tools.output(AR, &strs_with(&["t"], built))?;
-    let (imports, objects): (Vec<&str>, Vec<&str>) = members.lines().partition(|m| is_import(m));
+    let (mut imports, mut objects) = (Vec::new(), Vec::new());
+    for member in members.lines() {
+        if is_import(member)? {
+            imports.push(member);
+        } else {
+            objects.push(member);
+        }
+    }
 
     let built_objects = work.join("objects.a");
     copy(built, &built_objects)?;
@@ -103,10 +130,12 @@ pub fn localize(
     tools.run(AR, &pack)?;
     install(&packed, archive, 0o644)?;
     let listing = tools.output(NM, &nm_args(archive))?;
-    let globals = member_globals(&listing)
-        .into_iter()
-        .filter(|(member, name)| !is_import(member) && !name.ends_with(RENAMED))
-        .map(|(_, name)| name);
+    let mut globals = Vec::new();
+    for (member, name) in member_globals(&listing) {
+        if !is_import(&member)? && !name.ends_with(RENAMED) {
+            globals.push(name);
+        }
+    }
     check_globals(archive, globals)
 }
 
@@ -169,7 +198,7 @@ fn member_globals(nm: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 pub mod tests {
     use super::super::archive::with_json_messages;
-    use super::super::testing::{Log, built, put};
+    use super::super::testing::{Log, built, put, tmp};
     use super::super::{dist, library_args, parse_args};
     use super::*;
 
@@ -187,6 +216,52 @@ pub mod tests {
 
     fn options(args: &[&str], target: &Path) -> Options {
         parse_args(&strs(args), target).unwrap()
+    }
+
+    /// The archive a build of the library's tests left, the newest: the tests link the crate's
+    /// dynamic library, and Cargo builds each of the crate's types with it. In each of Cargo's
+    /// layouts of its build directory (`crates/reims-vgpu-c/tests/support/cdylib.rs`).
+    fn tests_archive(target: &Path) -> Option<PathBuf> {
+        let debug = build_dir(target).join("debug");
+        let units = std::fs::read_dir(debug.join("build").join("reims-vgpu-c"));
+        (units.into_iter().flatten().flatten())
+            .map(|unit| unit.path().join("out"))
+            .chain([debug.join("deps")])
+            .map(|dir| dir.join("libreims_vgpu_c.a"))
+            .filter_map(|archive| Some((archive.metadata().ok()?.modified().ok()?, archive)))
+            .max()
+            .map(|(_, archive)| archive)
+    }
+
+    /// What a dist does with the library's archive, by the real tools and on the real archive, and
+    /// a host's link with it: the archive the library's tests were built with goes through
+    /// [`localize`], and the C harness, which calls every function of the C API, links with it as
+    /// QEMU does. A crate of Windows' bindings that brings imports [`is_import`] does not know
+    /// fails here, before a dist does. Ignored, as it needs that build; the CI's Windows job runs
+    /// it after the library's tests.
+    #[test]
+    #[ignore = "needs the build of the library's tests, and MSYS2 CLANG64's tools"]
+    fn the_tests_archive_is_one_a_host_links() {
+        let mut tools = crate::tools::System;
+        let target = crate::tools::target_dir(&mut tools).unwrap();
+        let built = tests_archive(&target).expect("build the library's tests first");
+        // Not in the target directory: a CI's cache keeps that, and these are gigabytes.
+        let work = tmp("tests-archive");
+        let archive = work.join("lib").join(format!("lib{LIB}.a"));
+        std::fs::create_dir_all(work.join("lib")).unwrap();
+        let localized = localize(&mut tools, &options(&[], &target), &built, &work, &archive);
+        let linked = localized.and_then(|()| {
+            let api = crate::util::repo_root().join("crates/reims-vgpu-c");
+            let mut args = strs_with(&["-std=c11", "-I"], &api.join("include"));
+            args.extend(strs_with(&["-o"], &work.join("harness.exe")));
+            args.push(api.join("tests/c/harness.c").to_string_lossy().into_owned());
+            args.push(archive.to_string_lossy().into_owned());
+            // The libraries of a build of 2026-11-15: a crate that needs another adds it here.
+            args.extend(super::super::archive::native_static_libs(CARGO)?);
+            tools.run("clang", &args)
+        });
+        std::fs::remove_dir_all(&work).unwrap();
+        linked.unwrap();
     }
 
     /// The JSON build is the same build, so Cargo finds it fresh
@@ -350,7 +425,7 @@ pub mod tests {
         );
         assert!(
             calls[9].ends_with(
-                " build --profile release -p reims-vgpu-c -p reims-vgpu-vulkan \
+                " build --profile release -p reims-vgpu-c -p reims-vgpu \
                  --bin reims-vgpu-compile --target x86_64-pc-windows-gnullvm"
             ),
             "{}",
@@ -392,13 +467,26 @@ pub mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Import members are the DLL-named ones, in any case
+    /// Red where a DLL by an ending other than `.dll` is taken for an object: `ntoskrnl.exe` and
+    /// `clfs.sys` came with a binding of the kernel's functions, and failed the dist
     #[test]
     fn is_import_takes_dll_names() {
-        assert!(is_import("bcryptprimitives.dll"));
-        assert!(is_import("KERNEL32.DLL"));
-        assert!(!is_import("std-0a.std.0b-cgu.0.rcgu.o"));
-        assert!(!is_import("dll.o"));
+        for import in [
+            "bcryptprimitives.dll",
+            "KERNEL32.DLL",
+            "winspool.drv",
+            "ntoskrnl.exe",
+            "clfs.sys",
+        ] {
+            assert_eq!(is_import(import), Ok(true), "{import}");
+        }
+        for object in ["std-0a.std.0b-cgu.0.rcgu.o", "SDL.c.obj", "dll.o"] {
+            assert_eq!(is_import(object), Ok(false), "{object}");
+        }
+        for neither in ["lib.rmeta", "dll"] {
+            let e = is_import(neither).unwrap_err();
+            assert!(e.contains(&format!("member {neither} is")), "{e}");
+        }
     }
 
     /// Each global but the C API's is renamed once, with its `__imp_` name, in name order

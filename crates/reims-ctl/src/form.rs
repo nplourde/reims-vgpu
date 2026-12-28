@@ -10,6 +10,7 @@
 //! form shows its step and takes only Esc, which closes it.
 
 use crate::cells;
+use crate::create::{CpuLayout, NAME_PLACEHOLDER};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -38,20 +39,42 @@ pub struct Field {
     pub key: &'static str,
     pub label: String,
     pub help: String,
+    /// What the window says of it behind a "?", where that is not the help ([`Field::tip`]).
+    pub tip: Option<String>,
+    /// What bounds its number, as "up to 16", or what it counts.
+    pub unit: String,
     pub value: Value,
     pub show_if: Option<(&'static str, Vec<&'static str>)>,
+    /// The choice, and its option, that hide the field.
+    pub hide_if: Option<(&'static str, &'static str)>,
     /// The number past which a text field says more, and what ([`Field::note`]).
     pub over: Option<(u32, String)>,
     /// What the field names anew, where it does, and the names that can't have ([`Form::wrong`]).
     pub names: Option<(Names, Vec<Taken>)>,
-    /// What to say while it is empty, where it has to be filled in.
-    pub needed: Option<String>,
+    /// What becomes of it left empty, where its form says so.
+    pub empty: Option<Empty>,
     /// The options of a choice that are listed and can't be had here, or "yes" of a toggle's, each
     /// with why.
     pub refused: Vec<(String, String)>,
     /// Why it can't be changed now.
     pub fixed: Option<String>,
 }
+
+/// What becomes of a text field that is left empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Empty {
+    /// The form is refused.
+    Required,
+    /// It is taken, and this is what the field stands for then, in a few words. In it,
+    /// [`NAME_PLACEHOLDER`] is the name that the VM gets.
+    Optional(String),
+}
+
+/// What a field that is empty and has to be filled in says.
+pub const REQUIRED: &str = "Required";
+
+/// What one that can stay empty says before what it stands for.
+pub const OPTIONAL: &str = "Optional: ";
 
 /// What a name is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +90,15 @@ pub struct Taken {
     pub why: String,
     /// Only the folder that a VM of it gets is taken: one put elsewhere can have the name.
     pub folder: bool,
+}
+
+/// `base`, or the first of `base-2`, `base-3`… that is not `taken`.
+pub fn free(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    let named = |i: u32| match i {
+        1 => base.to_string(),
+        _ => format!("{base}-{i}"),
+    };
+    (1..).map(named).find(|n| !taken(n)).unwrap_or_default()
 }
 
 impl Taken {
@@ -99,6 +131,8 @@ impl Field {
             key,
             label: label.into(),
             help: help.into(),
+            tip: None,
+            unit: String::new(),
             value: Value::Text {
                 text: value.into(),
                 cursor: value.chars().count(),
@@ -106,9 +140,10 @@ impl Field {
                 path: false,
             },
             show_if: None,
+            hide_if: None,
             over: None,
             names: None,
-            needed: None,
+            empty: None,
             refused: Vec::new(),
             fixed: None,
         }
@@ -137,11 +172,14 @@ impl Field {
             key,
             label: label.into(),
             help: help.into(),
+            tip: None,
+            unit: String::new(),
             value: Value::Choice { options, index },
             show_if: None,
+            hide_if: None,
             over: None,
             names: None,
-            needed: None,
+            empty: None,
             refused: Vec::new(),
             fixed: None,
         }
@@ -152,11 +190,14 @@ impl Field {
             key,
             label: label.into(),
             help: help.into(),
+            tip: None,
+            unit: String::new(),
             value: Value::Toggle(on),
             show_if: None,
+            hide_if: None,
             over: None,
             names: None,
-            needed: None,
+            empty: None,
             refused: Vec::new(),
             fixed: None,
         }
@@ -167,6 +208,25 @@ impl Field {
             *placeholder = p.into();
         }
         self
+    }
+
+    /// Has the window say `tip` of it, in fewer words than the help; nothing, where that is empty.
+    pub fn tip(mut self, tip: &str) -> Field {
+        self.tip = Some(tip.into());
+        self
+    }
+
+    /// Has the field name what its number is of.
+    pub fn unit(mut self, unit: &str) -> Field {
+        self.unit = unit.into();
+        self
+    }
+
+    /// What the window says of it behind a "?": its own words for that, or the help's first
+    /// sentences; None where the label says it all.
+    pub fn told(&self) -> Option<&str> {
+        let said = (self.tip.as_deref()).unwrap_or_else(|| crate::words::first(&self.help));
+        (!said.is_empty()).then_some(said)
     }
 
     /// Has the field say what `over` holds while its number is above the one there.
@@ -181,9 +241,15 @@ impl Field {
         self
     }
 
-    /// Has the field say `why` while it is empty, and its form wait until it is filled in.
-    pub fn needed(mut self, why: &str) -> Field {
-        self.needed = Some(why.into());
+    /// Has the field say that it is required while it is empty, and its form wait until it is not.
+    pub fn required(mut self) -> Field {
+        self.empty = Some(Empty::Required);
+        self
+    }
+
+    /// Has the field say while it is empty that it can stay so, and that it stands for `what` then.
+    pub fn optional(mut self, what: &str) -> Field {
+        self.empty = Some(Empty::Optional(what.into()));
         self
     }
 
@@ -219,6 +285,12 @@ impl Field {
     /// without a field `key`.
     pub fn show_if(mut self, key: &'static str, values: &[&'static str]) -> Field {
         self.show_if = Some((key, values.to_vec()));
+        self
+    }
+
+    /// Hides the field while the choice `key` has `value`.
+    pub fn hide_if(mut self, key: &'static str, value: &'static str) -> Field {
+        self.hide_if = Some((key, value));
         self
     }
 }
@@ -267,6 +339,9 @@ impl Form {
     }
 
     fn shown(&self, i: usize) -> bool {
+        if (self.fields[i].hide_if).is_some_and(|(key, value)| self.choice(key) == value) {
+            return false;
+        }
         match &self.fields[i].show_if {
             None => true,
             Some((key, values)) => {
@@ -338,12 +413,87 @@ impl Form {
             return f.refusal(&self.choice(key)).map(String::from);
         }
         let text = self.text(key);
-        if let Some(why) = f.needed.as_ref().filter(|_| text.is_empty()) {
-            return Some(why.clone());
-        }
-        match &f.names {
+        let why = match &f.names {
             Some((of, taken)) => self.wrong_name(&text, *of, taken),
             None => self.wrong_text(key, &text),
+        };
+        why.or_else(|| self.is_missing(f).then(|| format!("{REQUIRED}.")))
+    }
+
+    /// Whether `f` shows, is empty and has to be filled in.
+    pub fn is_missing(&self, f: &Field) -> bool {
+        f.empty == Some(Empty::Required) && self.is_shown(f.key) && self.text(f.key).is_empty()
+    }
+
+    /// What to say below the field `key` of what is wrong in it: nothing of one that is missing,
+    /// which says so itself, but where there is more to say than that.
+    pub fn said_of(&self, key: &str) -> Option<String> {
+        (self.wrong(key)).filter(|why| why.trim_end_matches('.') != REQUIRED)
+    }
+
+    /// The first field that is missing, by its label; None where none is.
+    pub fn lacks(&self) -> Option<String> {
+        let first = self.fields.iter().find(|f| self.is_missing(f))?;
+        Some(format!("{REQUIRED}: {}", first.label))
+    }
+
+    /// Goes to the first field that is missing, and says which it is.
+    pub fn go_to_missing(&mut self) -> Option<String> {
+        let at = (0..self.fields.len()).find(|&i| self.is_missing(&self.fields[i]))?;
+        self.focus = at;
+        self.lacks()
+    }
+
+    /// What the field `f` stands for while it is empty; None where its form does not say.
+    pub fn stands_for(&self, f: &Field) -> Option<String> {
+        let Some(Empty::Optional(what)) = &f.empty else {
+            return None;
+        };
+        let typed = self.text("name");
+        let name = match typed.is_empty() || self.wrong("name").is_some() {
+            true => self.name_if_empty(),
+            false => typed,
+        };
+        Some(what.replace(NAME_PLACEHOLDER, &name))
+    }
+
+    /// The layout that a VM's cores and their threads are filled in with, one thread each where the
+    /// form does not ask for them; None where the cores are none, or more than a VM can have.
+    pub fn layout(&self) -> Option<CpuLayout> {
+        let layout = CpuLayout {
+            cores: self.text("cores").parse().ok()?,
+            threads: self.choice("threads_per_core").parse().unwrap_or(1),
+        };
+        let cpus = layout.cores.checked_mul(layout.threads)?;
+        (1..=256).contains(&cpus).then_some(layout)
+    }
+
+    /// What stands beside the field `f`: what bounds or counts its number, and of a core's threads
+    /// the CPUs that macOS then has.
+    pub fn unit_of(&self, f: &Field) -> String {
+        match (f.key, self.layout()) {
+            ("threads_per_core", Some(layout)) => crate::create::cpus_said(layout),
+            _ => f.unit.clone(),
+        }
+    }
+
+    /// What to say of what is filled in there, which is taken all the same.
+    pub fn note_of(&self, f: &Field) -> Option<String> {
+        match (f.key, self.layout()) {
+            ("threads_per_core", Some(layout)) => crate::create::cpus_short(layout),
+            _ => f.note().map(String::from),
+        }
+    }
+
+    /// What the text field `f` shows while it is empty.
+    pub fn while_empty(&self, f: &Field) -> String {
+        match (&f.empty, &f.value) {
+            (Some(Empty::Required), _) => REQUIRED.into(),
+            (Some(Empty::Optional(_)), _) => {
+                format!("{OPTIONAL}{}", self.stands_for(f).unwrap_or_default())
+            }
+            (None, Value::Text { placeholder, .. }) => placeholder.clone(),
+            _ => String::new(),
         }
     }
 
@@ -353,7 +503,7 @@ impl Form {
         }
         match of {
             Names::Vm if crate::vm::check_name(name).is_err() => {
-                return Some(format!("A name is {}.", crate::vm::NAME_IS));
+                return Some(self.wrong_in(name));
             }
             Names::Snapshot if crate::snapshot::check_name(name).is_err() => {
                 return Some("A name is 1 to 64 letters.".into());
@@ -363,7 +513,64 @@ impl Form {
         let elsewhere = !self.text("dir").is_empty();
         (taken.iter())
             .find(|t| t.is(name) && !(t.folder && elsewhere))
-            .map(|t| t.why.clone())
+            .map(|t| match of {
+                Names::Vm => {
+                    // After tahoe and tahoe-2 comes tahoe-3.
+                    let first = (name.rsplit_once('-'))
+                        .filter(|(_, n)| n.parse::<u32>().is_ok())
+                        .map(|(first, _)| first)
+                        .filter(|first| taken.iter().any(|t| t.is(first)));
+                    let free = self.free_name(first.unwrap_or(name));
+                    format!("{} Try {free}.", t.why)
+                }
+                Names::Snapshot => t.why.clone(),
+            })
+    }
+
+    /// What is wrong in `name`, which no VM can have, and one like it that this one can.
+    fn wrong_in(&self, name: &str) -> String {
+        let odd = |c: &char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        let why = match name.chars().find(odd) {
+            Some(c) if c.is_whitespace() => "No spaces.".to_string(),
+            Some(c) => format!("No {c}."),
+            None if name.len() > 64 => "No more than 64 characters.".into(),
+            None => format!("Not with {} at its start.", &name[..1]),
+        };
+        let mut like = String::new();
+        for c in name.chars().map(|c| if odd(&c) { '-' } else { c }) {
+            if c != '-' || !like.ends_with('-') {
+                like.push(c);
+            }
+        }
+        like.truncate(60);
+        let like = like.trim_start_matches(['-', '.']).trim_end_matches('-');
+        match like {
+            "" => why,
+            _ => format!("{why} Try {}.", self.free_name(like)),
+        }
+    }
+
+    /// The name that a new VM gets where none is filled in: its macOS's, where that is chosen here.
+    pub fn name_if_empty(&self) -> String {
+        self.free_name(&self.base_name())
+    }
+
+    /// [`Form::name_if_empty`], where no VM has it.
+    pub fn base_name(&self) -> String {
+        let of = match self.is_shown("macos") {
+            true => self.choice("macos"),
+            false => String::new(),
+        };
+        if of.is_empty() { "macos".into() } else { of }
+    }
+
+    /// `base`, or `base-2`, `base-3`… where the form knows that this is taken.
+    fn free_name(&self, base: &str) -> String {
+        let taken = (self.field("name")).and_then(|f| f.names.as_ref());
+        let elsewhere = !self.text("dir").is_empty();
+        free(base, |n| {
+            taken.is_some_and(|(_, t)| t.iter().any(|t| t.is(n) && !(t.folder && elsewhere)))
+        })
     }
 
     /// [`Form::wrong`] of a field that takes a number, a size or a list.
@@ -372,13 +579,23 @@ impl Form {
         let said = |r: anyhow::Result<()>| r.err().map(|e| sentence(&format!("{e:#}")));
         let unless = |right: bool, why: &str| (!right).then(|| why.to_string());
         match key {
-            "cpus" => {
-                let right = text.parse().is_ok_and(|n: u32| (1..=256).contains(&n));
-                unless(right, "Give a number of cores, from 1 to 256.")
+            "cores" => {
+                let most = match self.choice("threads_per_core").as_str() {
+                    "2" => 128,
+                    _ => 256,
+                };
+                let right = text.parse().is_ok_and(|n: u32| (1..=most).contains(&n));
+                unless(right, &format!("Give a number of cores, from 1 to {most}."))
             }
             "memory" => {
-                let right = vm::parse_size_mib(text).is_ok_and(|m| m >= vm::LEAST_MEMORY_MIB);
-                unless(right, "Give a size, such as 8 GB, and no less than 2 GB.")
+                let least = match self.has_installer() {
+                    true => vm::INSTALLER_LEAST_MEMORY_MIB,
+                    false => vm::LEAST_MEMORY_MIB,
+                };
+                let right = vm::parse_size_mib(text).is_ok_and(|m| m >= least);
+                let least = vm::format_mib(least);
+                let why = format!("Give a size, such as 8 GB, and no less than {least}.");
+                unless(right, &why)
             }
             "disk_size" => unless(
                 vm::parse_size_mib(text).is_ok(),
@@ -411,6 +628,16 @@ impl Form {
                 unless(right, &why)
             }
             _ => None,
+        }
+    }
+
+    /// Whether the VM of this form boots a macOS installer: one a new VM downloads or is given, or
+    /// one attached to a VM there is.
+    fn has_installer(&self) -> bool {
+        match self.choice("source").as_str() {
+            "download" => true,
+            "" | "installer" => !self.text("installer").is_empty(),
+            _ => false,
         }
     }
 
@@ -491,6 +718,7 @@ impl Form {
             }
             if let Some(own) = self.fields.iter_mut().find(|o| o.key == f.key) {
                 own.help.clone_from(&f.help);
+                own.tip.clone_from(&f.tip);
                 own.names.clone_from(&f.names);
                 own.refused.clone_from(&f.refused);
                 own.fixed.clone_from(&f.fixed);
@@ -595,7 +823,8 @@ impl Form {
                         text.replace_range(cut..b, "");
                         *cursor = text[..cut].chars().count();
                     }
-                    KeyCode::Char(c) if !ctrl => {
+                    // Windows reports AltGr, which types `\` and `@` on many layouts, as both.
+                    KeyCode::Char(c) if !ctrl || k.modifiers.contains(KeyModifiers::ALT) => {
                         let b = byte(text, *cursor);
                         text.insert(b, c);
                         *cursor += 1;
@@ -639,14 +868,14 @@ impl Form {
         let visible = self.visible();
         let width = area.width.saturating_sub(4).clamp(area.width.min(40), 110);
         let focused = &self.fields[self.focus];
-        let help = &match focused.note() {
+        let help = &match self.note_of(focused) {
             Some(note) => format!("{} {note}", focused.help),
             None => focused.help.clone(),
         };
         let help_lines = wrap_count(help, width.saturating_sub(4)) as u16;
         // The running work's step, the error, what Tab found, or what is wrong in the field, above
         // the help, and a blank line.
-        let wrong = self.wrong(focused.key);
+        let wrong = self.said_of(focused.key);
         let red = Style::new().fg(Color::Red).bold();
         let note = match (&self.busy, &self.error, &self.hint) {
             (Some((_, step)), ..) => Some((step, Style::new().fg(Color::Yellow))),
@@ -719,12 +948,7 @@ impl Form {
                 height: 1,
             };
             match &fld.value {
-                Value::Text {
-                    text,
-                    cursor,
-                    placeholder,
-                    ..
-                } => {
+                Value::Text { text, cursor, .. } => {
                     let w = vw.saturating_sub(1) as usize;
                     let at = text
                         .char_indices()
@@ -736,10 +960,11 @@ impl Form {
                         .unwrap_or(at);
                     let shown = cells::start(&text[from..], w).to_string();
                     let line = if text.is_empty() {
-                        Line::from(Span::styled(
-                            placeholder.clone(),
-                            Style::new().dim().italic(),
-                        ))
+                        let how = match self.is_missing(fld) {
+                            true => Style::new(),
+                            false => Style::new().dim().italic(),
+                        };
+                        Line::from(Span::styled(self.while_empty(fld), how))
                     } else {
                         Line::from(shown)
                     };
@@ -769,7 +994,15 @@ impl Form {
                     } else {
                         Style::new()
                     };
-                    f.render_widget(Paragraph::new(text).style(style), value_area);
+                    let unit = match self.unit_of(fld) {
+                        unit if unit.is_empty() => unit,
+                        unit => format!("  {unit}"),
+                    };
+                    let line = Line::from(vec![
+                        Span::styled(text, style),
+                        Span::styled(unit, Style::new().dim()),
+                    ]);
+                    f.render_widget(Paragraph::new(line), value_area);
                 }
                 Value::Toggle(b) => {
                     let text = if *b { "[x] yes" } else { "[ ] no" };
@@ -1130,7 +1363,7 @@ mod tests {
             why.is_some()
         };
         for (key, right, not) in [
-            ("cpus", ["1", "256"], ["", "0"]),
+            ("cores", ["1", "256"], ["", "0"]),
             ("memory", ["2 GB", "8G"], ["1G", "much"]),
             ("disk_size", ["64 GB", "1.5T"], ["", "0"]),
             (
@@ -1155,6 +1388,26 @@ mod tests {
             }
         }
 
+        let from = opts(&[("download", ""), ("installer", ""), ("disk", "")]);
+        let mut f = Form::new(
+            "t",
+            "create",
+            vec![
+                Field::choice("source", "", from, "disk", ""),
+                Field::path("installer", "", "/i.img", "").show_if("source", &["installer"]),
+                Field::text("memory", "", "2560M", ""),
+            ],
+        );
+        assert_eq!(f.wrong("memory"), None);
+        for source in ["download", "installer"] {
+            f.choose("source", source);
+            assert_eq!(
+                f.wrong("memory").as_deref(),
+                Some("Give a size, such as 8 GB, and no less than 3 GB."),
+                "{source}"
+            );
+        }
+
         let kinds = opts(&[("new", "New"), ("old", "Old"), ("none", "None")]);
         let mut f = Form::new(
             "t",
@@ -1163,15 +1416,73 @@ mod tests {
                 Field::choice("kind", "Disk", kinds, "old", "")
                     .refused(vec![("new".into(), "There is no room.".into())]),
                 Field::path("path", "Path", "", "")
-                    .needed("Choose it first.")
+                    .required()
                     .show_if("kind", &["old"]),
             ],
         );
-        assert_eq!(f.wrong("path").as_deref(), Some("Choose it first."));
+        assert_eq!(f.wrong("path").as_deref(), Some("Required."));
+        assert_eq!(f.said_of("path"), None);
+        assert_eq!(f.lacks().as_deref(), Some("Required: Path"));
         f.choose("kind", "none");
         assert!(!f.any_wrong());
         f.choose("kind", "new");
         assert_eq!(f.wrong("kind").as_deref(), Some("There is no room."));
+    }
+
+    /// An empty field says that it is required, or that it can stay empty and what it stands for
+    /// then, by the name that the VM gets, in the window's words and here.
+    #[test]
+    fn an_empty_field_says_what_becomes_of_it() {
+        let taken = Taken {
+            name: "macos".into(),
+            why: "There is one.".into(),
+            folder: false,
+        };
+        let mut f = Form::new(
+            "t",
+            "create",
+            vec![
+                Field::text("name", "Name", "", "")
+                    .names(Names::Vm, vec![taken])
+                    .optional("named <name>"),
+                Field::path("dir", "Directory", "", "").optional("/vms/<name>"),
+                Field::path("disk_path", "Disk image", "", "").required(),
+                Field::text("cores", "CPU cores", "4", "").required(),
+            ],
+        );
+        let shown = |f: &Form| {
+            let backend = ratatui::backend::TestBackend::new(70, 14);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|t| f.render(t, t.area())).unwrap();
+            terminal.backend().to_string()
+        };
+        let has = |f: &Form, all: &[&str]| {
+            let shown = shown(f);
+            all.iter()
+                .for_each(|s| assert!(shown.contains(s), "{s}: {shown}"));
+        };
+        has(
+            &f,
+            &[
+                "Optional: named macos-2",
+                "Optional: /vms/macos-2",
+                "Required",
+            ],
+        );
+        f.set_text("name", "work");
+        has(&f, &["Optional: /vms/work"]);
+        assert_eq!(f.go_to_missing().as_deref(), Some("Required: Disk image"));
+        assert_eq!(f.focused_key(), "disk_path");
+        // The field says it, and nothing below says it again.
+        assert_eq!(shown(&f).matches("Required").count(), 1);
+        f.set_text("disk_path", "/mac.qcow2");
+        assert_eq!(f.go_to_missing(), None);
+        assert!(!shown(&f).contains("Required"));
+        // Of a number there is more to say than that it is missing.
+        f.set_text("cores", "");
+        assert_eq!(f.lacks().as_deref(), Some("Required: CPU cores"));
+        assert_eq!(f.said_of("cores"), f.wrong("cores"));
+        assert!(f.said_of("cores").unwrap().contains("from 1 to 256"));
     }
 
     /// A field that can't be changed now takes no key but those that move on, and says why.
@@ -1262,8 +1573,9 @@ mod tests {
         assert_eq!(text("'/nowhere/a b'"), "'/nowhere/a b'");
         #[cfg(unix)]
         {
-            assert_eq!(text(&format!("'{file}'")), file);
-            assert_eq!(text(&file.replace(' ', "\\ ")), file);
+            assert_eq!(text(&crate::testenv::sh(&d.join("a b.img"))), file);
+            let escaped = file.replace('\'', "\\'").replace(' ', "\\ ");
+            assert_eq!(text(&escaped), file);
             std::fs::write(d.join("'c'"), b"").unwrap();
             let quoted = d.join("'c'").display().to_string();
             assert_eq!(text(&quoted), quoted);
@@ -1285,6 +1597,24 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(at.x - 2, at.y)].symbol(), "末");
         assert_eq!(buffer[(at.x, at.y)].symbol(), " ");
+    }
+
+    /// Windows reports AltGr as Control and Alt held: the character it makes is typed, and
+    /// Control alone types none.
+    #[test]
+    fn a_field_takes_the_characters_of_altgr() {
+        let mut form = Form::new("t", "save", vec![Field::path("iso", "Image", "", "")]);
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for (c, held) in [
+            ('C', KeyModifiers::SHIFT),
+            (':', KeyModifiers::SHIFT),
+            ('\\', altgr),
+            ('x', KeyModifiers::CONTROL),
+            ('@', altgr),
+        ] {
+            form.handle_key(KeyEvent::new(KeyCode::Char(c), held));
+        }
+        assert_eq!(form.text("iso"), r"C:\@");
     }
 
     #[test]

@@ -39,6 +39,13 @@ pub(super) fn eventually(mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// Whether a crossing's hold kept back a position that `went_on` or not, over a display told of
+/// after `before`: the hold is [`CROSSING_HOLD_NS`] from there, and where the host took that long
+/// over the check, either is right.
+fn held(before: u64, went_on: bool) -> bool {
+    !went_on || now_ns() - before >= CROSSING_HOLD_NS
+}
+
 /// A refresh rate at which the refresh thread never runs during a test: a period of 1000 s. The
 /// tests run each refresh themselves ([`Shared::refresh`]). A refresh thread reads its screen's
 /// mode for its next refresh's time and sleeps to it, so a rig hands its device over only once
@@ -161,6 +168,8 @@ struct TestHost {
     refreshes: Arc<AtomicU32>,
     seen: Arc<Mutex<Vec<Seen>>>,
     degraded: Arc<Mutex<Vec<RingDegradation>>>,
+    /// The types of the commands whose answers the device told as late.
+    late: Arc<Mutex<Vec<u32>>>,
     by_display: ByDisplay,
     scanout_log: Arc<Mutex<ScanoutLog>>,
 }
@@ -189,6 +198,9 @@ impl Host for TestHost {
     }
     fn ring_degraded(&self, kind: RingDegradation) {
         self.degraded.lock().push(kind);
+    }
+    fn answer_late(&self, kind: u32, _took_ns: u64) {
+        self.late.lock().push(kind);
     }
     fn present_surface(
         &self,
@@ -247,6 +259,8 @@ struct Rig {
     seen: Arc<Mutex<Vec<Seen>>>,
     /// What the device told the host of the control completion ring.
     degraded: Arc<Mutex<Vec<RingDegradation>>>,
+    /// The types of the commands whose answers the device told as late.
+    late: Arc<Mutex<Vec<u32>>>,
     /// What the host was handed, by display.
     by_display: ByDisplay,
     /// Display 0's screen shows the scanout (`Screen::shows_scanout`): true at first.
@@ -309,6 +323,7 @@ impl Rig {
         let refreshes = Arc::new(AtomicU32::new(0));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let degraded = Arc::new(Mutex::new(Vec::new()));
+        let late = Arc::new(Mutex::new(Vec::new()));
         let by_display = Arc::new(Mutex::new(Vec::new()));
         let scanout_log = Arc::new(Mutex::new(ScanoutLog::default()));
         let host = TestHost {
@@ -317,6 +332,7 @@ impl Rig {
             refreshes: Arc::clone(&refreshes),
             seen: Arc::clone(&seen),
             degraded: Arc::clone(&degraded),
+            late: Arc::clone(&late),
             by_display: Arc::clone(&by_display),
             scanout_log: Arc::clone(&scanout_log),
         };
@@ -326,6 +342,7 @@ impl Rig {
         rig.refreshes = refreshes;
         rig.seen = seen;
         rig.degraded = degraded;
+        rig.late = late;
         rig.by_display = by_display;
         rig.scanout_log = scanout_log;
         rig
@@ -429,6 +446,7 @@ impl Rig {
             refreshes: Arc::new(AtomicU32::new(0)),
             seen: Arc::new(Mutex::new(Vec::new())),
             degraded: Arc::new(Mutex::new(Vec::new())),
+            late: Arc::new(Mutex::new(Vec::new())),
             by_display: Arc::new(Mutex::new(Vec::new())),
             shows,
             settled,
@@ -1386,6 +1404,59 @@ fn refresh_times_keep_to_their_grid_under_a_late_wake() {
     );
 }
 
+/// A late wake counts a tick that preceded the enable and tells the host of the refresh.
+/// Only a tick at or after the enable sends the guest a `VBLANK`.
+#[test]
+fn enabling_vblank_does_not_replay_an_earlier_tick() {
+    let mut rig = Rig::new();
+    rig.start();
+    rig.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    rig.complete();
+    let set = |rig: &mut Rig, at, enabled| {
+        rig.device.shared.displays[0].state.lock().vblank_time = at;
+        let seq = rig.send(vblank(enabled));
+        assert_eq!(rig.complete(), (seq, RGFX_STATUS_OK));
+    };
+    set(&mut rig, 200, 1);
+    rig.device.shared.refresh(0, 100);
+    assert!(rig.event_now().is_none());
+    assert_eq!(rig.refreshes.load(Ordering::SeqCst), 1);
+    // The second enable leaves the first one's tick eligible.
+    set(&mut rig, 210, 2);
+    rig.device.shared.refresh(0, 200);
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((v.count, v.host_time_ns), (2, 200));
+    set(&mut rig, 250, 0);
+    rig.device.shared.refresh(0, 300);
+    set(&mut rig, 401, 1);
+    rig.device.shared.refresh(0, 400);
+    assert!(rig.event_now().is_none());
+    rig.device.shared.refresh(0, 500);
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((v.count, v.host_time_ns), (5, 500));
+    assert_eq!(rig.refreshes.load(Ordering::SeqCst), 5);
+}
+
+/// A saved display keeps its enable and count across a change of the host's clock.
+#[test]
+fn a_restored_vblank_does_not_inherit_the_old_host_clock() {
+    let mut saver = Rig::new();
+    saver.start();
+    saver.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    saver.complete();
+    saver.device.shared.displays[0].state.lock().vblank_time = 50_000;
+    let seq = saver.send(vblank(1));
+    assert_eq!(saver.complete(), (seq, RGFX_STATUS_OK));
+    saver.device.shared.refresh(0, 51_000);
+    let first = RgfxVblank::read_from_bytes(&saver.event().unwrap()).unwrap();
+    let mut loader = Rig::new();
+    load(&saver, &mut loader);
+    loader.device.shared.refresh(0, 200);
+    let resumed = RgfxVblank::read_from_bytes(&loader.event().unwrap()).unwrap();
+    assert_eq!(resumed.count, first.count + 1);
+    assert_eq!(resumed.host_time_ns, 200);
+}
+
 /// A refresh after skipped ticks moves `VBLANK`'s count on by every tick, so the guest's period
 /// (time over count between two `VBLANK`s) stays the display's, not a multiple of it
 #[test]
@@ -2198,6 +2269,73 @@ fn a_full_control_ring_tells_its_spell_its_waited_posts_and_its_dropped_vblanks(
     assert_eq!((v.header.r#type, v.count), (RGFX_EVT_VBLANK, 4));
     assert_eq!(rig.degraded.lock().len(), told.len());
     assert_eq!(full_since(&rig), 0, "the spell is over");
+}
+
+/// A command answered as it is taken is timed from its take to its answer's post: none is late, and
+/// with nothing in time, each one's type is told to the host, once, and no event's
+#[test]
+fn a_late_answer_is_told_to_the_host() {
+    let mut rig = Rig::new();
+    rig.start();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert_eq!(*rig.late.lock(), []);
+    let times = &rig.device.shared.control_times;
+    times.late_ns.store(0, Ordering::Relaxed);
+    let s = rig.send(vblank(0));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert!(eventually(|| !rig.late.lock().is_empty()), "none told");
+    assert_eq!(*rig.late.lock(), [RGFX_CMD_SET_VBLANK]);
+}
+
+/// The log's line of a full spell says how the control completion ring stands: the guest's `armed`,
+/// both counts, and how long ago the guest last took from it and its interrupt was last raised
+#[test]
+fn a_full_control_ring_says_how_it_stands() {
+    let mut rig = Rig::new();
+    rig.start();
+    let stands = |rig: &Rig| {
+        let shared = &rig.device.shared;
+        let completion = shared.completion.lock();
+        (shared.control_seen).stands(&shared.region, completion.produced())
+    };
+    assert_eq!(
+        stands(&rig).to_string(),
+        "armed 0, producer 0, consumer 0, no take yet, no interrupt yet"
+    );
+
+    // An answer that raises, taken; then nothing is taken nor armed, and the ring fills.
+    rig.arm();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    for _ in 0..1400u64 {
+        rig.send(vblank(1));
+    }
+    assert!(
+        eventually(|| !rig.degraded.lock().is_empty()),
+        "the ring never filled"
+    );
+    let full = stands(&rig);
+    assert_eq!((full.armed, full.consumer), (0, rig.consumed));
+    // Less room left than an answer's 24 bytes.
+    let used = full.producer - full.consumer;
+    assert!(used + 24 > RGFX_CONTROL_RING_DATA_SIZE as u64, "{used}");
+    // The next post saw the take, after the first one raised.
+    let (taken, raised) = (full.taken_ago.unwrap(), full.raised_ago.unwrap());
+    assert!(raised >= taken, "raised {raised}, taken {taken}");
+
+    let said = ControlRingStands {
+        armed: 0,
+        producer: 65_536,
+        consumer: 32_792,
+        taken_ago: Some(5_012_300_000),
+        raised_ago: Some(5_012_900_000),
+    };
+    assert_eq!(
+        said.to_string(),
+        "armed 0, producer 65536, consumer 32792, last take 5012.3 ms ago, last interrupt \
+         5012.9 ms ago"
+    );
 }
 
 /// A post waiting for room on ring 0's full completion ring, driven as the guest's kext drives
@@ -5700,7 +5838,6 @@ fn a_route_that_lands_after_a_reset_loses_no_doorbell_of_the_ring_s_new_queue() 
 #[test]
 fn a_quiesce_while_a_queue_s_route_waits_for_the_host_s_lock_stops_the_device() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
-    const WITHIN: Duration = Duration::from_millis(200);
     let taking = Arc::new(Taking::default());
     taking.asks.store(true, Ordering::SeqCst);
     let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
@@ -5709,7 +5846,6 @@ fn a_quiesce_while_a_queue_s_route_waits_for_the_host_s_lock_stops_the_device() 
         (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
     );
     rig.start();
-    rig.device.set_quiesce_within(WITHIN);
     let (held, seqno, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
 
@@ -5734,7 +5870,6 @@ fn a_quiesce_while_a_queue_s_route_waits_for_the_host_s_lock_stops_the_device() 
 #[test]
 fn a_quiesce_after_a_reset_while_a_queue_s_route_waits_stops_the_device() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
-    const WITHIN: Duration = Duration::from_millis(200);
     let taking = Arc::new(Taking::default());
     taking.asks.store(true, Ordering::SeqCst);
     let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
@@ -5743,7 +5878,6 @@ fn a_quiesce_after_a_reset_while_a_queue_s_route_waits_stops_the_device() {
         (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
     );
     rig.start();
-    rig.device.set_quiesce_within(WITHIN);
     let (held, _, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
     rig.device.reset();
 
@@ -5818,6 +5952,7 @@ fn a_quiesce_with_an_answer_waiting_for_room_is_refused_and_none_is_lost() {
         assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
     }
     assert!(rig.quiet_for(100), "an answer posted twice");
+    rig.device.set_quiesce_within(QUIESCE_WITHIN);
     assert_eq!(rig.device.quiesce(), Ok(()));
     let snap = rig.device.export_snapshot();
     assert_eq!(snap.control_completion_count, rig.consumed);
@@ -7636,7 +7771,9 @@ impl Host for PrivateHost {
     fn private_take(&self, take: &RgfxPrivateTake, answer: PrivateAnswer) {
         (self.seen.lock()).push((RGFX_CMD_PRIVATE_TAKE, take.context, take.length));
         let length = take.length.next_multiple_of(RGFX_PRIVATE_BLOCK_ALIGN);
-        answer.answer(RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + length, length);
+        // It mixes for a take that says it is for buffers alone, so a test sees both answers.
+        let mixes = take.holds == RGFX_PRIVATE_HOLDS_BUFFERS;
+        answer.answer(RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + length, length, mixes);
     }
     fn private_give(&self, give: &RgfxPrivateGive, answer: CompleteAnswer) {
         (self.seen.lock()).push((RGFX_CMD_PRIVATE_GIVE, give.context, give.gpu_address));
@@ -7653,7 +7790,7 @@ fn private_take(context: u32, length: u64) -> Vec<u8> {
     RgfxPrivateTake {
         header: RgfxMsgHeader::of(RGFX_CMD_PRIVATE_TAKE, size_of::<RgfxPrivateTake>(), 0),
         context,
-        reserved_14: 0,
+        holds: 0,
         length,
     }
     .as_bytes()
@@ -7706,6 +7843,19 @@ fn a_private_take_and_give_go_to_the_host_where_the_driver_took_private_blocks()
         private_block(&mut rig, private_take(5, 0x2_8000)),
         (RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + 0x3_0000, 0x3_0000)
     );
+    // Whether the host mixes heaps and buffers is said in the answer.
+    for (holds, mixes) in [
+        (RGFX_PRIVATE_HOLDS_ANYTHING, 0),
+        (RGFX_PRIVATE_HOLDS_BUFFERS, RGFX_PRIVATE_MIXES),
+    ] {
+        let mut take = RgfxPrivateTake::read_from_bytes(&private_take(5, 0x1_0000)).unwrap();
+        take.holds = holds;
+        rig.send(take.as_bytes().to_vec());
+        let event = rig.event().expect("a PRIVATE_BLOCK");
+        let block = RgfxPrivateBlock::read_from_bytes(&event).unwrap();
+        assert_eq!((block.status, block.mixes), (RGFX_STATUS_OK, mixes));
+        (host.seen.lock()).pop();
+    }
     let seqno = rig.send(private_give(5, PRIVATE_GPU_ADDRESS + 0x3_0000, 0x3_0000));
     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
     let mut short = private_take(6, 0x1_0000);
@@ -7738,7 +7888,7 @@ fn a_refused_private_take_reads_no_block() {
             RGFX_FEATURE_PRIVATE_BLOCKS
         }
         fn private_take(&self, take: &RgfxPrivateTake, answer: PrivateAnswer) {
-            answer.answer(RGFX_STATUS_REFUSED, 1 << 44, take.length);
+            answer.answer(RGFX_STATUS_REFUSED, 1 << 44, take.length, true);
         }
     }
     struct NoBlocks;
@@ -7766,11 +7916,14 @@ fn a_refused_private_take_reads_no_block() {
 }
 
 /// A host that records what the device tells it of the guest's drivers: how many drivers left at
-/// `VERSION` ([`Host::guest_driver_left`]) and each `GUEST_BUNDLE` ([`Host::guest_bundle`]).
+/// `VERSION` ([`Host::guest_driver_left`]), each `GUEST_BUNDLE` ([`Host::guest_bundle`]) and each
+/// `GUEST_CLOCK` ([`Host::guest_clock`], [`Host::guest_sets_clock`]).
 #[derive(Clone, Default)]
 struct DriversHost {
     left: Arc<AtomicU32>,
     bundles: Arc<Mutex<Vec<GuestBundle>>>,
+    clocks: Arc<Mutex<Vec<bool>>>,
+    sets_clock: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Host for DriversHost {
@@ -7780,6 +7933,12 @@ impl Host for DriversHost {
     }
     fn guest_bundle(&self, bundle: GuestBundle) {
         self.bundles.lock().push(bundle);
+    }
+    fn guest_clock(&self, set: bool) {
+        self.clocks.lock().push(set);
+    }
+    fn guest_sets_clock(&self, sets: bool) {
+        self.sets_clock.lock().push(sets);
     }
 }
 
@@ -7920,4 +8079,49 @@ fn guest_bundle_tells_the_host_what_the_accelerator_found() {
         ]
     );
     assert_eq!(rig.device.mmio_read(RGFX_REG_GUEST_BUNDLE.into()), 0);
+}
+
+/// `GUEST_CLOCK` tells the host whether the kext set the guest's clock, at each write of a value it
+/// knows, and reads 0.
+#[test]
+fn guest_clock_tells_the_host_whether_the_clock_was_set() {
+    let host = DriversHost::default();
+    let rig = Rig::with_host(Box::new(host.clone()));
+    for value in [
+        RGFX_GUEST_CLOCK_NOT_SET,
+        0,
+        RGFX_GUEST_CLOCK_SET,
+        RGFX_GUEST_CLOCK_SET,
+        RGFX_GUEST_CLOCK_SETS,
+        4,
+    ] {
+        rig.device.mmio_write(RGFX_REG_GUEST_CLOCK.into(), value);
+    }
+    assert_eq!(*host.clocks.lock(), [false, true, true]);
+    assert_eq!(rig.device.mmio_read(RGFX_REG_GUEST_CLOCK.into()), 0);
+}
+
+/// The host is told that the guest sets its clock itself where the guest says so, and no longer at
+/// each reset, the guest's own and the host's, and where the guest found its clock not set: a guest
+/// that says nothing after a restart is one whose clock the host's counter has to keep right.
+#[test]
+fn a_guest_sets_its_clock_from_its_word_until_a_reset() {
+    let host = DriversHost::default();
+    let rig = Rig::with_host(Box::new(host.clone()));
+    let told = |write: &dyn Fn()| {
+        host.sets_clock.lock().clear();
+        write();
+        host.sets_clock.lock().clone()
+    };
+    let write = |register: u32, value| rig.device.mmio_write(register.into(), value);
+    let says = || write(RGFX_REG_GUEST_CLOCK, RGFX_GUEST_CLOCK_SETS);
+    assert_eq!(told(&says), [true]);
+    let set = || write(RGFX_REG_GUEST_CLOCK, RGFX_GUEST_CLOCK_SET);
+    assert_eq!(told(&set), [false; 0], "one step taken changes nothing");
+    assert_eq!(told(&|| rig.device.reset()), [false]);
+    assert_eq!(told(&says), [true]);
+    assert_eq!(told(&|| write(RGFX_REG_STATUS, RGFX_STATUS_RESET)), [false]);
+    assert_eq!(told(&says), [true]);
+    let not_set = || write(RGFX_REG_GUEST_CLOCK, RGFX_GUEST_CLOCK_NOT_SET);
+    assert_eq!(told(&not_set), [false]);
 }

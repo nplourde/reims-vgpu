@@ -16,17 +16,29 @@
 //! ([`guest_macos`]). On a Linux host, system.txt sets a running VM's QEMU command line against
 //! what reims-ctl start would run now, flag by flag ([`command_section`]). On a Windows host,
 //! display-resets.txt holds Windows' own record of display driver resets and GPU engine hangs
-//! around the VM's last run, and of its own stops since ([`resets`]). wireless.txt says how the
+//! around the VM's last run, and of its own stops since ([`resets`]); on a Linux host, what its
+//! kernel said of GPU faults then, as far as the user may read it ([`kernel`]). system.txt says
+//! too which firmware the VM boots, what kind of address the host's name servers have, what the PCI
+//! devices are that the VM is given, and on a Linux host what it has taken out of memory, how far
+//! its processors are in demand and what file system the VM's disk is on ([`facts`]). gpu-check.txt
+//! says whether the host's GPU and driver answer right, checked by the VM's own QEMU
+//! ([`mod@gpu_check`]).
+//! guest-panic.txt, where there is one, is the text of the last panic of its kernel that an x86-64
+//! VM's macOS left in the firmware's variables ([`crate::firmware_vars::last_panic`]). wireless.txt says how the
 //! VM's Wi-Fi, Bluetooth and AirDrop stand, and holds no name or address ([`mod@wireless`]). Every
 //! file written into the zip
 //! goes through [`private`] so known host and VM values (home directory, user name in paths, MAC,
 //! OpenCore identity, USB and disk serials, and secret environment values) are replaced with
 //! stand-ins, and system.txt leaves out the host name, user id and display serial numbers.
 
+mod facts;
+mod gpu_check;
+mod kernel;
 mod private;
 mod resets;
 mod run;
 mod wireless;
+pub use gpu_check::LIMIT as GPU_CHECK_LIMIT;
 pub(crate) use wireless::{driver_refused, on_iwd};
 
 #[cfg(windows)]
@@ -37,6 +49,7 @@ use crate::host::{Host, Os};
 use crate::runtime;
 use crate::vm::Vm;
 use anyhow::{Context, Result};
+use reims_restore::sys::steps;
 use serde_json::json;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -57,6 +70,9 @@ pub fn shared_tail(vm: &Vm, file: &Path, lines: usize) -> String {
 /// their start.
 const LOG_CAP: u64 = 64 << 20;
 
+/// The most of the first start's log a report takes, of its start and of its end.
+const FIRST_CAPS: [u64; 2] = [1 << 20, 3 << 20];
+
 /// How long one run of vulkaninfo may take: a GPU driver that hangs can hold it forever, and
 /// the report goes on without the rest of its output.
 pub const VULKANINFO_LIMIT: Duration = Duration::from_secs(30);
@@ -67,7 +83,8 @@ const POWERSHELL_LIMIT: Duration = Duration::from_secs(30);
 
 /// What Windows PowerShell runs for system.txt's section on a Windows host's computer: Windows'
 /// name, version and build, each CPU's name with its cores and threads, and the memory Windows
-/// has. The names of the computer and its owner are not asked for.
+/// has; and last each connected network adapter's name servers, whose addresses never reach the
+/// report ([`facts::take_name_servers`]). The names of the computer and its owner are not asked for.
 const COMPUTER_QUERY: &str = "$ProgressPreference = 'SilentlyContinue'; \
     Get-CimInstance Win32_OperatingSystem | ForEach-Object { \
     '{0}  {1}' -f $_.Caption, $_.Version }; \
@@ -75,7 +92,9 @@ const COMPUTER_QUERY: &str = "$ProgressPreference = 'SilentlyContinue'; \
     'cpu: {0}, {1} cores, {2} threads' -f $_.Name.Trim(), $_.NumberOfCores, \
     $_.NumberOfLogicalProcessors }; \
     Get-CimInstance Win32_OperatingSystem | ForEach-Object { \
-    'memory: {0} KiB' -f $_.TotalVisibleMemorySize }";
+    'memory: {0} KiB' -f $_.TotalVisibleMemorySize }; \
+    Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=TRUE' | \
+    ForEach-Object { 'dns: ' + ($_.DNSServerSearchOrder -join ' ') }";
 
 /// What Windows PowerShell runs for system.txt's display adapters: a line an adapter, its name,
 /// its PnP device ID (`PCI\VEN_10DE&DEV_2204&...`, its vendor and device IDs among it) and its
@@ -136,6 +155,26 @@ fn bundle_with(vm: &Vm, host: Host, vulkaninfo: &str, radios: &wireless::Host) -
         &guest_macos(vm),
         command.as_deref(),
     );
+    let mut commands = vec![vm.config.extra_args.join(" ")];
+    commands.push(resets::ends(&vm.qemu_log()).0);
+    let system = system
+        + &facts_sections(&[
+            ("accelerator", crate::engine::report(vm, host)),
+            ("firmware", facts::firmware(vm)),
+            (
+                "processors",
+                (host.os == Os::Linux).then(|| facts::processors(Path::new("/"), running)),
+            ),
+            (
+                "the VM's disk",
+                (host.os == Os::Linux)
+                    .then(|| facts::disk(crate::copy::file_system_of(&vm.disk()).as_deref())),
+            ),
+            (
+                "passed-through PCI devices",
+                facts::passed_through(Path::new("/"), &commands).filter(|_| host.os == Os::Linux),
+            ),
+        ]);
     let mut state = run.state;
     state.extend(aes_in_log(&runtime::run_log(&vm.qemu_log())));
     zip.add(&format!("{prefix}/system.txt"), system.as_bytes())?;
@@ -143,7 +182,9 @@ fn bundle_with(vm: &Vm, host: Host, vulkaninfo: &str, radios: &wireless::Host) -
         &format!("{prefix}/vulkaninfo.txt"),
         vulkaninfo.report("vulkaninfo").as_bytes(),
     )?;
-    if let Ok(t) = std::fs::read(vm.dir.join(crate::vm::CONFIG_FILE)) {
+    let check = gpu_check::report(vm, host);
+    zip.add(&format!("{prefix}/gpu-check.txt"), check.as_bytes())?;
+    if let Ok(t) = steps::read(vm.dir.join(crate::vm::CONFIG_FILE)) {
         zip.add(&format!("{prefix}/vm.toml"), &t)?;
     }
     if let Ok(inv) = runtime::invocation_for_print(vm, host, false) {
@@ -155,6 +196,10 @@ fn bundle_with(vm: &Vm, host: Host, vulkaninfo: &str, radios: &wireless::Host) -
                 .as_bytes(),
         )?;
     }
+    if let Some(panic) = crate::firmware_vars::last_panic(vm) {
+        state.push_str("macOS's kernel panicked: guest-panic.txt has what it said the last time\n");
+        zip.add(&format!("{prefix}/guest-panic.txt"), panic.as_bytes())?;
+    }
     zip.add(&format!("{prefix}/state.txt"), state.as_bytes())?;
     let radios = wireless::report(vm, host.os, radios, running);
     zip.add(&format!("{prefix}/wireless.txt"), radios.as_bytes())?;
@@ -162,7 +207,11 @@ fn bundle_with(vm: &Vm, host: Host, vulkaninfo: &str, radios: &wireless::Host) -
         let record = resets::report(vm, running.is_some());
         zip.add(&format!("{prefix}/display-resets.txt"), record.as_bytes())?;
     }
-    if let Ok(rd) = std::fs::read_dir(vm.logs_dir()) {
+    if host.os == Os::Linux {
+        let record = kernel::report(&resets::around(vm, running.is_some()));
+        zip.add(&format!("{prefix}/display-resets.txt"), record.as_bytes())?;
+    }
+    if let Ok(rd) = steps::read_dir(vm.logs_dir()) {
         let mut files: Vec<PathBuf> = rd
             .flatten()
             .map(|e| e.path())
@@ -171,7 +220,14 @@ fn bundle_with(vm: &Vm, host: Host, vulkaninfo: &str, radios: &wireless::Host) -
         files.sort();
         for f in files {
             let name = f.file_name().unwrap().to_string_lossy();
-            let mut data = read_tail(&f, LOG_CAP)?;
+            let read = if name.contains(".first.") {
+                read_ends(&f, FIRST_CAPS)
+            } else {
+                read_tail(&f, LOG_CAP)
+            };
+            // One log that can't be read, as on Windows one another program holds, costs that log.
+            let mut data = read
+                .unwrap_or_else(|e| format!("reims-ctl can't read {name}: {e:#}\n").into_bytes());
             if name.starts_with("qemu") {
                 data = wireless::without_private(&data);
             }
@@ -323,14 +379,14 @@ const PACING_LINE: &str = "reims-vgpu: pacing ";
 
 /// How long the file at `log` is now; 0 where there is none.
 fn log_len(log: &Path) -> u64 {
-    std::fs::metadata(log).map_or(0, |m| m.len())
+    steps::metadata(log).map_or(0, |m| m.len())
 }
 
 /// What the file at `log` holds from byte `at` on, at most [`LOG_CAP`] bytes; from its start
 /// where it is shorter, as after a rotation.
 fn log_since(log: &Path, at: u64) -> String {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(log) else {
+    let Ok(mut f) = steps::open(log) else {
         return String::new();
     };
     let at = if log_len(log) < at { 0 } else { at };
@@ -465,6 +521,41 @@ fn stopped_state(log: &str, ended: Option<runtime::Stopped>) -> String {
         }
     };
     format!("stopped: {}\n{counts}\n", s.why)
+}
+
+/// What `sh` runs for system.txt's section on a Linux host's clock ([`clock`]): the source its
+/// kernel keeps time by, of those it has, then the lines of its log, where the user may read it,
+/// that may be about the CPUs' time counters.
+const CLOCK_QUERY: &str = "cd /sys/devices/system/clocksource/clocksource0 && \
+     echo \"clock source: $(cat current_clocksource), of $(cat available_clocksource)\"; \
+     { dmesg || journalctl -k -b --no-pager -o cat; } 2>/dev/null | grep -iE 'tsc|clocksource'";
+
+/// system.txt's section on a Linux host's clock, of what [`CLOCK_QUERY`] wrote: its first line,
+/// and of the kernel's lines the last 20 that its clock code or KVM wrote of the time counters,
+/// and no other's, whose lines can hold a command of the user's. macOS reads the same counters as
+/// the time, and a kernel that found them unfit says so, and keeps time by another source.
+fn clock(said: &str) -> String {
+    let kernels = |line: &str| {
+        let line = match line.strip_prefix('[').and_then(|l| l.split_once("] ")) {
+            Some((time, rest)) if time.trim().parse::<f64>().is_ok() => rest.trim_start(),
+            _ => line,
+        };
+        let begins = [
+            "tsc: ",
+            "TSC ",
+            "clocksource: ",
+            "[Firmware Bug]: TSC ",
+            "kvm: SMP vm created on host with unstable TSC",
+        ];
+        // Each source's own line as the kernel takes it on tells its limits alone.
+        let limits = line.contains(": mask: 0x");
+        (begins.iter().any(|b| line.starts_with(b)) && !limits).then(|| line.to_owned())
+    };
+    let mut lines = said.lines();
+    let source = lines.next().unwrap_or_default().to_owned();
+    let mut log: Vec<String> = lines.filter_map(kernels).collect();
+    let log = log.split_off(log.len().saturating_sub(20));
+    [vec![source], log].concat().join("\n")
 }
 
 /// How the library's line of its degradation counts starts (docs/conventions.md).
@@ -609,7 +700,7 @@ fn builds(ctl: &str, library: &Library, install: Option<&str>) -> String {
 
 fn read_tail(p: &Path, cap: u64) -> Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(p)?;
+    let mut f = steps::open(p)?;
     let len = f.metadata()?.len();
     if len > cap {
         f.seek(SeekFrom::Start(len - cap))?;
@@ -617,6 +708,30 @@ fn read_tail(p: &Path, cap: u64) -> Result<Vec<u8>> {
     let mut b = Vec::new();
     f.read_to_end(&mut b)?;
     Ok(b)
+}
+
+/// The file at `p`, or its first and its last bytes, as many as `caps` says, where it is longer than
+/// both, with a line between them that says how many are left out.
+fn read_ends(p: &Path, caps: [u64; 2]) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let [first, last] = caps;
+    let len = steps::metadata(p)?.len();
+    if len <= first + last {
+        return read_tail(p, len);
+    }
+    let mut b = Vec::new();
+    steps::open(p)?.take(first).read_to_end(&mut b)?;
+    let out = len - first - last;
+    b.extend_from_slice(format!("\n(a report leaves out {out} bytes here)\n").as_bytes());
+    b.extend(read_tail(p, last)?);
+    Ok(b)
+}
+
+/// The sections of system.txt that `sections` has a text for, each under its title.
+fn facts_sections(sections: &[(&str, Option<String>)]) -> String {
+    (sections.iter())
+        .filter_map(|(title, body)| Some(format!("== {title}\n{}\n\n", body.as_ref()?)))
+        .collect()
 }
 
 /// What the shell's `script` prints ([`run()`]).
@@ -704,9 +819,18 @@ fn run_limited(cmd: &mut Command, limit: Duration) -> Limited {
 
 /// [`run_limited`], keeping the first `most` bytes of each stream.
 pub fn run_keeping(cmd: &mut Command, limit: Duration, most: usize) -> Limited {
+    run_telling(cmd, &[], limit, most)
+}
+
+/// [`run_keeping`], with `input`, no more than a pipe holds, on its standard input: closed where it
+/// is empty, else open until the program ends.
+pub fn run_telling(cmd: &mut Command, input: &[u8], limit: Duration, most: usize) -> Limited {
     use std::process::Stdio;
     let child = cmd
-        .stdin(Stdio::null())
+        .stdin(match input {
+            [] => Stdio::null(),
+            _ => Stdio::piped(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn();
@@ -720,6 +844,10 @@ pub fn run_keeping(cmd: &mut Command, limit: Duration, most: usize) -> Limited {
             };
         }
     };
+    if let Some(stdin) = &mut child.stdin {
+        // A program that ended before it read its input says why itself.
+        let _ = stdin.write_all(input);
+    }
     let (done, drained) = mpsc::channel();
     let stdout = drain(child.stdout.take(), most, done.clone());
     let stderr = drain(child.stderr.take(), most, done);
@@ -738,9 +866,7 @@ pub fn run_keeping(cmd: &mut Command, limit: Duration, most: usize) -> Limited {
             }
             waited => {
                 let _ = child.kill();
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                crate::ask::reap(child);
                 break match waited {
                     Err(e) => End::Failed(e),
                     _ => End::TimedOut(limit),
@@ -927,6 +1053,9 @@ fn system_info(
         section("the running QEMU's command", command.into());
     }
     section("uname", run("uname", &["-srvm"]));
+    if matches!(host.os, Os::Mac | Os::Linux) {
+        section("name servers", facts::name_servers(Path::new("/")));
+    }
     match host.os {
         Os::Mac => {
             section("sw_vers", run("sw_vers", &[]));
@@ -958,6 +1087,7 @@ fn system_info(
                     "grep -m1 'model name' /proc/cpuinfo; echo \"threads: $(nproc)\"; grep MemTotal /proc/meminfo",
                 ),
             );
+            section("memory", facts::memory(Path::new("/")));
             section(
                 "pci display devices",
                 sh("lspci -nnk 2>/dev/null | grep -A3 -iE 'vga|3d|display'"),
@@ -978,6 +1108,7 @@ fn system_info(
             let options =
                 boot_options(&std::fs::read_to_string("/proc/cmdline").unwrap_or_default());
             section("kernel", format!("{devices}\n{groups}\n{options}"));
+            section("clock", clock(&sh(CLOCK_QUERY)));
             section(
                 "session",
                 format!(
@@ -989,7 +1120,9 @@ fn system_info(
             );
         }
         Os::Windows => {
-            section("computer", powershell(COMPUTER_QUERY));
+            let (computer, servers) = facts::take_name_servers(&powershell(COMPUTER_QUERY));
+            section("computer", computer);
+            section("name servers", servers);
             section("display adapters", powershell(ADAPTERS_QUERY));
             section("vulkan gpus", vulkan_gpus(&gpus));
         }
@@ -1101,9 +1234,16 @@ impl Zip {
 
     fn add(&mut self, name: &str, data: &[u8]) -> Result<()> {
         let is = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
-        // state.txt quotes the log of a start that failed. The settings and the commands made of
+        // state.txt quotes the log of a start that failed, gpu-check.txt and guest-panic.txt have
+        // a log, and display-resets.txt a system's. The settings and the commands made of
         // them hold what the user gave QEMU, another card's address or a network's.
-        let data = if name.contains("/logs/") || is(&["/state.txt"]) {
+        let data = if name.contains("/logs/")
+            || is(&[
+                "/state.txt",
+                "/gpu-check.txt",
+                "/display-resets.txt",
+                "/guest-panic.txt",
+            ]) {
             self.private.scrub_log(data)
         } else if is(&["/system.txt", "/vm.toml", "/launch.sh"]) {
             self.private.scrub_settings(data)
@@ -1179,6 +1319,7 @@ fn dos_now() -> (u16, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reims_restore::sys::steps::Turns;
 
     /// How long the tests' asks wait for their fake QMP's greeting and answers: a report's own
     /// [`COUNTS_WAIT`], 3 s. The fake answers each step in under a millisecond (measured: 0.1 to
@@ -1616,7 +1757,7 @@ mod tests {
              reims-vgpu WARN reims_vgpu_vulkan::rt_platform::device: reims-vgpu d6d41e8aaaaa on \
              metal2vulkan 0b0ac58eb0f6; rt's Shared memory: type 2, HOST_VISIBLE\n",
         );
-        let mut qemu = crate::runtime::test_qemu(&vm.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&vm.pidfile());
         let socket = vm.qmp_socket_made();
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let _ = std::fs::remove_file(&socket);
@@ -1651,7 +1792,7 @@ mod tests {
     fn a_state_says_that_a_running_vm_is_paused() {
         let env = crate::testenv::Env::new("report-paused");
         let vm = vm_logging(&env, "exec qemu-system-x86_64 \\\n  -name t\n----\n");
-        let mut qemu = crate::runtime::test_qemu(&vm.pidfile(), 30);
+        let mut qemu = crate::runtime::test_qemu(&vm.pidfile());
         let socket = vm.qmp_socket_made();
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let _ = std::fs::remove_file(&socket);
@@ -2006,7 +2147,9 @@ mod tests {
         z.add("a/one.txt", b"hello hello hello").unwrap();
         z.add("a/two.txt", &vec![b'x'; 100_000]).unwrap();
         std::fs::write(&p, z.finish()).unwrap();
-        if let Ok(o) = Command::new("unzip").arg("-t").arg(&p).output() {
+        // In its folder, whose name may have letters that Windows gives unzip none of.
+        let mut unzip = Command::new("unzip");
+        if let Ok(o) = unzip.args(["-t", "t.zip"]).current_dir(&dir).output() {
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2043,8 +2186,72 @@ mod tests {
         assert_eq!(left, [zip]);
     }
 
+    /// A report of which a step is refused, or that is cut off at it, leaves a whole zip under a
+    /// report's name or none; and a log that can't be read costs the report that log alone, which
+    /// it says.
+    fn a_report_refused_or_cut_off_at_any_step_leaves_no_broken_zip(turns: Turns) {
+        let mut bad = Vec::new();
+        let env = std::cell::RefCell::new(None);
+        let run = |turn: &steps::Turn| {
+            drop(env.take());
+            let made = crate::testenv::Env::new("report-steps");
+            let downloads = made.root.join("downloads");
+            std::fs::create_dir_all(&downloads).unwrap();
+            made.set("XDG_DOWNLOAD_DIR", &downloads);
+            let vm = vm_logging(&made, "what QEMU said\n");
+            std::fs::write(vm.logs_dir().join("qemu.first.log"), "how it began\n").unwrap();
+            let none = wireless::Host::at(&made.root);
+            #[cfg(unix)]
+            crate::testenv::no_host_tools(&made);
+            env.replace(Some(made));
+            let of = || bundle_with(&vm, Host::current(), "reims-ctl-no-vulkaninfo", &none);
+            (crate::paths::downloads_dir(), turn.run(of))
+        };
+        let look = |(downloads, answer): (PathBuf, Result<PathBuf>), step: &str| {
+            let zips: Vec<PathBuf> = (std::fs::read_dir(&downloads).unwrap())
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == "zip"))
+                .collect();
+            // What ends a whole zip: the record of its files' list, of 22 bytes.
+            let whole = |zip: &PathBuf| {
+                let bytes = std::fs::read(zip).unwrap();
+                bytes.len() > 22 && bytes[bytes.len() - 22..].starts_with(b"PK\x05\x06")
+            };
+            if !zips.iter().all(whole) || zips.len() != usize::from(answer.is_ok()) {
+                bad.push(format!("{step}: {answer:?}, {zips:?}"));
+            }
+            let reads = ["open ", "metadata ", "read_dir "]
+                .iter()
+                .any(|s| step.starts_with(s));
+            if reads && answer.is_err() {
+                bad.push(format!("{step}: no report: {answer:?}"));
+            }
+            let left = std::fs::read_dir(&downloads).unwrap().count() - zips.len();
+            if left > 0 && !turns.cut {
+                bad.push(format!("{step}: {left} files left"));
+            }
+        };
+        let steps = turns.take(run, look);
+        assert!(steps.len() * turns.of > 6, "{steps:#?}");
+        assert!(bad.is_empty(), "{} findings: {bad:#?}", bad.len());
+    }
+    crate::testenv::share_turns!(a_report_refused_or_cut_off_at_any_step_leaves_no_broken_zip);
+
     /// Only the four device-access groups appear in the Linux kernel section, never the user's
     /// name, private group or uid.
+    #[test]
+    fn a_first_start_s_long_log_keeps_its_two_ends() {
+        let env = crate::testenv::Env::new("read-ends");
+        let file = env.root.join("qemu.first.log");
+        std::fs::write(&file, "the head, much, the tail").unwrap();
+        let read = |caps| String::from_utf8(read_ends(&file, caps).unwrap()).unwrap();
+        assert_eq!(read([8, 16]), "the head, much, the tail");
+        assert_eq!(
+            read([8, 8]),
+            "the head\n(a report leaves out 8 bytes here)\nthe tail"
+        );
+    }
+
     #[test]
     fn device_groups_keeps_only_kvm_render_video_input() {
         assert_eq!(
@@ -2158,6 +2365,30 @@ Graphics/Displays:
                 .any(|w| w.eq_ignore_ascii_case(needle))
     }
 
+    /// system.txt's lines on a Linux host's clock are the source its kernel keeps time by and what
+    /// the kernel's clock code and KVM said of the CPUs' time counters, as `dmesg` or the journal
+    /// writes them, and none of another program's, whose command can name the user.
+    #[test]
+    fn a_hosts_clock_is_told_without_other_programs_lines() {
+        let said = "clock source: hpet, of hpet acpi_pm \n\
+            [    0.000000] tsc: Detected 1796.618 MHz processor\n\
+            [    0.028310] clocksource: hpet: mask: 0xffffffff max_cycles: 0xffffffff\n\
+            [   12.310000] tsc: Marking TSC unstable due to clocksource watchdog\n\
+            [   12.310001] TSC found unstable after boot, most likely due to broken BIOS. \
+            Use 'tsc=unstable'.\n\
+            [   40.000000] ptrace attach of \"/home/ann/qemu -cpu host,+invtsc\"[1]\n\
+            kvm: SMP vm created on host with unstable TSC; guest TSC will not be reliable\n";
+        assert_eq!(
+            clock(said),
+            "clock source: hpet, of hpet acpi_pm \n\
+             tsc: Detected 1796.618 MHz processor\n\
+             tsc: Marking TSC unstable due to clocksource watchdog\n\
+             TSC found unstable after boot, most likely due to broken BIOS. Use 'tsc=unstable'.\n\
+             kvm: SMP vm created on host with unstable TSC; guest TSC will not be reliable"
+        );
+        assert_eq!(clock(""), "");
+    }
+
     /// End-to-end check of [`bundle`]: every file added to the report zip has the host's home,
     /// user path component, VM MAC, USB serial, `/dev/disk/by-id/` link names, OpenCore identity
     /// and secret `extra_env` values replaced, while ordinary settings and non-UTF-8 bytes stay.
@@ -2249,6 +2480,9 @@ Graphics/Displays:
         writeln!(log, "API_TOKEN={token} MESA_VK_DEVICE_SELECT=10de:2204").unwrap();
         log.extend_from_slice(b"raw=\xff\xfe\x80\n");
         std::fs::write(vm.qemu_log(), &log).unwrap();
+        let panic = "panic(cpu 0): of our own\nSystem serial: C02D40VEPN5T\n";
+        let vars = crate::firmware_vars::tests::with_panic(panic);
+        std::fs::write(dir.join("OVMF_VARS.fd"), vars).unwrap();
 
         let none = wireless::Host::at(&env.root);
         let zip_path = bundle_with(&vm, Host::current(), "reims-ctl-no-vulkaninfo", &none).unwrap();
@@ -2271,12 +2505,35 @@ Graphics/Displays:
             let line = crate::testenv::stand_in_line(tool);
             assert!(contains_bytes(system, line.as_bytes()), "{tool}");
         }
+        // What a Linux host takes out of memory, how its processors are used, and what the VM's disk
+        // is on.
+        for section in [
+            "memory\ntransparent_hugepage: ",
+            "processors\npressure: ",
+            "the VM's disk\n",
+        ] {
+            let section = format!("\n== {section}");
+            assert_eq!(
+                contains_bytes(system, section.as_bytes()),
+                Host::current().os == Os::Linux,
+                "{section}"
+            );
+        }
         // Where this host can run the VM, and so has a command for it.
         assert_eq!(
             entries.iter().any(|(n, _)| n.ends_with("/launch.sh")),
             runtime::invocation_for_print(&vm, Host::current(), false).is_ok()
         );
         assert!(entries.iter().any(|(n, _)| n.ends_with("/logs/qemu.log")));
+        // The panic macOS left in the firmware's variables is a file of its own, and state.txt
+        // names it.
+        let text = |file: &str| {
+            let (_, bytes) = (entries.iter()).find(|(n, _)| n.ends_with(file)).unwrap();
+            String::from_utf8_lossy(bytes)
+        };
+        let panic = "panic(cpu 0): of our own\nSystem serial: <serial>\n";
+        assert_eq!(text("/guest-panic.txt"), panic);
+        assert!(text("/state.txt").contains("guest-panic.txt has what it said"));
 
         for (name, bytes) in &entries {
             assert!(!contains_bytes_icase(bytes, mac.as_bytes()), "{name}");

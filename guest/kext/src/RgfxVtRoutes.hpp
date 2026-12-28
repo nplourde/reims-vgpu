@@ -89,6 +89,65 @@ static inline RgfxVtHostKind rgfxVtHostMessage(const uint8_t *message, uint32_t 
 	return kRgfxVtForUuid;
 }
 
+// How often a client's reader is rung for messages it reads none of, before that ends.
+constexpr uint32_t kRgfxVtRingsUnread = 8;
+
+// What a client's reader left in its queue, asked as it says that it is ready for more (selector 4),
+// under the lock the client's messages are queued under.
+//
+// The guest's VideoToolbox reads its queue until it is empty and then says so, but on a message it
+// can't place, such as the reply to one of its own it stopped waiting for, it says so at once, with
+// those behind it left. A queue rings its reader only for a message that comes to it empty, so
+// nothing would ever have them read, nor any after them, and the process would hear the host no
+// more. Taken back and queued again, the first of them rings.
+class RgfxVtReader {
+public:
+	// Takes what is left out of `queue`, in order, through `bytes` of `capacity` bytes, handing each
+	// message to `keep` with its place, ahead of those kept. Whether those kept may be queued now:
+	// not for a reader that read nothing the last kRgfxVtRingsUnread times it was rung, whose
+	// messages stay where they are until it reads one, and never again where a message was not to be
+	// taken, as those behind it are still in the queue and would be read first. The queue's memory is
+	// the process's to write, so only its own doing gets it there.
+	template <class Queue, class Keep>
+	bool ready(Queue &queue, uint8_t *bytes, uint32_t capacity, Keep keep)
+	{
+		const void *left = queue.peek();
+		if (!left)
+			return readAll();
+		if (broken || (left == first && unread == kRgfxVtRingsUnread))
+			return false;
+		unread = left == first ? unread + 1 : 1;
+		for (uint32_t taken = 0; queue.peek(); taken++) {
+			uint32_t length = capacity;
+			if (taken == kRgfxVtPendingMax || !queue.dequeue(bytes, &length) ||
+			    !keep(taken, bytes, length)) {
+				broken = true;
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// The same of a queue read to its end.
+	bool readAll()
+	{
+		unread = 0;
+		return !broken;
+	}
+
+	// Notes the first message of `queue` once those kept are queued.
+	template <class Queue>
+	void queued(Queue &queue)
+	{
+		first = queue.peek();
+	}
+
+private:
+	const void *first = nullptr;
+	uint32_t unread = 0;
+	bool broken = false;
+};
+
 // The `-uui` the kext sends the host as a client lets go of `uuid`, as Apple's kext writes it:
 // a bare 48-byte `vtpv` header with no flags, the UUID, and no reply.
 static inline void rgfxVtForgetMessage(uint8_t out[kRgfxVtHeaderBytes],
@@ -308,14 +367,21 @@ static inline bool rgfxVtServesDecoders(const RgfxVideoCaps &caps)
 	return false;
 }
 
-// Whether the service serves the guest whose kernel's major version is `kernelMajor`: macOS 14
-// (Darwin 23) and later. That is every arm64 release the arm64e kext loads on, whose VideoToolbox
-// the host's decoder and encoder sessions are checked against; the x86-64 kext, which loads from
-// macOS 11, publishes none on 11 to 13 (docs/video/devices.md says which x86-64 releases'
-// VideoToolbox opens it).
-static inline bool rgfxVtServesRelease(int kernelMajor)
+// Whether the service serves the guest whose kernel's major version is `kernelMajor`, an x86-64
+// guest's where `x86_64`. An arm64 guest: macOS 14 (Darwin 23) and later, every release the arm64e
+// kext loads on, whose VideoToolbox the host's decoder and encoder sessions are checked against.
+//
+// An x86-64 guest, whose service has the host's AV1 decoder alone: macOS 14 alone. Its
+// VideoToolbox keeps AppleGVA's decoders and encoders beside a paravirtual one, and waits 1 s for
+// the host's answer. macOS 26's drops AppleGVA's H.264 decoder and encoder in each program that
+// opens the service, whatever the host lists, and can't use the host's in their place: it makes a
+// 10 s wait a 32-bit count of nanoseconds, which ends at once, so every encode and every
+// synchronous decode fails -19092. macOS 15's has the same wait. Both show only once a program has
+// opened the service, so the release decides (docs/video/devices.md, "VideoToolbox's paravirtual
+// path on x86-64 guests").
+static inline bool rgfxVtServesRelease(int kernelMajor, bool x86_64)
 {
-	return kernelMajor >= 23;
+	return x86_64 ? kernelMajor == 23 : kernelMajor >= 23;
 }
 
 #endif // RGFX_VT_ROUTES_HPP_

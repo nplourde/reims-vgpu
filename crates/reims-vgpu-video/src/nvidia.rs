@@ -28,6 +28,7 @@
 )]
 
 mod annex_b;
+mod copy_check;
 mod cuda;
 mod decode;
 mod dl;
@@ -47,6 +48,7 @@ pub use annex_b::{
     AnnexBCodec, AnnexBDecoder, AnnexBPicture, Bitstreams, DevicePlane, MemoryPlane, ReadBack,
     ReadPlane, Unwritten,
 };
+pub use copy_check::{CheckPlane, copy_and_read_back};
 #[cfg(any(test, feature = "testkit"))]
 pub use cuda::context_is_active;
 pub use cuda::{DeviceInfo, Gpu, GpuSelector};
@@ -58,6 +60,8 @@ pub use nvdec::{
     ChromaFormat, DecodeCapabilities, NvdecCodec, SurfaceFormat, decode_capabilities,
     kept_capabilities,
 };
+#[cfg(any(test, feature = "testkit"))]
+pub use nvenc::REFUSE_REGISTRATIONS;
 pub use nvenc::encoder::{
     Bitstream, DeviceFrame, EncodeParams, EncodeProfileSupport, NvencEncoder, Packet, PictureType,
     RawFrame, Tuning, codes_in_place, encode_profiles,
@@ -71,4 +75,11 @@ pub use wait::use_runtime;
 /// no NVIDIA driver.
 pub fn devices() -> Result<Vec<DeviceInfo>, Error> {
     cuda::Cuda::get()?.devices()
+}
+
+/// The address of a function of each of the driver's libraries a decode runs, libcuda and
+/// libnvcuvid, that this process has loaded; loads none. They stay loaded until the process ends.
+pub fn loaded_functions() -> Vec<usize> {
+    let functions = [cuda::Cuda::loaded(), nvdec::Nvdec::loaded()];
+    functions.into_iter().flatten().collect()
 }

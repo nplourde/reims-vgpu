@@ -111,10 +111,9 @@ fn packed(dir: &Path, name: &str) -> BTreeMap<String, Vec<u8>> {
     };
     let made = std::process::Command::new(tar)
         .env("COPYFILE_DISABLE", "1")
-        .arg("-C")
-        .arg(dir)
+        .current_dir(dir)
         .arg("-czf")
-        .arg(&archive)
+        .arg(format!("{name}.tar.gz"))
         .arg(name)
         .status();
     assert!(made.unwrap().success());
@@ -129,7 +128,15 @@ fn packed(dir: &Path, name: &str) -> BTreeMap<String, Vec<u8>> {
     ])
 }
 
-/// An archive's tree of `version` at `root`, each file holding the version.
+/// The program a person opens at the top of the Windows archive, as .github/release.sh names it.
+fn opener() -> String {
+    let release = repo_file(".github/release.sh");
+    let line = between(&release, "\nOPENER=\"", "\"\n");
+    line.trim_start_matches("\nOPENER=\"").to_owned()
+}
+
+/// An archive's tree of `version` at `root`, each file holding the version. [`OLD`]'s has nothing
+/// to open at its top, as the first releases that update themselves had not.
 fn lay_out(root: &Path, version: &str, committed: &str) {
     let put = |file: &str, text: &str| {
         let file = root.join(file);
@@ -142,6 +149,9 @@ fn lay_out(root: &Path, version: &str, committed: &str) {
     put(&format!("qemu/bin/qemu-system-x86_64{EXE}"), version);
     put("qemu/share/qemu/bios.bin", version);
     put("guest/prebuilt/set.toml", version);
+    if version != OLD {
+        put(&opener(), version);
+    }
     put(
         "VERSION",
         &format!(
@@ -151,9 +161,10 @@ fn lay_out(root: &Path, version: &str, committed: &str) {
     );
 }
 
-/// An archive of [`OLD`] unpacked at `env`, with a file of the user's own in it.
+/// An archive of [`OLD`] unpacked at `env`, with a file of the user's own in it, in a folder whose
+/// name has a letter that most of Windows' code pages lack.
 fn unpacked(env: &Env) -> Tree {
-    let root = env.root.join("reims");
+    let root = env.root.join("Łuk's reims");
     lay_out(&root, OLD, "2026-12-14T03:00:00Z");
     std::fs::write(root.join("notes.txt"), "mine").unwrap();
     tree_at(&root, OLD)
@@ -393,8 +404,53 @@ fn an_update_reads_what_release_sh_writes() {
     }
 }
 
+/// The check of an archive takes the Windows one only with the program to open at its top, one that
+/// opens no console and finds the window's in bin, and no other platform's with it.
+#[test]
+fn the_program_to_open_is_at_the_top_of_the_windows_archive() {
+    let release = repo_file(".github/release.sh");
+    let script = [
+        between(&release, "\nOPENER=", "\n# "),
+        "\n",
+        &script_function(&release, "opens"),
+        "opens . \"$1\"\n",
+    ]
+    .concat();
+    let env = Env::new("release-opener");
+    let root = env.root.join("a folder");
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let takes = |platform: &str| {
+        let out = (bash().arg("-c").arg(&script).args(["opens", platform]))
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+            + if out.status.success() { "" } else { "refused" }
+    };
+    assert_eq!(takes("linux-x86_64"), "");
+    assert!(takes("windows-x86_64").contains("at its top"));
+    // A program's file as far as its Subsystem: a console's, then a window's.
+    let program = |subsystem: u8| {
+        let mut b = vec![0; 256];
+        b[60] = 128;
+        b[128 + 92] = subsystem;
+        std::fs::write(root.join(opener()), b).unwrap();
+    };
+    program(2);
+    assert!(takes("windows-x86_64").contains("finds no bin"));
+    std::fs::write(root.join("bin/reims-ctl-gui.exe"), "").unwrap();
+    assert_eq!(takes("windows-x86_64"), "");
+    program(3);
+    assert!(takes("windows-x86_64").contains("a console"));
+    assert!(takes("macos-arm64").contains("which is Windows'"));
+
+    // Packing puts it there, on Windows alone.
+    let package = script_function(&release, "package");
+    assert!(package.contains("[[ $platform != windows-* ]] || opener \"$root\"\n"));
+}
+
 /// An update puts the new release in place of the old one, in the same directory: its programs,
-/// its other files, and its QEMU beside the old one's, which goes as nothing runs it. What the
+/// its other files, one the old release lacks among them, and its QEMU beside the old one's, which goes as nothing runs it. What the
 /// user put there stays, and nothing of the update's own is left. The next finds nothing newer.
 #[test]
 fn an_update_replaces_the_release_in_its_directory() {
@@ -411,6 +467,7 @@ fn an_update_replaces_the_release_in_its_directory() {
     want.insert(format!("{qemu}/bin/qemu-system-x86_64{EXE}"), NEW.into());
     want.insert(format!("{qemu}/share/qemu/bios.bin"), NEW.into());
     want.insert("guest/prebuilt/set.toml".into(), NEW.into());
+    want.insert(opener(), NEW.into());
     want.insert("notes.txt".into(), "mine".into());
     let mut have = holds(&tree.root);
     let version = have.remove("VERSION").unwrap();
@@ -574,14 +631,44 @@ fn a_qemu_that_runs_stays_until_it_ends() {
     };
     let updated = update(&tree, &pages.site(), None, &PLENTY);
     let kept = program.is_file();
+    let tree = tree_at(&tree.root, NEW);
+    let again = std::time::Instant::now();
+    let used = super::archive::remove_unused(&tree);
+    let again = again.elapsed();
     let _ = vm.kill();
     let _ = vm.wait();
     assert_eq!(updated.unwrap(), Outcome::Updated);
     assert!(kept, "the QEMU a VM runs was removed");
-    let tree = tree_at(&tree.root, NEW);
+    // It is told by its program that runs, with no wait for its folder.
+    assert_eq!(used.unwrap(), 1);
+    assert!(again < Duration::from_secs(5), "{again:?}");
     let current = update(&tree, &pages.site(), None, &PLENTY).unwrap();
     assert_eq!(current, Outcome::Current);
     assert!(!program.exists() && tree.root.join(format!("qemu-{NEW}")).is_dir());
+}
+
+/// A QEMU that nothing runs goes with the update though another program reads a file of it at the
+/// time, as a virus scanner does with a program just run: Windows refuses to move the folder until
+/// it is done.
+#[cfg(windows)]
+#[test]
+fn a_qemu_another_program_reads_goes_too() {
+    let env = Env::new("release-read");
+    let old = unpacked(&env);
+    let root = &old.root;
+    std::fs::rename(root.join("qemu"), root.join(format!("qemu-{OLD}"))).unwrap();
+    std::fs::create_dir(root.join(format!("qemu-{NEW}"))).unwrap();
+    let program = root.join(format!("qemu-{OLD}/bin/qemu-system-x86_64{EXE}"));
+    // Rust's open shares it for everything, a delete too.
+    let read = std::fs::File::open(&program).unwrap();
+    let done = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        drop(read);
+    });
+    let used = super::archive::remove_unused(&tree_at(root, NEW)).unwrap();
+    done.join().unwrap();
+    assert_eq!(used, 0);
+    assert!(!root.join(format!("qemu-{OLD}")).exists());
 }
 
 /// The new programs are run before anything is replaced: a reims-ctl of another version, and a

@@ -138,10 +138,10 @@ pub(crate) fn with_shell<R>(id: u64, f: impl FnOnce(&mut Shell) -> R) -> Option<
 /// Runs `f` on window `id`'s shell when it is not borrowed (an OS drop-target callback can
 /// arrive while SDL's message pump is inside another shell call); `None` when it is or is gone.
 #[cfg_attr(
-    not(target_os = "windows"),
+    not(any(target_os = "windows", target_os = "linux")),
     allow(
         dead_code,
-        reason = "only Windows' own OLE drop target reports live drag points so far"
+        reason = "only the drop targets of Windows and of an X server's windows read it"
     )
 )]
 pub(crate) fn try_with_shell<R>(id: u64, f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
@@ -154,10 +154,10 @@ pub(crate) fn try_with_shell<R>(id: u64, f: impl FnOnce(&mut Shell) -> R) -> Opt
 /// The pointer `client` (in the window's client pixels) over window `id`'s guest image, as the
 /// shell maps a client point: `(display_index, norm_x, norm_y, in_image)`.
 #[cfg_attr(
-    not(target_os = "windows"),
+    not(any(target_os = "windows", target_os = "linux")),
     allow(
         dead_code,
-        reason = "only Windows' own OLE drop target reports live drag points so far"
+        reason = "only the drop targets of Windows and of an X server's windows read it"
     )
 )]
 pub(crate) fn drag_point(id: u64, client: (f64, f64)) -> Option<(u32, f64, f64, bool)> {
@@ -190,7 +190,7 @@ pub(crate) fn try_each_open_mut(mut f: impl FnMut(&mut Shell)) {
 }
 
 /// The id of the window SDL calls `sdl_id`.
-fn window_of(sdl_id: u32) -> Option<u64> {
+pub(crate) fn window_of(sdl_id: u32) -> Option<u64> {
     each_open(|s| (s.sdl_id == sdl_id).then(|| s.window.id()))
         .first()
         .copied()
@@ -380,6 +380,7 @@ pub(crate) fn batch_over() {
                 told = true;
                 if shown {
                     shell.window.surface().exposed();
+                    shell.shown_again();
                 } else {
                     shell.window.surface().set_visible(false);
                 }
@@ -413,6 +414,9 @@ pub(crate) fn event(event: &SDL_Event) {
             event.button.windowID.0
         },
         k if k == SDL_EVENT_MOUSE_WHEEL.0 => unsafe { event.wheel.windowID.0 },
+        k if (SDL_EVENT_PINCH_BEGIN.0..=SDL_EVENT_PINCH_END.0).contains(&k) => unsafe {
+            event.pinch.windowID.0
+        },
         _ => return,
     };
     let Some(id) = window_of(sdl_id) else {
@@ -426,6 +430,13 @@ pub(crate) fn event(event: &SDL_Event) {
 }
 
 impl Shell {
+    /// Tells the display's sink that the window is shown again, or got the keyboard.
+    fn shown_again(&self) {
+        if let Some(sink) = self.window.sink() {
+            sink.shown_again();
+        }
+    }
+
     /// Handles `event`, of type `kind`, for this window; a gain or loss of the keyboard is logged
     /// once the grab and the title have followed it ([`Shell::log_focus`]).
     fn event(&mut self, kind: u32, event: &SDL_Event) {
@@ -445,6 +456,9 @@ impl Shell {
             #[cfg(windows)]
             k if k == SDL_EVENT_WINDOW_MOVED.0 => {
                 os::moved(self);
+                if let Some(sink) = self.window.sink() {
+                    sink.moved();
+                }
                 false
             }
             k if k == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED.0
@@ -478,6 +492,7 @@ impl Shell {
                 false
             }
             k if k == SDL_EVENT_WINDOW_FOCUS_GAINED.0 => {
+                self.shown_again();
                 let held_changed = self.input.focus_gained().held_changed;
                 self.input.host_caps_lock(os::caps_lock());
                 held_changed
@@ -533,7 +548,8 @@ impl Shell {
     /// Sends what the input queued to the host's callbacks, while the window has them
     /// ([`Window::send_each`]), each pointer event telling the window first
     /// ([`Window::pointer_sent`]), and has the OS hold the host's pointer as the input asks
-    /// (`os::apply_hold`).
+    /// (`os::apply_hold`) and, on Windows, the shell's touchpad gestures follow
+    /// (`os::gestures_follow`).
     pub(crate) fn flush(&mut self) {
         self.window
             .send_each(self.input.take(), |callbacks, event| {
@@ -543,6 +559,8 @@ impl Shell {
                 crate::input::send(callbacks, event);
             });
         os::apply_hold(self);
+        #[cfg(windows)]
+        os::gestures_follow(self);
     }
 
     /// The keyboard's grab or the window's focus changed: the OS asks for the grab or lets it go
@@ -597,6 +615,7 @@ impl Shell {
     /// has no screen ([`os::no_screens`]), as while its last one sleeps with its link dropped, the
     /// window keeps the one it was told: the display would tell its guest a shorter list of modes,
     /// and the old one again as the screen wakes, and the guest would lose a rate the person set.
+    /// The display's sink is told of the change too.
     fn tell_screen(&self) {
         if self.closed || os::no_screens() {
             return;
@@ -605,6 +624,9 @@ impl Shell {
             self.window.fills(os::filled_screen(self));
         } else {
             self.window.is_on(os::screen_of(self));
+        }
+        if let Some(sink) = self.window.sink() {
+            sink.screen_changed();
         }
     }
 

@@ -2,9 +2,17 @@
 // from every process. The Mac an x86-64 VM presents has a T2 chip, and the VM has none: Apple's
 // update servers offer such a Mac no macOS update, and offer a VM each one (measured on macOS
 // 15.8.2 and 26.7.2: docs/lessons.md). So softwareupdated, which asks them, sees the VM, and so does
-// the service that prepares an update, which refuses it otherwise (measured on 26.7.2). Everything
-// else keeps the hidden answer: Apple ID's akd among others asks too. No kernel or Graft dependency:
-// tests/vm_present_test.cpp runs the code the kext runs.
+// the service that prepares an update, which refuses it otherwise (measured on 26.7.2).
+//
+// macOS's Bluetooth service, bluetoothd, sees it too where the VM isn't lent the host's Bluetooth.
+// It then leaves the chip alone and runs on. As the Mac it is told it is on, it looks for the chip
+// that Mac has, ends itself after half a minute without it, and launchd starts it again, for as long
+// as the guest runs (measured on 26.7.2). Where the VM is lent the host's Bluetooth, its image names
+// the adapter in the boot arguments, and the service is to find that, so it is told what everything
+// else is. An adapter given to the VM as a USB device is no reason to tell it so: macOS 15.7.9 and
+// 26.7.2 don't use one, and start the service over and over beside it. macOS 11.7.10 does use one,
+// but its service never asks (measured). No kernel or Graft dependency: tests/vm_present_test.cpp
+// runs the code the kext runs.
 #pragma once
 #include <stddef.h>
 #ifdef KERNEL
@@ -47,13 +55,19 @@ static inline bool rgfx_sees_vm(const char *name) {
 	        rgfx_is_process(name, "com.apple.MobileSoftwareUpdate.UpdateBrainService"));
 }
 
+// Whether the process named `name`, as the kernel cuts it, is macOS's Bluetooth service.
+static inline bool rgfx_is_bluetoothd(const char *name) {
+	return name != NULL && rgfx_is_process(name, "bluetoothd");
+}
+
 // Whether a read of the integer oid `oid` is answered 1. `known` is kern.hv_vmm_present's oid once a
 // read of it has come here, which one does early in each boot, as many programs ask: from then on
 // every other oid is passed on after one comparison of pointers, and until then after one of names.
 // Only for kern.hv_vmm_present is `process_name` (void(char *name, size_t size)) called; where there
-// is no process it leaves the name empty, and an empty name doesn't see the VM.
+// is no process it leaves the name empty, and an empty name doesn't see the VM. `lent` says whether
+// the VM is lent the host's Bluetooth.
 template <typename Oid, typename ProcessName>
-static inline bool rgfx_answers_vm(Oid *oid, Oid **known, ProcessName &&process_name) {
+static inline bool rgfx_answers_vm(Oid *oid, Oid **known, ProcessName &&process_name, bool lent) {
 	Oid *const vm = __atomic_load_n(known, __ATOMIC_ACQUIRE);
 	if (__builtin_expect(oid != vm, 1)) {
 		if (vm != NULL || oid == NULL || !rgfx_is_vm_present(oid->oid_name))
@@ -64,5 +78,5 @@ static inline bool rgfx_answers_vm(Oid *oid, Oid **known, ProcessName &&process_
 	}
 	char name[kRgfxProcName] = {};
 	process_name(name, sizeof(name));
-	return rgfx_sees_vm(name);
+	return rgfx_sees_vm(name) || (rgfx_is_bluetoothd(name) && !lent);
 }

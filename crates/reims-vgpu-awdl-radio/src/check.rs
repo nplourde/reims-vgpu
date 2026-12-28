@@ -90,6 +90,7 @@ pub fn driver_s(
     let said: Vec<_> = (cards.iter().zip(about))
         .map(|(card, stands)| Said {
             channels: card.channels,
+            bands: card.bands.clone(),
             place: place(card, &there, Channels::ALL),
             uses: uses(card, &there),
             stands,
@@ -126,13 +127,8 @@ pub struct Stands {
 
 impl Stands {
     /// Whether it stands all these.
-    fn all(&self, uses: &[Use]) -> bool {
-        shown::keeps(&self.driver, uses)
-    }
-
-    /// Whether it stands a connection on any band.
-    fn every(&self) -> bool {
-        shown::on_every_band(&self.driver)
+    fn all(&self, uses: &[Use], mhz: u32) -> bool {
+        shown::beside(&self.driver, uses, mhz)
     }
 
     /// Whether the link stays off it altogether.
@@ -154,6 +150,8 @@ pub fn named(driver: &str) -> String {
 struct Said {
     /// How many channels it has.
     channels: u32,
+    /// The bands it has.
+    bands: Vec<Band>,
     /// Its place for the link, or why it has none.
     place: Result<(u8, u32), No>,
     /// How the computer uses the card itself, and what is known of it beside that.
@@ -164,12 +162,16 @@ struct Said {
 impl Said {
     /// Whether the link has a place there now.
     fn has_a_place(&self) -> bool {
-        !self.stands.stops() && self.place.is_ok() && self.stands.all(&self.uses)
+        !self.stands.stops()
+            && self
+                .place
+                .is_ok_and(|(_, mhz)| self.stands.all(&self.uses, mhz))
     }
 
-    /// Whether it carries the link beside a connection on every band.
+    /// Whether it carries the link beside a connection on every band it has.
     fn keeps(&self) -> bool {
-        self.stands.every() && self.stands.all(&self.uses)
+        shown::on_each_of(&self.stands.driver, &self.bands)
+            && shown::keeps(&self.stands.driver, &self.uses)
     }
 }
 
@@ -204,6 +206,10 @@ fn told(said: &[Said]) -> (String, bool) {
             names(shown(card))
         );
         (says, true)
+    } else if one(&|s| s.stands.driver == shown::AX200 && s.has_a_place()).is_some() {
+        let says = "This computer's Intel AX200 can carry AirDrop for a VM while idle or connected \
+                    on channel 6 at 20 MHz or channel 149 at 20 or 80 MHz.";
+        (says.into(), true)
     } else if one(&Said::has_a_place).is_some() {
         let says = "This computer's Wi-Fi card can carry AirDrop for a VM as long as the computer \
                     doesn't use that card itself, for a connection or a hotspot.";
@@ -218,6 +224,11 @@ fn told(said: &[Said]) -> (String, bool) {
             names(shown(card))
         );
         (says, false)
+    } else if one(&|s| s.stands.driver == shown::AX200 && s.place.is_ok()).is_some() {
+        let says = "AirDrop for VMs is off. The Intel AX200 can share a single connection on \
+                    channel 6 at 20 MHz or channel 149 at 20 or 80 MHz. A hotspot needs the \
+                    card to itself.";
+        (says.into(), false)
     } else if let Some(card) = one(&|s| s.place.is_ok()) {
         let says = format!(
             "AirDrop for VMs is off for now while this computer uses its Wi-Fi card: we haven't \
@@ -284,16 +295,43 @@ mod tests {
     /// uses for one on 6 GHz.
     fn card(channels: u32, place: Result<(u8, u32), No>, shown: bool, used: bool) -> Said {
         let six = Use {
+            width: shown::Width::Twenty,
             connection: true,
             mhz: 6295,
         };
         Said {
             channels,
+            bands: shown::EVERY.into(),
             place,
             uses: if used { vec![six] } else { Vec::new() },
             stands: Stands {
                 driver: if shown { "mac80211_hwsim" } else { "iwlmld" }.into(),
             },
+        }
+    }
+
+    #[test]
+    fn the_ax200_reports_the_same_limit_the_service_applies() {
+        let mut its = card(2, PLACE, false, false);
+        its.stands.driver = shown::AX200.into();
+        its.uses.push(Use {
+            connection: true,
+            mhz: 2437,
+            width: shown::Width::Twenty,
+        });
+        for (channel, mhz) in [(6, 2437), (149, 5745)] {
+            its.place = Ok((channel, mhz));
+            its.uses[0].mhz = mhz;
+            use shown::Width::{Eighty, Other, Twenty};
+            for width in [Twenty, Eighty(5775), Other] {
+                its.uses[0].width = width;
+                let (says, can) = told(std::slice::from_ref(&its));
+                assert_eq!(
+                    can,
+                    width == Twenty || channel == 149 && width == Eighty(5775)
+                );
+                assert!(says.contains("channel 6 at 20 MHz or channel 149 at 20 or 80 MHz"));
+            }
         }
     }
 
@@ -335,6 +373,7 @@ mod tests {
             let mut shown = card(2, PLACE, false, false);
             shown.stands.driver = "mac80211_hwsim".into();
             shown.uses = vec![Use {
+                width: shown::Width::Twenty,
                 connection,
                 mhz: 2437,
             }];
@@ -372,7 +411,14 @@ mod tests {
         let on = |mhz: &[u32], connection| {
             let mut its = card(2, PLACE, false, false);
             its.stands.driver = shown::tests::SOME.into();
-            its.uses = mhz.iter().map(|&mhz| Use { connection, mhz }).collect();
+            its.uses = mhz
+                .iter()
+                .map(|&mhz| Use {
+                    connection,
+                    mhz,
+                    width: shown::Width::Twenty,
+                })
+                .collect();
             told(&[its])
         };
         for (mhz, connection, can) in [
@@ -392,6 +438,18 @@ mod tests {
             };
             assert_eq!((did, says.contains(part)), (can, true), "{mhz:?}: {says}");
         }
+    }
+
+    #[test]
+    fn a_card_that_was_shown_on_every_band_it_has_is_told_as_one_that_can() {
+        let mut its = card(2, PLACE, false, false);
+        its.stands.driver = shown::tests::SOME.into();
+        its.bands = vec![Band::Two, Band::Five];
+        let (says, can) = told(&[its]);
+        assert!(
+            can && says.ends_with("beside its own connection."),
+            "{says}"
+        );
     }
 
     #[test]

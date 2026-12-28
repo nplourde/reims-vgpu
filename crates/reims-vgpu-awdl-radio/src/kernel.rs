@@ -21,6 +21,7 @@ mod command {
     pub const DEL_INTERFACE: u8 = 8;
     pub const START_AP: u8 = 15;
     pub const STOP_AP: u8 = 16;
+    pub const GET_STATION: u8 = 17;
     pub const NEW_STATION: u8 = 19;
     pub const DEL_STATION: u8 = 20;
     pub const SET_BSS: u8 = 25;
@@ -39,6 +40,7 @@ mod given {
     pub const STA_AID: u16 = 16;
     pub const STA_LISTEN_INTERVAL: u16 = 18;
     pub const STA_SUPPORTED_RATES: u16 = 19;
+    pub const STA_INFO: u16 = 21;
     pub const BASIC_RATES: u16 = 36;
     pub const QUEUES: u16 = 37;
     pub const SCAN_FREQUENCIES: u16 = 44;
@@ -48,7 +50,6 @@ mod given {
     pub const AP_ISOLATE: u16 = 96;
     pub const HIDDEN_SSID: u16 = 126;
     pub const SPLIT_WIPHY_DUMP: u16 = 174;
-    pub const WDEV: u16 = 153;
     pub const SOCKET_OWNER: u16 = 204;
 }
 
@@ -81,6 +82,13 @@ const NO_ARP: u32 = 0x80;
 /// an access point has to have some. They are no rarer, as the kernel keeps every frame for all until
 /// the next one while a node says that it sleeps, which anyone near can say in a node's name.
 const BEACON: u16 = 1_000;
+/// The highest number that a node gets, and so the most nodes that the card knows at once: one less than a
+/// guest's end keeps. It is chosen with care and no limit that was measured. The firmware of an AX200 stopped at
+/// 1000, with 16 next to that in its report, and took 1 (measured); what the 16 is, and what becomes of
+/// numbers between, isn't known. Linux 7.3's iwlwifi hands the number on as it is (`assoc_id` in
+/// iwlwifi/mvm/mld-sta.c), so nothing checks it before the card. Of the other drivers mt7921 refuses more than
+/// 20 (read).
+pub const MOST_PLACE: u16 = 15;
 /// The rates each node has, 6 to 54 Mbit/s in halves of one: those of both bands.
 const RATES: [u8; 8] = [0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108];
 /// The group's name, which its beacon leaves out. Wi-Fi Direct's all begin so.
@@ -139,7 +147,26 @@ fn resized(index: u32, mtu: u32) -> Vec<u8> {
 pub struct Wifi {
     socket: Socket,
     family: u16,
+    /// For tests: what gives the next questions for the interfaces their answers, before the kernel is
+    /// asked.
+    #[cfg(test)]
+    pub lists: std::collections::VecDeque<Answers>,
+    /// For tests: what is told of each command that the kernel is given.
+    #[cfg(test)]
+    pub given: Option<Box<dyn FnMut(u8) + Send>>,
+    /// For tests: whether a card takes all of them, in place of the kernel. An interface has the
+    /// number of its kind there.
+    #[cfg(test)]
+    pub takes: bool,
 }
+
+/// For tests: what [`Wifi::given`] is told of an interface that goes down, which is no command of nl80211's.
+#[cfg(test)]
+pub const LOWERS: u8 = 0;
+
+/// For tests: what is done as the kernel is asked for the interfaces, and its answer.
+#[cfg(test)]
+pub type Answers = Box<dyn FnOnce() -> io::Result<Vec<Interface>> + Send>;
 
 /// The number of generic netlink's family nl80211, and of its groups by their names.
 fn family(socket: &mut Socket) -> io::Result<(u16, Vec<(String, u32)>)> {
@@ -195,12 +222,62 @@ pub fn searches() -> io::Result<Socket> {
 fn events_of(names: &[&str]) -> io::Result<Socket> {
     let mut socket = Socket::new(libc::NETLINK_GENERIC)?;
     let (_, groups) = family(&mut socket)?;
-    for (name, group) in groups {
-        if names.contains(&&*name) {
-            socket.join(group)?;
-        }
+    for group in all_of(names, &groups)? {
+        socket.join(group)?;
     }
     Ok(socket)
+}
+
+/// The numbers of the groups with these names. Events of which some are never told are worse than none.
+fn all_of(names: &[&str], groups: &[(String, u32)]) -> io::Result<Vec<u32>> {
+    let of = |name: &&str| groups.iter().find(|(its, _)| its == name);
+    let numbers = names.iter().map(|name| of(name).map(|(_, number)| *number));
+    let all: Option<Vec<_>> = numbers.collect();
+    all.ok_or_else(|| io::Error::new(ErrorKind::NotFound, "this kernel doesn't tell of all of it"))
+}
+
+/// A network that an interface of the host's is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Joined {
+    /// Whether the access point let the interface in, its keys agreed on where it has any. None where the
+    /// driver doesn't say.
+    pub let_in: Option<bool>,
+    /// How far apart the access point's beacons are, in 1024 us, where the driver says so.
+    pub every: Option<u16>,
+}
+
+impl Joined {
+    /// What an answer says of the access point there. None of another computer that the interface talks
+    /// to past it.
+    fn read(answer: &[u8]) -> Option<Joined> {
+        // NL80211_STA_INFO_BSS_PARAM and in it NL80211_STA_BSS_PARAM_BEACON_INTERVAL, and
+        // NL80211_STA_INFO_STA_FLAGS: which flags are known, and which of them are set.
+        const NETWORK: u16 = 15;
+        const EVERY: u16 = 5;
+        const FLAGS: u16 = 17;
+        const AUTHORIZED: u32 = 1 << 1;
+        const PAST_IT: u32 = 1 << 6;
+        const ASSOCIATED: u32 = 1 << 7;
+        const IN: u32 = AUTHORIZED | ASSOCIATED;
+        let find = |of: &[u8], wanted: u16| {
+            let (_, value) = read(of).find(|(kind, _)| *kind == wanted)?;
+            Some(value.to_vec())
+        };
+        let info = find(answer, given::STA_INFO)?;
+        let flags = find(&info, FLAGS).unwrap_or_default();
+        let (known, set) = flags.split_at_checked(4).unwrap_or_default();
+        let is = number(known).unwrap_or(0) & number(set).unwrap_or(0);
+        if is & PAST_IT != 0 {
+            return None;
+        }
+        let every = find(&info, NETWORK).and_then(|of| find(&of, EVERY));
+        let every = every.and_then(|of| Some(u16::from_ne_bytes(*of.first_chunk()?)));
+        let says = number(known).is_some_and(|known| known & IN == IN);
+        Some(Joined {
+            let_in: says.then_some(is & IN == IN),
+            every: every.filter(|every| *every > 0),
+        })
+    }
 }
 
 impl Wifi {
@@ -211,7 +288,16 @@ impl Wifi {
     pub fn new() -> io::Result<Wifi> {
         let mut socket = Socket::new(libc::NETLINK_GENERIC)?;
         let (family, _) = family(&mut socket)?;
-        Ok(Wifi { socket, family })
+        Ok(Wifi {
+            socket,
+            family,
+            #[cfg(test)]
+            lists: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            given: None,
+            #[cfg(test)]
+            takes: false,
+        })
     }
 
     /// One whose questions are for a family that the kernel has none of, so it refuses each.
@@ -220,10 +306,21 @@ impl Wifi {
         Wifi {
             socket: Socket::new(libc::NETLINK_GENERIC).unwrap(),
             family: 0x3ff,
+            lists: std::collections::VecDeque::new(),
+            given: None,
+            takes: false,
         }
     }
 
     fn ask(&mut self, command: u8, flags: u16, a: &Attributes) -> io::Result<Vec<Vec<u8>>> {
+        #[cfg(test)]
+        if let Some(given) = &mut self.given {
+            given(command);
+        }
+        #[cfg(test)]
+        if self.takes {
+            return Ok(Vec::new());
+        }
         let body = [&[command, 0, 0, 0][..], a.bytes()].concat();
         let mut answers = self.socket.ask(self.family, flags, &body)?;
         for answer in &mut answers {
@@ -248,10 +345,26 @@ impl Wifi {
     /// Every card's interfaces.
     ///
     /// # Errors
-    /// The kernel's.
+    /// The kernel's, or that one of them can't be read: a list that leaves one out says something else.
     pub fn interfaces(&mut self) -> io::Result<Vec<Interface>> {
+        #[cfg(test)]
+        if let Some(answers) = self.lists.pop_front() {
+            return answers();
+        }
         let answers = self.ask(command::GET_INTERFACE, LIST, &Attributes::default())?;
-        Ok(answers.iter().filter_map(|m| Interface::read(m)).collect())
+        let all: Option<Vec<_>> = answers.iter().map(|m| Interface::read(m)).collect();
+        all.ok_or_else(|| ErrorKind::InvalidData.into())
+    }
+
+    /// What the kernel has of the network that the host's interface numbered `index` is on, None where
+    /// it is on none. Some drivers ask the card for that.
+    ///
+    /// # Errors
+    /// The kernel's, the driver's among them.
+    pub fn joined(&mut self, index: u32) -> io::Result<Option<Joined>> {
+        let a = Attributes::default().number(attribute::IFINDEX, index);
+        let answers = self.ask(command::GET_STATION, LIST, &a)?;
+        Ok(answers.iter().find_map(|answer| Joined::read(answer)))
     }
 
     /// Makes an interface of `kind` on a card, up, that is gone with this socket. Its number.
@@ -263,6 +376,10 @@ impl Wifi {
             .with(attribute::MAC, &at.0)
             .with(given::SOCKET_OWNER, &[]);
         let answers = self.ask(command::NEW_INTERFACE, 0, &a)?;
+        #[cfg(test)]
+        if self.takes {
+            return Ok(kind);
+        }
         let made = answers.first().and_then(|m| Interface::read(m));
         let index = made.and_then(|i| i.index);
         let index = index.ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
@@ -306,7 +423,8 @@ impl Wifi {
     }
 
     /// Makes the hidden group owner at `at` on the card numbered `card`, on the channel numbered
-    /// `channel` at `mhz`, and gives its number.
+    /// `channel` at `mhz`, and gives its number. None where the host `joins` a network meanwhile: it is
+    /// gone again then, and has taken no channel or left it.
     ///
     /// # Errors
     /// The kernel's, the driver's among them.
@@ -316,11 +434,19 @@ impl Wifi {
         at: Address,
         channel: u8,
         mhz: u32,
-    ) -> io::Result<u32> {
+        mut joins: impl FnMut() -> bool,
+    ) -> io::Result<Option<u32>> {
         let [name, _] = names(card);
         let index = self.make(card, GROUP_OWNER, &name, at)?;
-        self.begin(index, at, channel, mhz)?;
-        Ok(index)
+        if !joins() {
+            self.begin(index, at, channel, mhz)?;
+            if !joins() {
+                return Ok(Some(index));
+            }
+            self.stop(index)?;
+        }
+        self.delete(index)?;
+        Ok(None)
     }
 
     /// Has the group owner numbered `owner`, at `at`, begin on the channel numbered `channel` at
@@ -392,11 +518,14 @@ impl Wifi {
     }
 
     /// Makes the node at `peer` known to the card as one of the group owner's, by the number
-    /// `place`, which each has its own of.
+    /// `place`, which each has its own of, from 1 to [`MOST_PLACE`].
     ///
     /// # Errors
-    /// The kernel's, the driver's among them.
+    /// The kernel's, the driver's among them. Another number is refused here, and nothing asked.
     pub fn know(&mut self, owner: u32, peer: Address, place: u16) -> io::Result<()> {
+        if !(1..=MOST_PLACE).contains(&place) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         // It may be sent data at once: the kernel then takes it as one that joined.
         let authorized = [2_u32.to_ne_bytes(), 2_u32.to_ne_bytes()].concat();
         let a = Attributes::default()
@@ -426,7 +555,7 @@ impl Wifi {
     /// # Errors
     /// The kernel's.
     pub fn stop_search(&mut self, device: u64) -> io::Result<()> {
-        let a = Attributes::default().with(given::WDEV, &device.to_ne_bytes());
+        let a = Attributes::default().with(attribute::WDEV, &device.to_ne_bytes());
         match self.ask(command::ABORT_SCAN, 0, &a) {
             Err(e) if e.raw_os_error() != Some(libc::ENOENT) => Err(e),
             _ => Ok(()),
@@ -434,15 +563,34 @@ impl Wifi {
     }
 
     /// Has the host's interface numbered `index` listen on the channel at `mhz` for a moment, and
-    /// waits for the end of it.
+    /// waits for the end of it. Whether it did, and not where the host `joins` a network: that is asked
+    /// right before the card is, with nothing left to wait for in between.
     ///
     /// # Errors
     /// The kernel's, that the card gave the scan up, or that it didn't end within `wait`.
-    pub fn scan(&mut self, index: u32, mhz: u32, wait: Duration) -> io::Result<()> {
+    pub fn scan(
+        &mut self,
+        index: u32,
+        mhz: u32,
+        wait: Duration,
+        joins: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
         let mut events = Socket::new(libc::NETLINK_GENERIC)?;
         let (_, groups) = family(&mut events)?;
         let group = groups.iter().find(|(name, _)| name == "scan");
         events.join(group.ok_or(ErrorKind::NotFound)?.1)?;
+        self.scan_heard(&events, index, mhz, wait, joins)
+    }
+
+    /// [`Wifi::scan`] once `events` tells of its end.
+    fn scan_heard(
+        &mut self,
+        events: &Socket,
+        index: u32,
+        mhz: u32,
+        wait: Duration,
+        joins: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
         // With no names to ask for, it sends nothing.
         let a = Attributes::default()
             .number(attribute::IFINDEX, index)
@@ -450,6 +598,9 @@ impl Wifi {
                 given::SCAN_FREQUENCIES,
                 &Attributes::default().number(1, mhz),
             );
+        if joins() {
+            return Ok(false);
+        }
         self.ask(command::TRIGGER_SCAN, 0, &a)?;
         let ended = events.event(wait, |body| {
             let (head, attributes) = body.split_at_checked(4)?;
@@ -462,20 +613,18 @@ impl Wifi {
             }
         });
         match ended {
-            Some(true) => Ok(()),
+            Some(true) => Ok(true),
             Some(false) => Err(ErrorKind::Interrupted.into()),
             None => Err(ErrorKind::TimedOut.into()),
         }
     }
 
     /// The addresses of the access points that the host's interfaces heard of late, those they are
-    /// connected to among them. It asks for what the kernel knows, and has no card listen for it.
-    ///
-    /// # Errors
-    /// The kernel's.
-    pub fn networks(&mut self) -> io::Result<Vec<Address>> {
+    /// connected to among them, where the interfaces are `there`. It asks for what the kernel knows,
+    /// and has no card listen for it.
+    pub fn networks(&mut self, there: &[Interface]) -> Vec<Address> {
         let mut found = Vec::new();
-        for i in self.interfaces()? {
+        for i in there {
             let (STATION, Some(index)) = (i.kind, i.index) else {
                 continue;
             };
@@ -484,7 +633,7 @@ impl Wifi {
             let answers = self.ask(command::GET_SCAN, LIST, &a).unwrap_or_default();
             found.extend(answers.iter().filter_map(|a| access_point(a)));
         }
-        Ok(found)
+        found
     }
 
     /// Deletes one of the service's interfaces, by its number.
@@ -494,6 +643,28 @@ impl Wifi {
     pub fn delete(&mut self, index: u32) -> io::Result<()> {
         let a = Attributes::default().number(attribute::IFINDEX, index);
         self.ask(command::DEL_INTERFACE, 0, &a).map(drop)
+    }
+
+    /// Has the interface numbered `index` go down. It stays until it is deleted.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub fn lower(&mut self, index: u32) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            if let Some(given) = &mut self.given {
+                given(LOWERS);
+            }
+            if self.takes {
+                return Ok(());
+            }
+        }
+        let mut link = vec![0; 4];
+        link.extend(index.to_ne_bytes());
+        link.extend(0_u32.to_ne_bytes());
+        link.extend(UP.to_ne_bytes());
+        let mut route = Socket::new(libc::NETLINK_ROUTE)?;
+        route.ask(CHANGE_LINK, 0, &link).map(drop)
     }
 }
 
@@ -584,6 +755,83 @@ mod tests {
     use reims_vgpu_awdl::frame::{LONGEST_PACKET, write_data};
 
     #[test]
+    fn a_node_s_number_is_one_that_every_card_takes() {
+        let mut wifi = Wifi::of_none();
+        wifi.takes = true;
+        let (tells, given) = std::sync::mpsc::channel();
+        wifi.given = Some(Box::new(move |command| tells.send(command).unwrap()));
+        let node = Address([2, 0, 0, 0, 0, 1]);
+        for place in [0, 16, 17, 1000, u16::MAX] {
+            let e = wifi.know(1, node, place).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::EINVAL), "{place}");
+        }
+        assert_eq!(given.try_iter().count(), 0, "the kernel is asked nothing");
+        for place in 1..=15 {
+            wifi.know(1, node, place).unwrap();
+        }
+        assert_eq!(given.try_iter().count(), 15);
+    }
+
+    /// The answer is shaped as `nl80211_send_station` does: a computer that this one talks to past its
+    /// access point is listed next to that.
+    #[test]
+    fn an_access_point_let_the_computer_in_once_both_flags_are_known_and_set() {
+        let answer = |known: u32, set: u32, every: Option<u16>| {
+            let flags = [known.to_ne_bytes(), set.to_ne_bytes()].concat();
+            let info = Attributes::default().with(1, &[0; 4]).with(17, &flags);
+            let info = match every {
+                Some(every) => {
+                    let of = Attributes::default().with(4, &[1]);
+                    info.nest(15, &of.with(5, &every.to_ne_bytes()))
+                }
+                None => info,
+            };
+            let of = Attributes::default().number(3, 4).with(6, &[2; 6]);
+            Joined::read(of.nest(given::STA_INFO, &info).bytes())
+        };
+        let (all, is) = (0xfe, 1 << 1 | 1 << 3 | 1 << 5 | 1 << 7);
+        let joined = |let_in, every| Some(Joined { let_in, every });
+        assert_eq!(answer(all, is, Some(200)), joined(Some(true), Some(200)));
+        assert_eq!(answer(all, is, None), joined(Some(true), None));
+        assert_eq!(answer(all, is, Some(0)), joined(Some(true), None));
+        for set in [is & !2, is & !0x80] {
+            assert_eq!(answer(all, set, None), joined(Some(false), None));
+        }
+        // A driver that doesn't know of a flag says nothing by leaving it out.
+        for known in [all & !2, all & !0x80, 0] {
+            assert_eq!(answer(known, is & known, None), joined(None, None));
+        }
+        assert_eq!(answer(all, is | 1 << 6, None), None);
+        assert_eq!(Joined::read(&[]), None);
+    }
+
+    #[test]
+    fn events_are_all_told_of_or_none() {
+        let groups = [("config", 1), ("scan", 2), ("mlme", 3)];
+        let groups = groups.map(|(name, of)| (name.to_owned(), of));
+        let all = all_of(&["mlme", "config", "scan"], &groups).unwrap();
+        assert_eq!(all, [3, 1, 2]);
+        assert!(all_of(&["mlme", "config", "scan"], &groups[..2]).is_err());
+    }
+
+    /// A join may begin while the kernel is asked how to hear of the end.
+    #[test]
+    fn a_card_that_the_host_joins_a_network_with_is_not_asked_for_a_scan() {
+        for joins in [true, false] {
+            let (ours, _kernel) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let events = Socket::made_up(ours.into());
+            let (tells, given) = std::sync::mpsc::channel();
+            let mut wifi = Wifi::of_none();
+            wifi.given = Some(Box::new(move |command| tells.send(command).unwrap()));
+            let scanned = wifi.scan_heard(&events, 3, 2437, Duration::ZERO, || joins);
+            assert_eq!(scanned.ok(), joins.then_some(false));
+            let given: Vec<_> = given.try_iter().collect();
+            let asked = [command::TRIGGER_SCAN];
+            assert_eq!(given, if joins { &[][..] } else { &asked });
+        }
+    }
+
+    #[test]
     fn a_scan_s_answer_has_an_access_point() {
         let bss = Attributes::default()
             .number(2, 5180)
@@ -658,5 +906,13 @@ mod tests {
         assert_eq!(of(&action, 1), b"gact\0");
         let what = of(&of(&action, 2), 2);
         assert_eq!(what, [0, 0, 2, 0, 0].map(u32::to_ne_bytes).as_flattened());
+    }
+
+    /// The kernel keeps every frame for all until the next beacon while a node says that it sleeps,
+    /// and a guest's action frame is of no use much later.
+    #[test]
+    fn the_group_owner_says_that_it_beacons_every_second() {
+        let every = u16::from_le_bytes(beacon(Address::ALL, 6)[32..34].try_into().unwrap());
+        assert!((900_000..1_100_000).contains(&(u32::from(every) * 1024)));
     }
 }

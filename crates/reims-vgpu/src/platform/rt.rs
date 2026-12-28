@@ -61,6 +61,10 @@ impl ApiPlatform for RtPlatform {
         crate::singleton::made().is_some_and(|made| Arc::ptr_eq(made, platform))
     }
 
+    fn keep_code_in_memory(&self, device: &<Self as Platform>::Device) {
+        reims_vgpu_vulkan::os::keep_code_in_memory(device.driver_function());
+    }
+
     /// The files behind the map's ranges, registered while the device lives
     /// ([`lease_guest_ram`]): on Linux the views of a pages block's guest pages, an
     /// app's no-copy memory, are mapped from them, and where the GPU takes no pointer to those
@@ -99,10 +103,18 @@ impl ApiPlatform for RtPlatform {
         Some(Arc::new(import_view))
     }
 
-    /// On Windows, whose kernel probes the pages a driver imports by their pointer: the first byte
-    /// of each is read and written back, at every import of them (**measured** on an Intel GPU;
-    /// `graphics::decode::surface_cache::shapes`, "The hold"), whichever driver asks, as far as
-    /// measured. So a second import of pages undoes the GPU's writes through the first too. Not on
+    /// rt's zero-remap import of a pages block's host RAM runs directly into a known Shared copy
+    /// block ([`import_view_runs`]).
+    fn view_run_imports(&self) -> Option<ViewRunImports<RtPlatform>> {
+        Some(Arc::new(import_view_runs))
+    }
+
+    /// On Windows, where the first byte of each page a driver imports by its pointer is read and
+    /// written back, at every import of it (**measured** on an Intel GPU, with Vulkan alone;
+    /// `graphics::decode::surface_cache::shapes`, "The hold"). That it is Windows' kernel, as it
+    /// probes the pages for writing, and so the same for every driver, is supposed: no other
+    /// driver was measured, and every Windows host is taken to do it. So a second import of pages
+    /// undoes the GPU's writes through the first too. Not on
     /// Linux: with the GPU filling pages through one import while a second of them was made, none
     /// of 18,419 rounds lost a byte on RADV (Radeon 780M) nor of 7,127 on NVIDIA's driver
     /// (RTX 2080), nor did a CPU's write during the import on either (**measured**). Not run on
@@ -285,6 +297,35 @@ fn import_view(
     let sel = "newBufferWithBytesNoCopy:length:options:deallocator:";
     let imported = rt_platform::import_known(device, sel, first, length, access, then);
     let (block, _, at) = imported?;
+    let (forget, switch) = known_view_controls(device, block, at);
+    Some((at, forget, switch))
+}
+
+/// rt's zero-remap import of guest RAM runs `runs` (`length` bytes total) directly into a known
+/// Shared copy block (`rt_platform::import_known_runs`).
+fn import_view_runs(
+    device: &<RtPlatform as Platform>::Device,
+    runs: &[(HostPtr, u64)],
+    length: u64,
+    access: PagesAccess,
+    then: Box<dyn FnOnce() + Send>,
+) -> Option<ViewRunImport> {
+    let sel = "newBufferWithBytesNoCopy:length:options:deallocator:";
+    // SAFETY: `SurfaceView::new_scattered` holds `Lease` until `then` runs, keeping every run in
+    // guest RAM mapped readable (and writable when `!access.read_only()`) for the import's life.
+    let imported =
+        unsafe { rt_platform::import_known_runs(device, sel, runs, length, access, then) };
+    let (block, copy_ptr, at) = imported?;
+    let (forget, switch) = known_view_controls(device, block, at);
+    Some((at, copy_ptr, forget, switch))
+}
+
+/// Builds the `forget` closure and [`KnownSwitch`] for a known view import `block` at `at`.
+fn known_view_controls(
+    device: &<RtPlatform as Platform>::Device,
+    block: rt_platform::RtBlock,
+    at: u64,
+) -> (Box<dyn FnOnce() + Send>, KnownSwitch) {
     let (known, id) = (device.known_blocks().clone(), block.id);
     drop(block);
     // The block's handle while it is forgotten for now, to know it again by.
@@ -309,7 +350,7 @@ fn import_view(
             },
         }
     });
-    Some((at, forget, switch))
+    (forget, switch)
 }
 
 /// rt's refusal of a shape's image in place for `why`, its rows `bytes_per_row` apart: kept for

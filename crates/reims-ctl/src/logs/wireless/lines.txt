@@ -224,15 +224,20 @@ left out: frames for a node the card doesn't take: {error}
 left out: frames longer than the link has
 left out: {n} refused, {n} past the share, {n} longer than the kernel takes, {n} not sent, {n} to nodes the card won't know, {n} to nodes that aren't there, {n} too long to hear
 left out: {n} refused, {n} past the share, {n} not sent, {n} to nodes the card won't know, {n} to nodes that aren't there, {n} too long to hear
+sent: {n} frames for one node, {n} acknowledged, {n} sent again, {n} Mbit/s and {n} us each, {rates}
 sent: {n} frames for one node, {n} acknowledged, {n} sent again, {n} Mbit/s and {n} us each
 data heard for the VM: {n} frames, {n} sent again, {rates}
 data heard for the VM: {n} frames, {n} sent again
+unread frames for the VM: {n} with another header, {n} short, {n} with broken elements, {n} long, {n} with another protocol
 what nodes near said of themselves: {n} frames, {n} sent again, {rates}
 what nodes near said of themselves: {n} frames, {n} sent again
 a node asks for block acknowledgement, which the direct link has none of
+a transfer over the direct link: {n} ms, {n} KB came in {n} frames, {n} of them sent again, {n} KB went in {n} frames, {n} times again, {n} of them not acknowledged; the other device was there in {n} to {n} of {n} slots, {n} in the mean, with {n} changes; its plan by slot was {n} {n} {n} {n} {n} {n} {n} {n} {n} {n} {n} {n} {n} {n} {n} {n} in {n} of {n} words; it asked for block acknowledgement {n} times, {n} of them again, took {n} answers, and waited {n} ms at most with its data; it was heard {n} times, with {n} ms of silence at most; {n} of the VM's frames waited, {n} us in the mean and {n} ms at most for the card, {n} us and {n} ms for their share of the air, and {n} too long; the card had one for {n} us in the mean and {n} ms at most
+a transfer over the direct link: {n} ms, {n} KB came in {n} frames, {n} of them sent again, {n} KB went in {n} frames, {n} times again, {n} of them not acknowledged; the other device was there in {n} to {n} of {n} slots, {n} in the mean, with {n} changes; it asked for block acknowledgement {n} times, {n} of them again, took {n} answers, and waited {n} ms at most with its data; it was heard {n} times, with {n} ms of silence at most; {n} of the VM's frames waited, {n} us in the mean and {n} ms at most for the card, {n} us and {n} ms for their share of the air, and {n} too long; the card had one for {n} us in the mean and {n} ms at most
 block acknowledgement was asked for {n} times, {n} of them by another network's address, {n} declined
 the host's Wi-Fi is not watched: {error}
 the host's searches are not watched: {error}
+the kernel lost some of what it said of the host's Wi-Fi
 the Wi-Fi card doesn't stop the host's search for networks: {error}
 the host's searches for networks wait while a file goes over the link
 the host's searches stopped: {n}
@@ -240,13 +245,14 @@ an interface of an earlier run was still there
 a VM's process sent what is no message
 the Wi-Fi card is tried once
 the Wi-Fi card was tried: {found}
+a try of the Wi-Fi card took {n} seconds and came to nothing: {hidden}
 the Wi-Fi card is left alone until the computer starts again: it didn't say what became of its frames, or ended the direct link by itself
+the Wi-Fi card is left alone until the computer starts again: trying it took {n} seconds, and came to nothing: {hidden}
 the Wi-Fi card is left alone from now on: it stopped, or the connection was lost
-the Wi-Fi card stopped working with a VM's direct link, and gets none any more
-the Wi-Fi card stopped with a VM's direct link, and works again: it gets none any more
 the Wi-Fi card crashed with a VM's direct link: it gets none any more
 the host's own connection, beside a VM's direct link: {over}
 the host's own connection was lost as the Wi-Fi card took a VM's direct link: the card gets none any more
+the host's own connection was lost soon after the Wi-Fi card took a VM's direct link, {n} times in an hour
 what was found out about the Wi-Fi card is not kept: {error}
 the Wi-Fi card is shared with a VM's direct link, on channel {n}
 no radio for a VM's direct link: {why}
@@ -254,8 +260,8 @@ no radio for a VM's direct link: the kernel: {error}
 no radio for a VM's direct link: no thread to try the card on: {error}
 no radio for a VM's direct link: the Wi-Fi card doesn't take the direct link: {error}
 no radio for a VM's direct link: {error}
-the Wi-Fi card isn't asked whether it still works: {error}
 the Wi-Fi card is the host's alone again: {end}
+the direct link ends, and may still be on the Wi-Fi card: {end}
 a VM's process doesn't read what its link hears
 a VM's packets longer than {n} bytes stay off its direct link: the kernel leaves its interface at 1500: {error}
 the Wi-Fi card doesn't take the direct link: {error}
@@ -277,16 +283,22 @@ thread '{hidden}
 
 [why]
 the Wi-Fi card stopped working with it
-the Wi-Fi card doesn't say what becomes of its frames, or ends it by itself
+the Wi-Fi card doesn't answer in time, doesn't say what becomes of its frames, or ends it by itself
 the Wi-Fi card stopped with it once, or the host's own connection was lost
 the host uses the Wi-Fi card itself, and its driver {driver} wasn't shown to stand both
 the host uses the Wi-Fi card itself, and its driver wasn't shown to stand both
 a Wi-Fi card with the driver {driver} may stop for good with it
 the kernel doesn't name the Wi-Fi card's driver
 the computer used it a moment ago. Wait a minute, and start the VM again
+its driver reported a fault some minutes ago. Wait five minutes, and start the VM again
+the computer lost its connection twice in the last hour, right after AirDrop had begun to share the card. Connect the computer by cable and disconnect it from Wi-Fi, or start the VM again in an hour
 the Wi-Fi card's driver refuses it
 the Wi-Fi card is being tried
 the host joins a network, or is about to
+the host's Wi-Fi just changed, or can't be asked
+the Wi-Fi card's driver doesn't say whether the computer's connection is ready
+the last link is still on its card
+what the host's Wi-Fi does can't be watched
 the Wi-Fi card has one channel, and the computer's connection needs it
 the Wi-Fi card's driver has no second link beside a connection
 the Wi-Fi card's driver doesn't let programs listen to other devices
@@ -306,6 +318,11 @@ the host's own connection is gone
 the host uses the card itself
 its frames don't go out there
 it failed to go to a channel
+the host joins a network, or is about to
+the host looks for a better access point of its network
+the host's network goes to another channel
+another interface came to the card
+the kernel took the link off it
 
 [over]
 ended, with no reason given
@@ -316,8 +333,8 @@ lost, reason {n} from this computer
 
 [rate]
 older rate {n}
-802.11n MCS {n}
-802.11ac MCS {n} x{n}
+802.11n MCS {n} at {n} MHz
+802.11ac MCS {n} x{n} at {n} MHz
 
 [off]
 It stays off channel {n}, where the computer is connected: the connection takes neighbouring channels in, and the rules for this place let the card only listen on one of them.
@@ -325,10 +342,11 @@ It stays off channel {n} until the computer's connection changes: the card gave 
 
 [found]
 Can
-Alone
+Beside
 Cannot
 Lost
 Silent
+Anew
 Hung
 
 [bands]
@@ -337,6 +355,15 @@ Hung
 5
 
 [card]
+This computer's Intel AX200 can carry AirDrop for a VM while idle or connected on channel 6 at 20 MHz or channel 149 at 20 or 80 MHz.
+This computer's Intel AX200 can carry AirDrop for a VM while idle or connected on channel 6 at 20 MHz or channel 149 at 20 or 80 MHz. {off}
+AirDrop for VMs is off. The Intel AX200 can share a single connection on channel 6 at 20 MHz or channel 149 at 20 or 80 MHz. A hotspot needs the card to itself.
+This computer's Intel AX200 can carry AirDrop for a VM while idle or connected on channel 6 or 149 at 20 MHz.
+This computer's Intel AX200 can carry AirDrop for a VM while idle or connected on channel 6 or 149 at 20 MHz. {off}
+AirDrop for VMs is off. The Intel AX200 can share a single connection on channel 6 or 149 at 20 MHz. A hotspot needs the card to itself.
+This computer's Intel AX200 can carry AirDrop for a VM while idle or connected on channel 6 at 20 MHz.
+This computer's Intel AX200 can carry AirDrop for a VM while idle or connected on channel 6 at 20 MHz. {off}
+AirDrop for VMs is off while the Intel AX200 is in use outside channel 6 at 20 MHz or serves a hotspot.
 This computer's Wi-Fi card can carry AirDrop for a VM beside its own connection.
 This computer's Wi-Fi card can carry AirDrop for a VM only while the computer is connected on channel 6, 44 or 149, as the card has one channel.
 This computer's Wi-Fi card can carry AirDrop for a VM beside its own connection. {off}

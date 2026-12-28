@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
 #include <spawn.h>
 #include <string>
 #include <sys/wait.h>
@@ -92,6 +93,35 @@ int rgfxQueueTimings(int rounds);
 
 @implementation QueueTestSpiHandle
 RGFX_RESOURCE_SPI
+@end
+
+// A handle whose first to go waits up to 5 s for `gQueueTestWaitReturned`, and says whether it came.
+static dispatch_semaphore_t gQueueTestWaitReturned;
+static std::atomic<int> gQueueTestGone{0};
+static std::atomic<bool> gQueueTestWentAfterTheWait{false};
+@interface QueueTestSlowToGo : QueueTestHandle
+@end
+
+@implementation QueueTestSlowToGo
+- (void)dealloc
+{
+	if (gQueueTestGone.fetch_add(1) == 0)
+		gQueueTestWentAfterTheWait.store(
+		    dispatch_semaphore_wait(gQueueTestWaitReturned,
+		                            dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+}
+@end
+
+// A handle that is counted while it lives.
+static std::atomic<int> gQueueTestLiving{0};
+@interface QueueTestCounted : QueueTestHandle
+@end
+
+@implementation QueueTestCounted
+- (void)dealloc
+{
+	gQueueTestLiving.fetch_sub(1);
+}
 @end
 
 // An object of the app's own that an encoder names as a state (none of ours), which a command
@@ -323,8 +353,10 @@ QueueTestHandle *handle(uint64_t objId)
 	return [[QueueTestHandle alloc] initWithObjId:objId device:nil serializer:nullptr];
 }
 
-// A queue over test rings, with or without a reader of its completion ring. The rings and the
-// serialiser are never freed: objects a test lets go may outlive it and post their destroys.
+// A queue over test rings, with or without a reader of its completion ring. The rings, the
+// serialiser and the reader are never freed: objects a test lets go may outlive it and its queue,
+// and post their destroys, or a shared event stop listening on the reader, which in a guest is
+// the device's.
 struct Queue {
 	TestRing &control = *new TestRing(0x10000);
 	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
@@ -349,8 +381,10 @@ struct Queue {
 		                                     maxCount:maxCount
 		                                       device:nil
 		                                   serializer:&ser];
-		if (reader)
+		if (reader) {
 			[queue adoptReplyReader:new RgfxReplyReader(completion.base(), completion.dataSize)];
+			new std::shared_ptr<RgfxReplyReader>([queue sharedReplyReader]);
+		}
 	}
 };
 
@@ -958,6 +992,36 @@ void test_handlers_of_queues_wait_for_each_other()
 	}
 }
 
+// The completion thread sleeps, and so wakes, at user-interactive QoS, whatever class the thread
+// that started it has: threads that wait for a completion cannot raise it.
+void test_the_completion_thread_is_user_interactive()
+{
+	struct Seen {
+		std::atomic<int> qos{-1};
+		std::atomic<bool> closed{false};
+		static RgfxCompletionThread::WaitResult wait(void *context, uint64_t, uint64_t *)
+		{
+			Seen *seen = static_cast<Seen *>(context);
+			seen->qos.store(static_cast<int>(qos_class_self()));
+			while (!seen->closed.load())
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			return RgfxCompletionThread::kStop;
+		}
+	};
+	Seen seen;
+	RgfxCompletionThread thread{&Seen::wait, &seen};
+	std::thread([&] {
+		pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+		CHECK(thread.start());
+	}).join();
+	for (int i = 0; i < 5000 && seen.qos.load() == -1; i++)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	CHECK(seen.qos.load() == static_cast<int>(QOS_CLASS_USER_INTERACTIVE));
+	seen.closed.store(true);
+	while (thread.running())
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
 // After setCompletionQueue:, the queue's scheduled and completed handlers run on the dispatch
 // queue it gave, in the ring's order, as Metal's do (WindowServer sets one on its queues); before
 // it, on the queue's own (labelled com.Metal.CompletionQueueDispatch, as Metal's), and never on
@@ -1093,6 +1157,66 @@ void test_buffers_without_handlers_complete_where_seen()
 		CHECK(handled.status == MTLCommandBufferStatusCompleted);
 		CHECK(behindAtHandler != MTLCommandBufferStatusCompleted);
 		CHECK(behind.status == MTLCommandBufferStatusCompleted);
+	}
+}
+
+// waitUntilCompleted returns once a buffer's completed handlers have run, not behind the release of
+// what it kept, as Metal's does (measured on the M3 Max, oracle_released): the first of its objects
+// to go here waits for the wait to have returned. They have all gone before the queue's next buffer
+// is seen complete, so an app that waits for each buffer never has two buffers' objects still to go.
+// With no handler, delivered by the thread that takes the record, and with one, on the queue's
+// completion queue.
+void test_a_wait_returns_before_what_its_buffer_kept_goes()
+{
+	constexpr int kKept = 1000;
+	for (const bool handler : {false, true}) {
+		@autoreleasepool {
+			Queue q(true);
+			Driven driven({&q});
+			gQueueTestWaitReturned = dispatch_semaphore_create(0);
+			gQueueTestGone.store(0);
+			gQueueTestWentAfterTheWait.store(false);
+			std::atomic<bool> handled{false};
+			std::atomic<bool> *handledp = &handled;
+			__block int goneAtHandler = -1;
+			id<MTLCommandBuffer> cb = nil;
+			@autoreleasepool {
+				cb = [q.queue commandBuffer];
+				NSMutableArray<id<MTLResource>> *kept = [NSMutableArray array];
+				for (int i = 0; i < kKept; i++)
+					[kept addObject:[[QueueTestSlowToGo alloc] initWithObjId:0x1000 + i
+					                                                  device:nil
+					                                              serializer:nullptr]];
+				std::vector<__unsafe_unretained id<MTLResource>> named(kKept);
+				[kept getObjects:named.data() range:NSMakeRange(0, kKept)];
+				id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+				[e useResources:named.data() count:kKept usage:MTLResourceUsageRead];
+				[e endEncoding];
+				if (handler)
+					[cb addCompletedHandler:^(id<MTLCommandBuffer> x) {
+						(void)x;
+						goneAtHandler = gQueueTestGone.load();
+						handledp->store(true);
+					}];
+				[cb commit];
+			}
+			CHECK(gQueueTestGone.load() == 0);
+			const uint64_t s0 = nextSeqno(q);
+			hostComplete(q, *driven.kext, s0, cb);
+			[cb waitUntilCompleted];
+			CHECK(handled.load() == handler);
+			CHECK(!handler || goneAtHandler == 0);
+			CHECK(cb.status == MTLCommandBufferStatusCompleted);
+			dispatch_semaphore_signal(gQueueTestWaitReturned);
+
+			id<MTLCommandBuffer> next = [q.queue commandBuffer];
+			[next commit];
+			const uint64_t s1 = nextSeqno(q);
+			hostComplete(q, *driven.kext, s1, next);
+			[next waitUntilCompleted];
+			CHECK(gQueueTestGone.load() == kKept);
+			CHECK(gQueueTestWentAfterTheWait.load());
+		}
 	}
 }
 
@@ -1239,32 +1363,31 @@ void test_one_queues_handlers_run_in_order()
 	}
 }
 
-// The queue's slot goes back as the completion thread takes a buffer's completion off the ring,
-// not when its handlers run: a completed handler that makes buffers while every slot is held gets
-// one as a later buffer of its queue completes, though that buffer's handlers wait behind it. And
-// a handler's commitAndWaitUntilSubmitted of a buffer of its own queue returns at the host's
-// CB_SCHEDULED, as Metal's returns there.
-void test_slots_and_submission_do_not_wait_for_handlers()
+// A handler's commitAndWaitUntilSubmitted of a buffer of its own queue returns at the host's
+// CB_SCHEDULED, as Metal's returns there, though the queue's handlers wait behind it. The queue's
+// slots wait for the handlers, as Metal's do (tools/oracle/oracle_slots, the M3 Max): while one
+// stands on a full queue, neither its own buffer's slot nor that of a later one the host has done
+// lets another buffer be made; both go back once it has returned.
+void test_slots_wait_for_handlers_and_submission_does_not()
 {
 	@autoreleasepool {
-		Queue q(true, 2);
+		Queue q(true, 3);
 		Driven driven({&q});
 		RgfxCommandQueue *queue = q.queue;
 		dispatch_semaphore_t made = dispatch_semaphore_create(0);
 		dispatch_semaphore_t submitted = dispatch_semaphore_create(0);
-		__block id<MTLCommandBuffer> first = nil, second = nil, third = nil;
+		dispatch_semaphore_t go = dispatch_semaphore_create(0);
+		__block id<MTLCommandBuffer> inside = nil;
 		__block BOOL submittedOK = NO;
 		id<MTLCommandBuffer> a = [queue commandBuffer];
 		id<MTLCommandBuffer> b = [queue commandBuffer];
 		[a addCompletedHandler:^(id<MTLCommandBuffer> x) {
 			(void)x;
-			first = [queue commandBuffer]; // a's own slot, back already
+			inside = [queue commandBuffer]; // the third slot
 			dispatch_semaphore_signal(made);
-			second = [queue commandBuffer]; // b's, back as its completion is taken
-			dispatch_semaphore_signal(made);
-			third = second;
-			submittedOK = [(id<MTLCommandBufferSPI>)second commitAndWaitUntilSubmitted];
+			submittedOK = [(id<MTLCommandBufferSPI>)inside commitAndWaitUntilSubmitted];
 			dispatch_semaphore_signal(submitted);
+			waitFor(go, 10);
 		}];
 		[a commit];
 		const uint64_t sa = nextSeqno(q);
@@ -1272,18 +1395,96 @@ void test_slots_and_submission_do_not_wait_for_handlers()
 		const uint64_t sb = nextSeqno(q);
 		hostComplete(q, *driven.kext, sa, a);
 		CHECK(waitFor(made, 5) == 0);
-		CHECK(waitFor(made, 0.05) != 0); // both slots held: b's and first's
-		hostComplete(q, *driven.kext, sb, b);
-		CHECK(waitFor(made, 5) == 0);
-		// The host takes `second` and schedules it while a's handler waits in its submission.
-		const uint64_t s2 = nextSeqno(q);
-		hostScheduled(q, *driven.kext, s2, third);
+		// The host takes `inside` and schedules it while a's handler waits in its submission.
+		const uint64_t si = nextSeqno(q);
+		hostScheduled(q, *driven.kext, si, inside);
 		CHECK(waitFor(submitted, 5) == 0);
 		CHECK(submittedOK);
-		hostComplete(q, *driven.kext, s2, third);
-		[third waitUntilCompleted];
+		std::thread maker([queue, made] {
+			@autoreleasepool {
+				for (int i = 0; i < 2; i++) {
+					CHECK([queue commandBuffer] != nil);
+					dispatch_semaphore_signal(made);
+				}
+			}
+		});
+		hostComplete(q, *driven.kext, sb, b);
+		CHECK(waitFor(made, 0.1) != 0); // a and b are done, and a's handler stands
+		dispatch_semaphore_signal(go);
+		CHECK(waitFor(made, 5) == 0);
+		CHECK(waitFor(made, 5) == 0);
+		maker.join();
+		hostComplete(q, *driven.kext, si, inside);
+		[inside waitUntilCompleted];
 		CHECK(b.status == MTLCommandBufferStatusCompleted);
-		(void)first;
+	}
+}
+
+// Behind a handler that stands, a completed one or a scheduled one, an app that goes on makes its
+// queue's count of buffers and no more, as on Metal's queue (tools/oracle/oracle_slots), though the
+// host has done every one: what its buffers keep is never more than that many hold. Once the
+// handler returns, the app goes on and all of it goes.
+void test_a_handler_that_stands_holds_its_queue_at_its_count()
+{
+	constexpr int kCount = 4;
+	for (const bool scheduled : {false, true}) {
+		@autoreleasepool {
+			Queue q(true, kCount);
+			Driven driven({&q});
+			RgfxCommandQueue *queue = q.queue;
+			dispatch_semaphore_t go = dispatch_semaphore_create(0);
+			dispatch_semaphore_t stands = dispatch_semaphore_create(0);
+			gQueueTestLiving.store(0);
+			NSMutableArray<id<MTLCommandBuffer>> *made = [NSMutableArray array];
+			void (^makeOne)(void) = ^{
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue commandBuffer];
+					QueueTestCounted *kept = [[QueueTestCounted alloc] initWithObjId:0x1000
+					                                                          device:nil
+					                                                      serializer:nullptr];
+					gQueueTestLiving.fetch_add(1);
+					id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+					[e useResource:kept usage:MTLResourceUsageRead];
+					[e endEncoding];
+					if (made.count == 0) {
+						MTLCommandBufferHandler stand = ^(id<MTLCommandBuffer> x) {
+							(void)x;
+							dispatch_semaphore_signal(stands);
+							waitFor(go, 10);
+						};
+						if (scheduled)
+							[cb addScheduledHandler:stand];
+						else
+							[cb addCompletedHandler:stand];
+					}
+					[made addObject:cb];
+					[cb commit];
+				}
+			};
+			for (int i = 0; i < kCount; i++) {
+				makeOne();
+				const uint64_t seqno = nextSeqno(q);
+				hostScheduled(q, *driven.kext, seqno, made[i]);
+				hostComplete(q, *driven.kext, seqno, made[i]);
+			}
+			CHECK(waitFor(stands, 5) == 0);
+			std::thread app([makeOne] {
+				for (int i = 0; i < kCount; i++)
+					makeOne();
+			});
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			CHECK(gQueueTestLiving.load() == kCount);
+			dispatch_semaphore_signal(go);
+			app.join();
+			CHECK(made.count == 2 * kCount);
+			for (int i = kCount; i < 2 * kCount; i++)
+				hostComplete(q, *driven.kext, nextSeqno(q), made[i]);
+			for (id<MTLCommandBuffer> cb in made)
+				[cb waitUntilCompleted];
+			for (int i = 0; i < 5000 && gQueueTestLiving.load() != 0; i++)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			CHECK(gQueueTestLiving.load() == 0);
+		}
 	}
 }
 
@@ -1992,15 +2193,15 @@ void test_in_place_writes_retire_at_the_take()
 	}
 }
 
-// A buffer that writes app memory under a no-copy buffer (its GPU copy a block of the region)
-// writes the copy back into the memory as its completion is taken, on its queue's write-back
-// queue, while a handler before it on the queue still holds its delivery: the CPU sees the GPU's
-// write as the buffer is done, as on Metal's shared memory, not once the handlers before it have
-// run. Its delivery, its status and its waiters come after the write-back.
-void test_no_copy_write_backs_land_at_the_take()
-{
-	@autoreleasepool {
-		Queue q(true, 3);
+// App memory of 0x4000 bytes at 0x11 under a no-copy buffer of `q`'s that the host does not use in
+// place, and its GPU copy, a block of the region.
+struct NoCopyBuffer {
+	uint8_t *p = nullptr;
+	RgfxBuffer *b = nil;
+	uint8_t *block = nullptr;
+
+	explicit NoCopyBuffer(Queue &q)
+	{
 		int &calls = *new int(0);
 		q.ids.setResourceIdSource(&fourIdChunks, &calls);
 		std::vector<uint8_t> &mem = *new std::vector<uint8_t>(RGFX_ALLOCATIONS_OFFSET + 0x200000, 0);
@@ -2009,17 +2210,17 @@ void test_no_copy_write_backs_land_at_the_take()
 		RgfxSlabs &slabs = *new RgfxSlabs(slabSource);
 		vm_address_t app = 0;
 		CHECK(vm_allocate(mach_task_self(), &app, 0x4000, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
-		uint8_t *p = reinterpret_cast<uint8_t *>(app);
+		p = reinterpret_cast<uint8_t *>(app);
 		std::memset(p, 0x11, 0x4000);
-		RgfxBuffer *b = [RgfxBuffer bufferWithBytesNoCopy:p
-		                                           length:0x4000
-		                                          options:MTLResourceStorageModeShared
-		                                      deallocator:nil
-		                                        maxLength:0
-		                                           region:&region
-		                                            slabs:&slabs
-		                                           device:nil
-		                                       serializer:&q.ser];
+		b = [RgfxBuffer bufferWithBytesNoCopy:p
+		                               length:0x4000
+		                              options:MTLResourceStorageModeShared
+		                          deallocator:nil
+		                            maxLength:0
+		                               region:&region
+		                                slabs:&slabs
+		                               device:nil
+		                           serializer:&q.ser];
 		CHECK(b != nil && [b rgfxShadow] != nullptr);
 		// Its GPU copy: a range of a slab, a heap over a block of the region.
 		RgfxHeapOverHostMemory heap = {};
@@ -2039,8 +2240,23 @@ void test_no_copy_write_backs_land_at_the_take()
 			}
 			CHECK(sawHeap && sawBuffer && create.obj_id == b.rgfxObjId);
 		}
-		uint8_t *block = mem.data() + heap.region_offset + create.offset;
+		block = mem.data() + heap.region_offset + create.offset;
 		CHECK(std::memcmp(block, p, 0x4000) == 0);
+	}
+};
+
+// A buffer that writes app memory under a no-copy buffer (its GPU copy a block of the region)
+// writes the copy back into the memory as its completion is taken, on its queue's write-back
+// queue, while a handler before it on the queue still holds its delivery: the CPU sees the GPU's
+// write as the buffer is done, as on Metal's shared memory, not once the handlers before it have
+// run. Its delivery, its status and its waiters come after the write-back.
+void test_no_copy_write_backs_land_at_the_take()
+{
+	@autoreleasepool {
+		Queue q(true, 3);
+		NoCopyBuffer app(q);
+		RgfxBuffer *b = app.b;
+		uint8_t *p = app.p, *block = app.block;
 		dispatch_semaphore_t held = dispatch_semaphore_create(0);
 		dispatch_semaphore_t letGo = dispatch_semaphore_create(0);
 		Driven driven({&q});
@@ -2075,6 +2291,54 @@ void test_no_copy_write_backs_land_at_the_take()
 		dispatch_semaphore_signal(letGo);
 		[fill waitUntilCompleted];
 		CHECK(fill.status == MTLCommandBufferStatusCompleted);
+	}
+}
+
+// A command buffer that waited by an event for one of another queue may have its completion taken
+// first. What the other wrote in app memory under a no-copy buffer is in the memory all the same
+// once the waiter is seen complete, as on Metal, where the memory is the buffer: the waiter's
+// completion writes back the copies of the buffers in flight. The other's own completion, taken
+// later, leaves what the CPU wrote since.
+void test_a_waiter_s_end_writes_back_what_the_buffer_it_waited_for_wrote()
+{
+	@autoreleasepool {
+		Queue a(true), b(true);
+		NoCopyBuffer app(a);
+		Driven driven({&a, &b});
+		for (bool handler : {false, true}) {
+			RgfxEvent *ev = [RgfxEvent eventWithDevice:nil serializer:&a.ser];
+			const uint8_t value = handler ? 0x78 : 0x77;
+			id<MTLCommandBuffer> writer = [a.queue commandBuffer];
+			id<MTLBlitCommandEncoder> blit = [writer blitCommandEncoder];
+			[blit fillBuffer:app.b range:NSMakeRange(0x100, 0x10) value:value];
+			[blit endEncoding];
+			[writer encodeSignalEvent:ev value:1];
+			[writer commit];
+			const uint64_t sw = nextSeqno(a);
+			id<MTLCommandBuffer> waiter = [b.queue commandBuffer];
+			[waiter encodeWaitForEvent:ev value:1];
+			std::atomic<int> &seen = *new std::atomic<int>(-1);
+			const uint8_t *p = app.p;
+			if (handler) {
+				[waiter addCompletedHandler:^(id<MTLCommandBuffer> c) {
+					(void)c;
+					seen = p[0x10f];
+				}];
+			}
+			[waiter commit];
+			const uint64_t sb = nextSeqno(b);
+			// What the host's fill wrote into the GPU's copy.
+			std::memset(app.block + 0x100, value, 0x10);
+			hostComplete(b, *driven.kext, sb, waiter);
+			[waiter waitUntilCompleted];
+			CHECK(app.p[0x100] == value && app.p[0x10f] == value && app.p[0x110] == 0x11);
+			CHECK(seen == (handler ? value : -1));
+			CHECK(writer.status != MTLCommandBufferStatusCompleted);
+			app.p[0x101] = 0x55; // the app's, between the two
+			hostComplete(a, *driven.kext, sw, writer);
+			[writer waitUntilCompleted];
+			CHECK(app.p[0x100] == value && app.p[0x101] == 0x55);
+		}
 	}
 }
 
@@ -2349,6 +2613,93 @@ void test_a_mid_buffer_signal_wakes_a_cpu_wait_before_the_buffer_ends()
 		hostComplete(q, *driven.kext, seqno, cb);
 		[cb waitUntilCompleted];
 		CHECK(cb.status == MTLCommandBufferStatusCompleted);
+	}
+}
+
+// The host posts the value a command buffer signals a shared event to with that buffer's records,
+// and the records of one of another queue that waited for it may come first. As the waiter
+// completes, the event is at the value it waited for, a plain event too, before its handlers run:
+// a read of signaledValue sees it, as on Metal, where the value is the GPU's own, and a listener at
+// the value is told. The signal's record, which comes after, tells it no second time and leaves the
+// value. A waiter's end never lowers a value, and one that ends in error raises none.
+void test_a_waiter_s_end_raises_the_events_it_waited_for()
+{
+	@autoreleasepool {
+		Queue a(true), b(true);
+		Driven driven({&a, &b});
+		RgfxSharedEvent *ev = [RgfxSharedEvent sharedEventWithInitialValue:0
+		                                                            device:nil
+		                                                        serializer:&a.ser];
+		RgfxEvent *plain = [RgfxEvent eventWithDevice:nil serializer:&a.ser];
+		CHECK(ev != nil && plain != nil);
+		[ev rgfxRegisterWithReplyReader:[a.queue sharedReplyReader].get()];
+		dispatch_queue_t told = dispatch_queue_create("told", DISPATCH_QUEUE_SERIAL);
+		MTLSharedEventListener *listener =
+		    [[MTLSharedEventListener alloc] initWithDispatchQueue:told];
+		std::atomic<int> &at3 = *new std::atomic<int>(0), &at4 = *new std::atomic<int>(0);
+		[ev notifyListener:listener
+		           atValue:3
+		             block:^(id<MTLSharedEvent> e, uint64_t value) {
+			             CHECK(e == ev && value == 3);
+			             at3++;
+		             }];
+		[ev notifyListener:listener
+		           atValue:4
+		             block:^(id<MTLSharedEvent> e, uint64_t value) {
+			             (void)e;
+			             (void)value;
+			             at4++;
+		             }];
+		// What waits on `b` for each event at a value, and how it ends.
+		std::atomic<uint64_t> &seen = *new std::atomic<uint64_t>(0);
+		auto waits = [&](uint64_t shared, uint64_t value, bool fails) {
+			id<MTLCommandBuffer> cb = [b.queue commandBuffer];
+			[cb encodeWaitForEvent:ev value:shared];
+			[cb encodeWaitForEvent:plain value:value];
+			[[cb blitCommandEncoder] endEncoding];
+			[cb addCompletedHandler:^(id<MTLCommandBuffer> x) {
+				(void)x;
+				seen = ev.signaledValue;
+			}];
+			[cb commit];
+			RgfxCbComplete done = {};
+			done.header.type = RGFX_EVT_CB_COMPLETE;
+			done.header.size = sizeof(done);
+			done.header.seqno = nextSeqno(b);
+			done.cb_obj_id = ((RgfxResource *)cb).rgfxObjId;
+			done.status = fails ? RGFX_CB_INTERNAL : RGFX_CB_OK;
+			done.error_code = fails ? static_cast<uint32_t>(MTLCommandBufferErrorInternal) : 0;
+			hostPost(b.completion, *driven.kext, &done, sizeof(done));
+			[cb waitUntilCompleted];
+			CHECK((cb.status == MTLCommandBufferStatusError) == fails);
+		};
+
+		id<MTLCommandBuffer> writer = [a.queue commandBuffer];
+		[[writer blitCommandEncoder] endEncoding];
+		[writer encodeSignalEvent:ev value:3];
+		[writer encodeSignalEvent:plain value:7];
+		[writer commit];
+		const uint64_t sw = nextSeqno(a);
+		waits(3, 7, false);
+		CHECK(seen == 3 && ev.signaledValue == 3 && plain.rgfxSignalledValue == 7);
+		dispatch_sync(told, ^{
+			CHECK(at3 == 1 && at4 == 0);
+		});
+		// The writer's records, late.
+		RgfxEventSignalled sig = {};
+		sig.header.type = RGFX_EVT_EVENT_SIGNALLED;
+		sig.header.size = sizeof(sig);
+		sig.obj_id = ev.rgfxObjId;
+		sig.value = 3;
+		hostPost(a.completion, *driven.kext, &sig, sizeof(sig));
+		hostComplete(a, *driven.kext, sw, writer);
+		[writer waitUntilCompleted];
+		waits(2, 6, false);
+		waits(4, 8, true);
+		CHECK(ev.signaledValue == 3 && plain.rgfxSignalledValue == 7);
+		dispatch_sync(told, ^{
+			CHECK(at3 == 1 && at4 == 0);
+		});
 	}
 }
 
@@ -4072,11 +4423,14 @@ void rgfxQueueTests(const char *self)
 	test_a_wait_under_the_capture_layer_encodes_once();
 	test_handlers_after_commit_end_the_process();
 	test_handlers_of_queues_wait_for_each_other();
+	test_the_completion_thread_is_user_interactive();
 	test_handlers_run_on_the_completion_queue();
 	test_buffers_without_handlers_complete_where_seen();
+	test_a_wait_returns_before_what_its_buffer_kept_goes();
 	test_scheduling_without_a_scheduled_handler_runs_where_seen();
 	test_one_queues_handlers_run_in_order();
-	test_slots_and_submission_do_not_wait_for_handlers();
+	test_slots_wait_for_handlers_and_submission_does_not();
+	test_a_handler_that_stands_holds_its_queue_at_its_count();
 	test_buffers_run_in_enqueue_order();
 	test_threads_commit_in_enqueue_order();
 	test_submitted_waits_for_the_buffers_before();
@@ -4092,7 +4446,9 @@ void rgfxQueueTests(const char *self)
 	test_buffers_let_go_give_their_blocks_back();
 	test_in_place_writes_retire_at_the_take();
 	test_no_copy_write_backs_land_at_the_take();
+	test_a_waiter_s_end_writes_back_what_the_buffer_it_waited_for_wrote();
 	test_a_mid_buffer_signal_wakes_a_cpu_wait_before_the_buffer_ends();
+	test_a_waiter_s_end_raises_the_events_it_waited_for();
 	test_async_waits_run_after_their_handlers();
 	test_command_buffer_spi_state();
 	test_command_queue_spi_state();

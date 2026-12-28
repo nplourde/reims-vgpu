@@ -136,6 +136,20 @@ pub trait PointerMotion: Send + Sync {
     /// How long, in nanoseconds, the guest has hidden its cursor on every display it sees,
     /// where it takes motion; `None` where it shows it on one, or takes none.
     fn hidden_for(&self) -> Option<u64>;
+    /// Counts, from now, the time the guest answers, until it has for `ns` nanoseconds
+    /// ([`Self::settled`]) or shows its cursor. It is asked at a hide's first move.
+    fn settle(&self, ns: u64);
+    /// Whether the guest, its cursor hidden all the while, has answered for the time the last
+    /// [`Self::settle`] asked for: a guest that stands still hides its cursor for longer than it
+    /// means to.
+    fn settled(&self) -> bool;
+    /// The pointer drives the guest's mouse no longer: the distances of [`Self::moved`]'s the guest
+    /// has yet to be sent are forgotten, and each press and release still goes, so the guest's
+    /// cursor stays where the pointer puts it.
+    fn end(&self);
+    /// How long, in nanoseconds, the guest has taken nothing while there was motion of
+    /// [`Self::moved`]'s for it to take; 0 where it takes what it is sent.
+    fn unanswered_for(&self) -> u64;
     /// The host's pointing device moved by `by` of its counts, unaccelerated, right then down,
     /// turned its wheel `wheel` notches up, and holds the `BUTTON_*` `buttons` after it: the
     /// guest's mouse does the same. Whether the guest took it.
@@ -151,6 +165,36 @@ pub trait PointerMotion: Send + Sync {
     /// The person pressed a key or a button: what the guest still glides of the wheel's notches
     /// ([`GuestScroll::glide`]) ends.
     fn end_glide(&self) {}
+    /// The host has a touchpad whose gestures the window can tell ([`Self::touched`]): the guest
+    /// makes its trackpad for them. Whether the guest's device was there to be told.
+    fn has_touchpad(&self) -> bool {
+        true
+    }
+    /// Whether the guest has a trackpad of its own to put fingers on ([`Self::touched`]).
+    fn takes_touches(&self) -> bool {
+        false
+    }
+    /// The fingers of a gesture on the host's touchpad were at `fingers` on the guest's trackpad at
+    /// `time_us`, on a clock of the window's in microseconds that wraps, or 0 for now, or have lifted
+    /// where there are none: the guest's macOS makes of them what it makes of any trackpad's,
+    /// scrolling among it. Whether the guest took them.
+    fn touched(&self, fingers: &[GuestTouch], time_us: u32) -> bool {
+        let _ = (fingers, time_us);
+        false
+    }
+}
+
+/// A finger on the guest's trackpad ([`PointerMotion::touched`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestTouch {
+    /// Which finger it is, from its touch to its lift.
+    pub finger: u32,
+    /// Its place right of the trackpad's middle, in 1/100 mm, at most
+    /// [`TOUCH_HALF_WIDTH`](crate::TOUCH_HALF_WIDTH) either way.
+    pub x: i32,
+    /// Its place above the middle (away from the person), at most
+    /// [`TOUCH_HALF_HEIGHT`](crate::TOUCH_HALF_HEIGHT).
+    pub y: i32,
 }
 
 /// A scroll for the guest's own devices ([`PointerMotion::scrolled`]).

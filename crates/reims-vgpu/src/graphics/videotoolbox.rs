@@ -29,7 +29,7 @@
 //!   IOSurface for all its pictures, each boot's 13 sessions making 13 imports and keeping them
 //!   for its other 5044 and 5042 pictures.
 //! - **Its output buffers** are asked in the pictures' own alignments, rows of 64 bytes and
-//!   planes of 256 (`Dpba` and `TDrs`; `paravirt::OutputAlignment::PICTURES_OWN`), not in those
+//!   planes of 256 (`Dpba` and `TDsr`; `paravirt::OutputAlignment::PICTURES_OWN`), not in those
 //!   the host's drivers write a picture in place at, which the VA-API and NVDEC arms ask: its
 //!   pictures reach the lent pages by its own copy, at any pitch. With the drivers' rows, 2048
 //!   bytes for a 1080p 8-bit picture, rt refused 92 of the guest's textures over the lent pages
@@ -50,6 +50,7 @@ use reims_vgpu_graphics::wire::{
     RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_HEVC_MAIN_10, RGFX_VIDEO_VP9_PROFILE_0,
     RGFX_VIDEO_VP9_PROFILE_2, RgfxVideoCodecCaps,
 };
+use reims_vgpu_video::codec::av1::obu::sequence_header_of;
 use reims_vgpu_video::codec::encode::nal::split_annex_b;
 use reims_vgpu_video::codec::vp9;
 use reims_vgpu_video::core::backend::BackendError as VideoError;
@@ -561,6 +562,11 @@ pub(crate) fn plane_copies(
 }
 
 impl<P: Platform> GuestDecoder<P> for VtGuestDecoder<P> {
+    /// The next picture's decode makes a session of its own, from the sets kept apart from it.
+    fn forget_pictures(&mut self) {
+        self.session = None;
+    }
+
     fn decode(
         &mut self,
         parameter_sets: &[u8],
@@ -585,8 +591,8 @@ impl<P: Platform> GuestDecoder<P> for VtGuestDecoder<P> {
             Codec::H264 | Codec::Hevc | Codec::Vp9 => self.session(parameter_sets, destination),
             Codec::Av1 => {
                 let first = self.parameter_sets.is_empty();
-                let sequence = vt::av1_sequence(parameter_sets)
-                    .or_else(|| vt::av1_sequence(au).filter(|_| first));
+                let sequence = sequence_header_of(parameter_sets)
+                    .or_else(|| sequence_header_of(au).filter(|_| first));
                 self.session(&sequence.unwrap_or_default(), destination)
             }
         }?;

@@ -12,6 +12,7 @@
 
 use crate::os::{UnixStream, unless_closed};
 use anyhow::{Result, bail};
+use reims_restore::sys::steps;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ pub struct Qmp {
     line: String,
     /// The reason of the SHUTDOWN event it read, kept as other events are skipped.
     shutdown: Option<String>,
+    /// Whether it read a RESUME event ([`Qmp::resumed`]).
+    resumed: bool,
 }
 
 /// The QOM path of a VM's display device, which qemu.rs names `gfx`.
@@ -113,6 +116,7 @@ impl Qmp {
             sent: 0,
             line: String::new(),
             shutdown: None,
+            resumed: false,
         };
         let greeting = q.read()?;
         if greeting.get("QMP").is_none() {
@@ -157,6 +161,7 @@ impl Qmp {
             let reason = v["data"]["reason"].as_str().unwrap_or_default();
             self.shutdown = Some(reason.to_string());
         }
+        self.resumed |= v["event"] == "RESUME";
         Ok(Some(v))
     }
 
@@ -207,6 +212,27 @@ impl Qmp {
         self.execute("qom-set", Some(set)).map(drop)
     }
 
+    /// Lets the guest run. Where `cont` fails, as by an answer that never came, QEMU is asked
+    /// whether the guest runs all the same: an error says that it does not, or that QEMU answers
+    /// nothing.
+    pub fn cont(&mut self) -> Result<()> {
+        self.resumed = false;
+        let Err(e) = self.execute("cont", None) else {
+            return Ok(());
+        };
+        match self.execute("query-status", None) {
+            Ok(status) if status["running"] == true => Ok(()),
+            _ => Err(e),
+        }
+    }
+
+    /// Whether QEMU said, since [`Qmp::cont`] was asked for, that it lets the guest run: its RESUME
+    /// event, which it sends before the first of the guest's CPUs runs. Where it then ended without
+    /// an answer, the guest may have run and written its disks.
+    pub fn resumed(&self) -> bool {
+        self.resumed
+    }
+
     /// Runs `command`: its answer, by the `id` QEMU gives back with it. One that comes after its
     /// own command's timeout is the next command's no more, and is left out.
     pub fn execute(&mut self, command: &str, arguments: Option<Value>) -> Result<Value> {
@@ -232,6 +258,7 @@ impl Qmp {
         #[cfg(unix)] fd: Option<std::os::fd::BorrowedFd>,
         #[cfg(not(unix))] _fd: Option<()>,
     ) -> Result<Value> {
+        steps::step("QMP", command)?;
         self.sent += 1;
         let mut msg = json!({ "execute": command, "id": self.sent });
         if let Some(a) = arguments {
@@ -260,6 +287,8 @@ impl Qmp {
                 continue;
             }
             if let Some(r) = v.get("return") {
+                // QEMU did it, though this client may not hear.
+                steps::step("QMP's answer to", command)?;
                 return Ok(r.clone());
             }
             if let Some(e) = v.get("error") {
@@ -463,7 +492,7 @@ mod tests {
         let sock = dir.0.join("qmp.sock");
         crate::testenv::one_client_qmp(&sock);
         let first = Qmp::connect(&sock, Duration::from_secs(5)).unwrap();
-        let mut program = crate::runtime::test_qemu(&dir.0.join("qemu.pid"), 30);
+        let mut program = crate::runtime::test_qemu(&dir.0.join("qemu.pid"));
         drop(first);
         let after = Qmp::connect(&sock, Duration::from_secs(5))
             .map(|_| ())
