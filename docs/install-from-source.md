@@ -28,6 +28,53 @@ hidden one for the VMs' windows, so GNOME can remember your answer when it asks 
 take its shortcuts. An entry there that it didn't write, it leaves alone. `reims-ctl doctor` checks
 the host and the install.
 
+## The wireless choice
+
+On Linux, the install asks how VMs should reach your computer's wireless, and remembers the answer
+for the next install. To answer ahead of it, give `--wireless-choice`:
+
+```sh
+scripts/install-ctl.sh --wireless-choice legacy
+scripts/install-ctl.sh --wireless-choice=upstream   # an equals sign says the same as the space
+scripts/install-ctl.sh --wireless-choice none
+```
+
+What the three answers set up:
+
+- **legacy** builds and installs `reims-wifi-radio`, the host's Wi-Fi helper, beside `reims-ctl`,
+  with the file capabilities it needs; sudo is asked once where they must be set. A VM asks for the
+  host's radio with `--wifi`.
+- **upstream** sets up no new service, and prints the command that does:
+  `reims-ctl bluetooth-sharing install`. The choice adds no helper or service an older install
+  left, and removes none; an update renews the programs of the services it keeps.
+- **none** sets up nothing. A VM can still be given the host's radio in its own config.
+
+The install asks once, on a terminal — at an update too, as `reims-ctl update` hands it your
+terminal. `--yes` doesn't answer it: the install never guesses. Where there is no terminal to ask
+on and nothing remembered, it refuses, and names the command to run — an update, naming it with
+`--update`.
+
+The answer is remembered in `~/.config/reims-ctl/wireless-choice`, or in `$XDG_CONFIG_HOME`'s
+`reims-ctl/wireless-choice` where you set that, and only once the install's steps have succeeded.
+The file holds exactly one of the three words, with at most a single line end. An install that
+cannot read the file refuses, naming it; one that finds anything else in it says so, and asks
+instead of trusting it. To change the remembered answer, run the installer again naming a choice:
+`scripts/install-ctl.sh --update --wireless-choice legacy` updates the install and remembers
+legacy, an explicit answer winning over the remembered one. Or remove the file, and the install
+asks again.
+
+The choice governs what the install sets up, and nothing else. It doesn't rewrite any VM's config,
+and `none` doesn't remove programs or services an older install left. The two programs the sharing
+services run from, `reims-vgpu-bt-arbiter` and `reims-vgpu-awdl-radio`, are staged beside QEMU
+where a Linux install builds QEMU, whatever the choice; `--skip-qemu` keeps the installed QEMU's
+staged programs rather than restaging them. `reims-ctl bluetooth-sharing install` installs the
+services from them. An update renews the services an older install left, and sets up no new ones.
+
+The choice is made on Linux alone; elsewhere the script takes no choice, and the install runs as it
+has. What the VMs get is in [Wi-Fi, Bluetooth and AirDrop](wireless.md), with the warning reims-ctl
+gives at a VM's start when it asks for the radio directly and a sharing service is enabled or
+running.
+
 ## On Windows
 
 Open PowerShell and run:

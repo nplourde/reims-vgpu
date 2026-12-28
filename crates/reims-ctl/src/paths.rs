@@ -302,6 +302,40 @@ mod tests {
         assert_eq!(tilde(&elsewhere), format!("{SEP}elsewhere{SEP}x"));
     }
 
+    /// REIMS_CTL_CONFIG_DIR is taken as it is set: a value, an empty one included, is the
+    /// directory reims-ctl keeps its settings in -- an explicitly empty one a distinct, relative
+    /// override, its paths relative to the working directory -- and only an unset variable is
+    /// the XDG's own. The installer's script takes it the same way (scripts/install-ctl.sh,
+    /// `wireless_marker`), so the two agree on where the remembered wireless choice is.
+    #[test]
+    fn an_empty_config_dir_variable_is_a_distinct_override() {
+        let env = crate::testenv::Env::new("paths-empty-config-dir");
+        let xdg = env.root.join("xdg-config");
+        std::fs::create_dir_all(&xdg).unwrap();
+        // SAFETY: the test holds Env's lock, which keeps the other tests off the environment.
+        let saved = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &xdg);
+            std::env::set_var("REIMS_CTL_CONFIG_DIR", "");
+        }
+        // Empty is set: a distinct override of its own, not the XDG's -- no directory is made
+        // or read for it here, its paths stay relative to the working directory.
+        assert_eq!(config_dir(), PathBuf::from(""));
+        env.set("REIMS_CTL_CONFIG_DIR", env.root.join("config"));
+        // A value is taken as it is.
+        assert_eq!(config_dir(), env.root.join("config"));
+        // Only unset is the XDG's own.
+        // SAFETY: the test holds Env's lock, which keeps the other tests off the environment.
+        unsafe { std::env::remove_var("REIMS_CTL_CONFIG_DIR") };
+        assert_eq!(config_dir(), xdg.join("reims-ctl"));
+        unsafe {
+            match saved {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            };
+        }
+    }
+
     use std::path::MAIN_SEPARATOR_STR as SEP;
 
     /// The desktop is the one the person's settings name, in their language.

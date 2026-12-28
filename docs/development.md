@@ -404,6 +404,14 @@ nightly:
   newer glibc; everywhere, that its guest files are the bytes its reims-ctl embeds), the notes,
   and the choice of the nightlies to delete. Run `.github/release.sh` with no arguments for its
   usage.
+- The workflow's automated installs name the wireless choice: `.github/release.sh install`'s
+  rehearsal, `routes`' staged install, and the Reims OS package's build
+  (`os/pkg/reims-vgpu/PKGBUILD`) each run `scripts/install-ctl.sh` with `--wireless-choice none`,
+  for they build the artifacts a release or package ships and provision no radios of the runner or
+  build host. Each keeps the choice the install remembers in a directory of the build's own,
+  `REIMS_CTL_CONFIG_DIR`, never the runner's or the build operator's config, nor a file the package
+  carries. `routes`' update after the staged install runs no flag: it runs the installer with
+  `--update` alone and reads that directory back, as `reims-ctl update` does.
 - A push that changes the workflow, `release.sh`, `os/`, `scripts/install-ctl.sh` (each
   platform's build) or `scripts/install.ps1` (which runs it on a user's Windows), on any branch but
   master, runs it all as a test, making no release and no tag and deleting nothing: it prints what

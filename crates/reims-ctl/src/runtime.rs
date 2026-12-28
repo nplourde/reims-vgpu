@@ -1444,11 +1444,14 @@ pub fn problems(vm: &Vm, host: Host) -> Vec<String> {
 /// start prints before it runs QEMU, the interface shows in the VM's view and a report lists
 /// (`reims-ctl report` prints the AES one in the terminal too):
 /// that this host gives VMs no AES instructions ([`aes_note`]), the sound's, what of the host's
-/// Wi-Fi and Bluetooth a VM with wireless on does without ([`crate::wireless::left_out`]), and the
-/// rest, which are about the library, which a VM on VMware SVGA does not run.
+/// Wi-Fi and Bluetooth a VM with wireless on does without ([`crate::wireless::left_out`]), the
+/// older radios a VM asks for directly, of the host's sharing services for them where they are
+/// enabled or running, or where their state could not be checked ([`crate::wireless::taken_by_service`]),
+/// and the rest, which are about the library, which a VM on VMware SVGA does not run.
 pub fn warnings(vm: &Vm, host: Host) -> Vec<String> {
     let mut w = warnings_on(vm, host, crate::host::host_aes());
     w.extend(crate::wireless::left_out(vm, host));
+    w.extend(crate::wireless::taken_by_service(vm, host));
     w
 }
 
@@ -7324,6 +7327,47 @@ mod tests {
         assert!(e.is::<CalledOff>(), "{e:#}");
         assert_eq!(pid(&vm), None);
         assert!(asked.lock().unwrap().contains(&"quit".to_string()));
+    }
+
+    /// A config edited by hand to ask for both owners of the host's radios is refused at a start,
+    /// before any hardware is taken, with the sentence `set` refuses with: wireless shares the
+    /// host's Wi-Fi and Bluetooth through its host services, and `--wifi` and `--bluetooth` hand
+    /// the same hardware to the guest directly. Either half beside wireless is refused, and no
+    /// QEMU runs for either.
+    #[test]
+    fn a_start_of_a_vm_with_two_owners_of_the_radios_is_refused() {
+        let env = crate::testenv::Env::new("start-two-owners");
+        let mut vm = two_on_one_disk(&env).remove(0);
+        let ctx = crate::qemu::tests::ctx(Host::current());
+        let inv = Invocation {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "true".into()],
+            env: vec![],
+            unset: vec![],
+            dirs: vec![],
+        };
+        let start = |vm: &Vm| {
+            run_qemu(
+                vm,
+                Host::current(),
+                &ctx,
+                &inv,
+                false,
+                &StartExtras::default(),
+                &mut |_| {},
+            )
+        };
+        vm.config.wireless = true;
+        vm.config.wifi = Some(crate::vm::HostWifi {
+            iface: "wlo1".into(),
+            bridge: None,
+        });
+        let e = format!("{:#}", start(&vm).unwrap_err());
+        assert!(e.contains("cannot share one VM"), "{e}");
+        vm.config.wifi = None;
+        vm.config.bluetooth = Some(crate::vm::HostBluetooth { hci: 0, usb: None });
+        let e = format!("{:#}", start(&vm).unwrap_err());
+        assert!(e.contains("cannot share one VM"), "{e}");
     }
 
     /// VMs a and b in the list of VMs, both on one disk and one OpenCore image, each used in

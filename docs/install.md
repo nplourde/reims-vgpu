@@ -131,12 +131,16 @@ What that does depends on how you installed `reims-ctl`:
 silicon VMs). A running VM keeps the QEMU it started with.
 
 On Linux, if you installed the services that share your computer's Bluetooth and Wi-Fi card with VMs
-([Wi-Fi, Bluetooth and AirDrop](wireless.md)), the update renews them too, as its last step. `sudo`
-may ask for your password then: the services run with administrator rights, so only an administrator
-may replace their programs. If you give no password, or the update runs in a script without a
-terminal, the rest of the update stays done, and `reims-ctl bluetooth-sharing install` renews the
-services later. While they're renewed, a running VM's Bluetooth devices and your computer's own
-disconnect for some seconds.
+([Wi-Fi, Bluetooth and AirDrop](wireless.md)), the update renews them too, as its last step. It
+renews the services an older install left, and sets up no new ones: services you removed stay out,
+until you run `reims-ctl bluetooth-sharing install` again. `sudo` may ask for your password then:
+the services run with administrator rights, so only an administrator may replace their programs. If
+you give no password, or the update runs in a script without a terminal, the rest of the update stays
+done, and `reims-ctl bluetooth-sharing install` renews the services later. While they're renewed, a
+running VM's Bluetooth devices and your computer's own disconnect for some seconds.
+
+What a source install sets up for wireless, and how it remembers the answer, is in [installing from
+source](install-from-source.md#the-wireless-choice).
 
 To get changes sooner, run `reims-ctl update --channel nightly`: prebuilt archives and Reims OS then
 follow the nightly releases, one for each day that has changes. A source install has the development

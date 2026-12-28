@@ -1597,6 +1597,450 @@ mod tests {
         assert!(repo_file("os/pkg/reims-vgpu/PKGBUILD").contains(&line));
     }
 
+    /// The release workflow's install rehearsal (`.github/release.sh install`, whose user_install
+    /// builds the artifacts a release ships): the installer is run with `--wireless-choice none`,
+    /// for the rehearsal provisions no radios of the runner, and the choice it remembers lands in
+    /// a directory of the run's own -- named in the environment for the install alone -- and not
+    /// in the runner account's config, where a future user's install would read it back. Runs the
+    /// workflow's own user_install with a stand-in installer that records how it was called and
+    /// the environment it saw, and stand-ins for every tool the host answers: sudo, which records
+    /// what it is asked, uname, which says the runner is Linux, and dpkg, which lists libbz2-dev's
+    /// library. The functions take another form on Windows (native()'s cygpath, the MINGW branch
+    /// after the install), which no test here models; the callers' words are held on every
+    /// platform by `the_automated_callers_name_the_wireless_choice`.
+    #[cfg(unix)]
+    #[test]
+    fn the_release_rehearsal_installs_with_no_wireless_choice() {
+        let env = crate::testenv::Env::new("release-user-install-choice");
+        let release = repo_file(".github/release.sh");
+        // The fake checkout whose scripts/install-ctl.sh is the stand-in below, the run's own
+        // temporary directory RUNNER_TEMP names, and the files the stand-ins record to.
+        let repo = env.root.join("checkout");
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        let runner_temp = env.root.join("runner-temp");
+        std::fs::create_dir_all(&runner_temp).unwrap();
+        let capture = env.root.join("capture");
+        let sudo_args = env.root.join("sudo-args");
+        // The stand-in installer: records its arguments and the config directory it was given, and
+        // remembers the wireless choice where the real installer does, once its steps have
+        // succeeded, when it is given one.
+        crate::testenv::program(
+            &repo.join("scripts/install-ctl.sh"),
+            r#"#!/bin/bash
+# A stand-in for scripts/install-ctl.sh: records how it was called and the environment it saw,
+# and remembers the wireless choice where the real one does, when it is given one.
+{
+  printf 'argv: %s\n' "$*"
+  printf 'config: %s\n' "${REIMS_CTL_CONFIG_DIR:-}"
+} >>"$CAPTURE"
+choice=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --wireless-choice) choice="$2"; shift ;;
+  esac
+  shift
+done
+if [ -n "$choice" ]; then
+  mkdir -p "$REIMS_CTL_CONFIG_DIR"
+  printf '%s\n' "$choice" >"$REIMS_CTL_CONFIG_DIR/wireless-choice"
+fi
+"#,
+        );
+        // The host's tools, stood in: sudo records what it is asked and agrees, uname says the
+        // runner is Linux, dpkg lists libbz2-dev's library under one name.
+        let standins = env.root.join("stand-ins");
+        std::fs::create_dir_all(&standins).unwrap();
+        crate::testenv::program(
+            &standins.join("sudo"),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$SUDO_ARGS\"\nexit 0\n",
+        );
+        crate::testenv::program(&standins.join("uname"), "#!/bin/sh\necho Linux\n");
+        crate::testenv::program(
+            &standins.join("dpkg"),
+            "#!/bin/sh\necho /usr/lib/libbz2.so\n",
+        );
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(standins).chain(std::env::split_paths(&old_path)))
+                .unwrap();
+        let functions = ["native", "unix", "sudo_told", "sudo_only", "user_install"]
+            .iter()
+            .map(|f| script_function(&release, f))
+            .collect::<String>();
+        let script = format!(
+            "set -euo pipefail\ndie() {{ echo \"$*\" >&2; exit 1; }}\n{functions}\nuser_install"
+        );
+        let out = bash()
+            .arg("-c")
+            .arg(script)
+            .env("ROOT", &repo)
+            .env("RUNNER_TEMP", &runner_temp)
+            .env("CAPTURE", &capture)
+            .env("SUDO_ARGS", &sudo_args)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(said.contains("install: sudo ran 0 times"), "{said}");
+        // sudo was asked for the packages alone, and the stand-in for it said so: nothing of the
+        // host's ran.
+        let asked = std::fs::read_to_string(&sudo_args).unwrap();
+        assert_eq!(
+            asked, "apt-get install -y libbz2-dev\nrm /usr/lib/libbz2.so\n",
+            "{asked}"
+        );
+        // The one call to the installer: the choice named none, in a directory of the run's own.
+        let recorded = std::fs::read_to_string(&capture).unwrap();
+        let mut lines = recorded.lines();
+        assert_eq!(lines.next(), Some("argv: --yes --wireless-choice none"));
+        let config = lines
+            .next()
+            .and_then(|l| l.strip_prefix("config: "))
+            .unwrap();
+        assert!(lines.next().is_none());
+        let dir = Path::new(config);
+        assert_eq!(dir.parent(), Some(runner_temp.as_path()), "{config}");
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("config.")
+        );
+        let marker = std::fs::read_to_string(dir.join("wireless-choice")).unwrap();
+        assert_eq!(marker, "none\n");
+        // The runner account's config -- what the environment names for the test's own process --
+        // holds no choice for a future user.
+        let account = env.root.join("config");
+        assert_ne!(config, account.display().to_string());
+        assert!(!account.join("wireless-choice").exists());
+    }
+
+    /// The release workflow's routes rehearsal (`.github/release.sh routes`): the staged install
+    /// is run with `--wireless-choice none`, and the update after it -- `reims-ctl update`, which
+    /// runs the checkout's install-ctl.sh with --update alone, inheriting the environment (
+    /// update.rs, from_checkout) -- reads the choice back from the same directory of the run's
+    /// own, so neither call asks and neither marks the runner's config. Runs the workflow's own
+    /// routes with a stand-in installer that records how it was called, the environment it saw
+    /// and the marker it finds, a stand-in reims-ctl that every install lays down and the archive
+    /// holds, the archive's unpack stood in, and sudo, which records what it is asked: routes runs
+    /// none. As in `the_release_rehearsal_installs_with_no_wireless_choice`, the functions take
+    /// another form on Windows, which no test here models.
+    #[cfg(unix)]
+    #[test]
+    fn the_release_rehearsal_update_reuses_the_remembered_choice() {
+        let env = crate::testenv::Env::new("release-routes-choice");
+        let release = repo_file(".github/release.sh");
+        let version = "2026-12-27.abcdef1";
+        // The fake checkout, the run's own temporary directory, the files the stand-ins record
+        // to, and the stage the release's archives are laid out in.
+        let repo = env.root.join("checkout");
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        let runner_temp = env.root.join("runner-temp");
+        std::fs::create_dir_all(&runner_temp).unwrap();
+        let capture = env.root.join("capture");
+        let sudo_args = env.root.join("sudo-args");
+        let stage = env.root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        // The stand-in reims-ctl: the version line the release's checks read, and for `update`,
+        // the checkout's installer run with --update alone, inheriting the environment, as
+        // reims-ctl update does.
+        let reims_ctl = env.root.join("reims-ctl");
+        crate::testenv::program(
+            &reims_ctl,
+            &format!(
+                r#"#!/bin/bash
+# A stand-in for the installed reims-ctl.
+case "${{1:-}}" in
+  --version)
+    echo "reims-ctl {version} (stamp)"
+    ;;
+  update)
+    exec bash "$ROOT/scripts/install-ctl.sh" --update
+    ;;
+  *)
+    echo "stand-in reims-ctl: unhandled $*" >&2
+    exit 1
+    ;;
+esac
+"#
+            ),
+        );
+        // The stand-in installer: records how it was called, the environment it saw and the
+        // marker it finds, remembers the wireless choice where the real one does when it is given
+        // one, and lays down the stand-in reims-ctl at CARGO_INSTALL_ROOT, as the real install
+        // does.
+        crate::testenv::program(
+            &repo.join("scripts/install-ctl.sh"),
+            r#"#!/bin/bash
+# A stand-in for scripts/install-ctl.sh.
+{
+  printf 'argv: %s\n' "$*"
+  printf 'config: %s\n' "${REIMS_CTL_CONFIG_DIR:-}"
+  if [ -f "${REIMS_CTL_CONFIG_DIR:-/nonexistent}/wireless-choice" ]; then
+    printf 'marker: %s\n' "$(cat "$REIMS_CTL_CONFIG_DIR/wireless-choice")"
+  else
+    printf 'marker: absent\n'
+  fi
+} >>"$CAPTURE"
+choice=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --wireless-choice) choice="$2"; shift ;;
+  esac
+  shift
+done
+if [ -n "$choice" ]; then
+  mkdir -p "$REIMS_CTL_CONFIG_DIR"
+  printf '%s\n' "$choice" >"$REIMS_CTL_CONFIG_DIR/wireless-choice"
+fi
+mkdir -p "$CARGO_INSTALL_ROOT/bin"
+cp "$FAKE_REIMS_CTL" "$CARGO_INSTALL_ROOT/bin/reims-ctl"
+"#,
+        );
+        let standins = env.root.join("stand-ins");
+        std::fs::create_dir_all(&standins).unwrap();
+        crate::testenv::program(
+            &standins.join("sudo"),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$SUDO_ARGS\"\nexit 0\n",
+        );
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(standins).chain(std::env::split_paths(&old_path)))
+                .unwrap();
+        let functions = ["native", "unix", "sudo_told", "sudo_only", "routes"]
+            .iter()
+            .map(|f| script_function(&release, f))
+            .collect::<String>();
+        // The stand-in for the real unpack: the tree the archive holds, with the stand-in reims-ctl
+        // whose version line the release's checks read.
+        let unpack = r#"unpack() {
+  local root="$4/reims-vgpu-$3-$2"
+  mkdir -p "$root/bin"
+  cp "$FAKE_REIMS_CTL" "$root/bin/reims-ctl"
+  echo "$root"
+}
+"#;
+        let call = format!(
+            "routes archive linux-x86_64 {version} \"{}\"",
+            stage.display()
+        );
+        let script = format!(
+            "set -euo pipefail\ndie() {{ echo \"$*\" >&2; exit 1; }}\n{functions}\n{unpack}{call}"
+        );
+        let out = bash()
+            .arg("-c")
+            .arg(script)
+            .env("ROOT", &repo)
+            .env("RUNNER_TEMP", &runner_temp)
+            .env("CAPTURE", &capture)
+            .env("SUDO_ARGS", &sudo_args)
+            .env("FAKE_REIMS_CTL", &reims_ctl)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            said.contains("routes: the three builds print the same version line"),
+            "{said}"
+        );
+        // routes runs no sudo: the stand-in for it was never asked.
+        assert!(!sudo_args.exists());
+        // The two calls to the installer: the staged install, naming the choice none, and the
+        // update after it, with no flag and the marker read back.
+        let capture = std::fs::read_to_string(&capture).unwrap();
+        let mut calls: Vec<Vec<&str>> = Vec::new();
+        for line in capture.lines() {
+            if let Some(argv) = line.strip_prefix("argv: ") {
+                calls.push(vec![argv]);
+            } else if let Some(config) = line.strip_prefix("config: ") {
+                calls.last_mut().unwrap().push(config);
+            } else if let Some(marker) = line.strip_prefix("marker: ") {
+                calls.last_mut().unwrap().push(marker);
+            } else {
+                panic!("{capture}");
+            }
+        }
+        let [staged, update] = calls.as_slice() else {
+            panic!("{capture}")
+        };
+        assert_eq!(staged[0], "--yes --skip-qemu --wireless-choice none");
+        assert_eq!(staged[2], "absent");
+        assert_eq!(update[0], "--update");
+        assert_eq!(update[2], "none");
+        // Both calls saw the same directory of the run's own -- the routes folder's config, under
+        // RUNNER_TEMP -- and not the runner account's config.
+        assert_eq!(staged[1], update[1]);
+        let config = Path::new(staged[1]);
+        let dir = config.parent().unwrap();
+        assert_eq!(dir.parent(), Some(runner_temp.as_path()), "{}", staged[1]);
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("routes")
+        );
+        let marker = std::fs::read_to_string(config.join("wireless-choice")).unwrap();
+        assert_eq!(marker, "none\n");
+        let account = env.root.join("config");
+        assert_ne!(staged[1], account.display().to_string());
+        assert!(!account.join("wireless-choice").exists());
+    }
+
+    /// The Reims OS package's build (`os/pkg/reims-vgpu/PKGBUILD`'s build(), which
+    /// os/build-pkgs.sh runs): the installer is run with `--wireless-choice none`, for the build
+    /// provisions no radios of the build host, and the choice it remembers lands in the staging
+    /// directory's own config -- named in the installer's environment -- and not in the build
+    /// operator's config, nor in the package, whose `package` reads only the staging data and
+    /// cargo roots. Runs the package's own build() with a controlled checkout -- REIMS_SRC's
+    /// value, whose scripts/install-ctl.sh and .github/release.sh are stand-ins that record how
+    /// they were called and the environment they saw -- a srcdir of the run's own, and a
+    /// stand-in rustup, the one tool the build asks of PATH, whose toolchain install is recorded
+    /// and never run. The package builds only on Linux, as the rehearsals above run their Linux
+    /// branches only; `the_automated_callers_name_the_wireless_choice` holds the build's words on
+    /// every platform.
+    #[cfg(unix)]
+    #[test]
+    fn the_package_build_installs_with_no_wireless_choice() {
+        let env = crate::testenv::Env::new("pkgbuild-choice");
+        let pkgbuild = repo_file("os/pkg/reims-vgpu/PKGBUILD");
+        let version = "2026-12-27.abcdef1";
+        // The fake checkout REIMS_SRC names, the srcdir makepkg gives the build, and the files
+        // the stand-ins record to.
+        let repo = env.root.join("checkout");
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(repo.join(".github")).unwrap();
+        let srcdir = env.root.join("srcdir");
+        std::fs::create_dir_all(&srcdir).unwrap();
+        let capture = env.root.join("capture");
+        let rustup_args = env.root.join("rustup-args");
+        // The stand-in installer: records how it was called and the environment it saw, and
+        // remembers the wireless choice where the real installer does, once its steps have
+        // succeeded, when it is given one.
+        crate::testenv::program(
+            &repo.join("scripts/install-ctl.sh"),
+            r#"#!/bin/bash
+# A stand-in for scripts/install-ctl.sh: records how it was called and the environment it
+# saw, and remembers the wireless choice where the real one does, when it is given one.
+{
+  printf 'argv: %s\n' "$*"
+  printf 'config: %s\n' "${REIMS_CTL_CONFIG_DIR:-}"
+  printf 'skip-host-checks: %s\n' "${REIMS_INSTALL_SKIP_HOST_CHECKS:-}"
+  printf 'data: %s\n' "${XDG_DATA_HOME:-}"
+  printf 'cache: %s\n' "${XDG_CACHE_HOME:-}"
+  printf 'cargo-root: %s\n' "${CARGO_INSTALL_ROOT:-}"
+  printf 'target: %s\n' "${CARGO_TARGET_DIR:-}"
+  printf 'version: %s\n' "${REIMS_VGPU_VERSION:-}"
+} >>"$CAPTURE"
+choice=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --wireless-choice) choice="$2"; shift ;;
+  esac
+  shift
+done
+if [ -n "$choice" ]; then
+  mkdir -p "$REIMS_CTL_CONFIG_DIR"
+  printf '%s\n' "$choice" >"$REIMS_CTL_CONFIG_DIR/wireless-choice"
+fi
+"#,
+        );
+        // The stand-in for the release's package: records how it was called. The real package
+        // packs the staging tree into an archive; this builds none.
+        crate::testenv::program(
+            &repo.join(".github/release.sh"),
+            "#!/bin/sh\nprintf 'package: %s\\n' \"$*\" >>\"$CAPTURE\"\n",
+        );
+        // The one tool the build asks of PATH: rustup, whose toolchain install is recorded and
+        // never run.
+        let standins = env.root.join("stand-ins");
+        std::fs::create_dir_all(&standins).unwrap();
+        crate::testenv::program(
+            &standins.join("rustup"),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$RUSTUP_ARGS\"\n",
+        );
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(standins).chain(std::env::split_paths(&old_path)))
+                .unwrap();
+        let script = format!(
+            "set -euo pipefail\n{}\nbuild",
+            script_function(&pkgbuild, "build")
+        );
+        let out = bash()
+            .arg("-c")
+            .arg(script)
+            .env("REIMS_SRC", &repo)
+            .env("REIMSOS_VERSION", version)
+            .env("srcdir", &srcdir)
+            .env("CAPTURE", &capture)
+            .env("RUSTUP_ARGS", &rustup_args)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        // The build's toolchain install, and nothing else of rustup's.
+        assert_eq!(
+            std::fs::read_to_string(&rustup_args).unwrap(),
+            "toolchain install\n"
+        );
+        // The build's two calls: the installer, with the choice named none and every root of the
+        // build's own -- the staging directory's, the release's version line, and the config
+        // directory the package's `package` never reads -- and the package of that staging tree.
+        let srcdir = srcdir.display().to_string();
+        let expected = [
+            "argv: --yes --wireless-choice none".to_owned(),
+            format!("config: {srcdir}/stage/config"),
+            "skip-host-checks: 1".to_owned(),
+            format!("data: {srcdir}/stage/data"),
+            format!("cache: {srcdir}/stage/cache"),
+            format!("cargo-root: {srcdir}/stage/cargo"),
+            format!("target: {srcdir}/target"),
+            format!("version: {version}"),
+            format!("package: package linux-x86_64 {version} {srcdir}/stage {srcdir}/out"),
+        ];
+        let recorded: Vec<String> = std::fs::read_to_string(&capture)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(recorded, expected, "{recorded:?}");
+        // The choice the install remembers: in the staging directory's own config, and not in
+        // the build operator's -- what the environment names for the test's own process.
+        let marker =
+            std::fs::read_to_string(env.root.join("srcdir/stage/config/wireless-choice")).unwrap();
+        assert_eq!(marker, "none\n");
+        let account = env.root.join("config");
+        assert!(!account.join("wireless-choice").exists());
+    }
+
+    /// The automated callers' words on every platform: each of the three -- the release workflow's
+    /// install and routes rehearsals (.github/release.sh) and the Reims OS package build (
+    /// os/pkg/reims-vgpu/PKGBUILD) -- names the wireless choice none, for they build the artifacts
+    /// a release or package ships and provision no radios of the build host, and each keeps the
+    /// choice it remembers in a directory of the build's own, not the build operator's config. The
+    /// tests above run these functions' Linux branches with stand-ins; these lines hold the same
+    /// callers where no test runs them -- Windows' runners, whose MSYS2 bash takes the same
+    /// release.sh paths -- and where a line's reformatting would lose the flag.
+    #[test]
+    fn the_automated_callers_name_the_wireless_choice() {
+        let release = repo_file(".github/release.sh");
+        // The install rehearsal: the choice named none on the install's line, and isolated to the
+        // run's own directory, exported for the install alone.
+        assert!(release.contains("--yes --wireless-choice none"));
+        assert!(release.contains("export REIMS_CTL_CONFIG_DIR="));
+        // The routes rehearsal: the staged install names the choice none, and the config directory
+        // is the run's own, named for the staged install and read back by the update below it.
+        assert!(release.contains("--yes --skip-qemu --wireless-choice none"));
+        assert!(release.contains("REIMS_CTL_CONFIG_DIR=$(native \"$dir/config\")"));
+        // The package build: the choice named none on the installer's line, and isolated to the
+        // staging directory the package's `package` never reads.
+        let pkgbuild = repo_file("os/pkg/reims-vgpu/PKGBUILD");
+        assert!(pkgbuild.contains("\"$src/scripts/install-ctl.sh\" --yes --wireless-choice none"));
+        assert!(pkgbuild.contains("REIMS_CTL_CONFIG_DIR=\"$srcdir/stage/config\""));
+    }
+
     /// The installer says how the distributions whose releases have no such kernel give one, in
     /// reims-ctl's words, and nothing on another.
     #[test]
@@ -1883,15 +2327,25 @@ mod tests {
         let start = text.find("\nsay \"Installing reims-ctl and").unwrap();
         let end = text.find("\n# check_note BIN").unwrap();
         let installs = &text[start..end];
+        // The install's last word of the wireless choices that set up no new service: the
+        // upstream choice prints the command the sharing services are installed with, and no
+        // privileged command runs of its own.
+        let hint = between(
+            &text,
+            "\nif [[ ${WIRELESS_CHOICE:-} == upstream ]]; then",
+            "\ncheck_note \"$BIN\"",
+        );
         let functions: String = ["set_aside", "put_back", "replacing"]
             .iter()
             .map(|f| script_function(&text, f))
             .collect();
-        // Runs the installer's step over an earlier install, with a cargo that stops at `stops`:
-        // what was built, installed and run, in order, and the programs left.
-        // Capability probes are stand-ins too: no host command or privilege
-        // change may escape this fixture.
-        let run = |stops: &str| {
+        // Runs the installer's step over an earlier install, with a cargo that stops at `stops`
+        // and the wireless choice `choice` ("" the installer resolved none, as an unset
+        // WIRELESS_CHOICE): what was built, installed and run, in order, the programs left, and
+        // what the install said. Capability probes are stand-ins too: no host command or
+        // privilege change may escape this fixture — sudo and setcap of their own log and fail,
+        // wherever the step reaches for them.
+        let run = |stops: &str, choice: &str| {
             let env = crate::testenv::Env::new("install-order");
             let d = &env.root;
             std::fs::create_dir_all(d.join("bin")).unwrap();
@@ -1917,13 +2371,30 @@ if [ "$did" = "build reims-wifi-radio" ] && [ '{stops}' != "missing reims-wifi-r
 fi
 [ "$1" = install ] || exit 0
 program=$(basename "$last")
-printf '#!/bin/sh\necho "new %s $1 $5" >>"%s"\n' "$program" '{0}/log' >'{0}/bin/'"$program"
+printf '#!/bin/sh\necho "new %s $*" >>"%s"\n' "$program" '{0}/log' >'{0}/bin/'"$program"
 chmod +x '{0}/bin/'"$program"
 "#,
                 d.display()
             );
             std::fs::create_dir_all(d.join("path")).unwrap();
             crate::testenv::program(&d.join("path/cargo"), &cargo);
+            // A sudo or a setcap the step reaches for logs and fails: the install's word of the
+            // sharing services is printed, never run.
+            for privileged in ["sudo", "setcap"] {
+                let fake = format!(
+                    "#!/bin/sh\necho \"{privileged} $*\" >>'{0}/log'\nexit 97\n",
+                    d.display()
+                );
+                crate::testenv::program(&d.join("path").join(privileged), &fake);
+            }
+            // A resolved choice is one the installer resolved explicitly -- a flag or a
+            // terminal's answer -- so the record at the end names it, as decide_wireless_choice
+            // sets WIRELESS_RECORD.
+            let choice_var = if choice.is_empty() {
+                String::new()
+            } else {
+                format!("WIRELESS_CHOICE='{choice}' WIRELESS_RECORD=1\n")
+            };
             let body = format!(
                 "set -euo pipefail\nPATH='{0}/path':$PATH CARGO_INSTALL_ROOT='{0}' ROOT='{0}'\n\
                  CACHE='{0}' BUILDS='{0}' DATA='{0}' QEMU_DIR='{0}/qemu/new' COMMIT=c\n\
@@ -1933,7 +2404,7 @@ chmod +x '{0}/bin/'"$program"
                    case \"$1 $2\" in 'command -v'|'python3 -c') return 0 ;; esac\n\
                    printf '%s\\n' \"unexpected host access: $*\" >&2; exit 99\n\
                  }}\n\
-                 ask() {{ return 1; }}\n{functions}{installs}",
+                 ask() {{ return 1; }}\n{choice_var}{functions}{installs}{hint}",
                 d.display()
             );
             let out = bash().args(["-c", &body]).output().unwrap();
@@ -1949,6 +2420,7 @@ chmod +x '{0}/bin/'"$program"
                 log,
                 kept,
                 String::from_utf8_lossy(&out.stderr).into_owned(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
             )
         };
         let qemu = |log: &[String]| {
@@ -1957,7 +2429,7 @@ chmod +x '{0}/bin/'"$program"
                 .count()
         };
 
-        let (done, log, kept, err) = run("");
+        let (done, log, kept, err, said) = run("", "");
         assert!(done, "{log:?}: {err}");
         assert_eq!(kept, [false; 3], "{log:?}");
         assert_eq!(log.len(), 5, "{log:?}");
@@ -1970,25 +2442,1039 @@ chmod +x '{0}/bin/'"$program"
                 "install reims-ctl-gui"
             ]
         );
+        // The record names the QEMU and no wireless choice: the install resolved none.
         assert!(
-            log[4].starts_with("new reims-ctl __record-install") && log[4].ends_with("/qemu/new"),
+            log[4].starts_with("new reims-ctl __record-install")
+                && log[4].contains("/qemu/new")
+                && !log[4].contains("--wireless-choice"),
             "{log:?}"
         );
+        // The install resolved no choice, so it says nothing of wireless.
+        assert!(!said.contains("Wireless"), "{said}");
+        // The legacy choice builds and installs the helper as ever, and the record names it.
+        let (done, log, kept, err, _said) = run("", "legacy");
+        assert!(done, "{log:?}: {err}");
+        assert_eq!(kept, [false; 3], "{log:?}: {err}");
+        assert!(log.iter().any(|l| l == "build reims-wifi-radio"), "{log:?}");
+        assert_eq!(log.len(), 5, "{log:?}");
+        assert_eq!(qemu(&log), 1, "{log:?}");
+        assert!(log[4].contains("--wireless-choice legacy"), "{log:?}");
         for stops in [
             "build reims-ctl-gui",
             "build reims-wifi-radio",
             "missing reims-wifi-radio",
             "install reims-ctl",
         ] {
-            let (done, log, kept, err) = run(stops);
+            let (done, log, kept, err, _said) = run(stops, "");
             assert!(!done, "{stops}: {log:?}: {err}");
             assert_eq!(kept, [true; 3], "{stops}: {log:?}: {err}");
             assert_eq!(qemu(&log), 0, "{stops}: {log:?}");
         }
-        let (done, log, kept, err) = run("install reims-ctl-gui");
+        let (done, log, kept, err, _said) = run("install reims-ctl-gui", "");
         assert!(!done, "{log:?}: {err}");
         assert_eq!(kept, [false, true, false], "{log:?}: {err}");
         assert_eq!(qemu(&log), 0, "{log:?}");
+
+        // The upstream and none choices set up no new service for wireless and build no helper:
+        // the two launchers are replaced as ever, the helper of an earlier install stays as it
+        // is, and the install's last word of the upstream choice is the command the sharing
+        // services are installed with -- printed, never run. A service an older install left is
+        // renewed by the record step as ever; the stand-in reims-ctl here never reaches it.
+        for choice in ["upstream", "none"] {
+            let (done, log, kept, err, said) = run("", choice);
+            assert!(done, "{choice}: {log:?}: {err}");
+            assert!(
+                !log.contains(&"build reims-wifi-radio".to_string()),
+                "{log:?}"
+            );
+            assert_eq!(kept, [false, false, true], "{choice}: {log:?}");
+            assert_eq!(log.len(), 4, "{log:?}");
+            assert_eq!(
+                log[..3],
+                [
+                    "build reims-ctl-gui",
+                    "install reims-ctl",
+                    "install reims-ctl-gui"
+                ],
+                "{choice}: {log:?}"
+            );
+            assert!(
+                log[3].starts_with("new reims-ctl __record-install")
+                    && log[3].contains("/qemu/new")
+                    && log[3].contains(&format!(" --wireless-choice {choice} ")),
+                "{choice}: {log:?}"
+            );
+            // No privileged command ran: the sharing services are installed by the user, or
+            // never.
+            assert!(
+                !log.iter()
+                    .any(|l| l.starts_with("sudo") || l.starts_with("setcap")),
+                "{log:?}"
+            );
+            match choice {
+                "upstream" => assert!(
+                    said.contains("reims-ctl bluetooth-sharing install"),
+                    "{said}"
+                ),
+                _ => assert!(!said.contains("Wireless"), "{said}"),
+            }
+        }
+        // A step that fails puts back what it set aside, and the upstream install's helper,
+        // which its steps never touch, stays as it was.
+        let (done, log, kept, err, _said) = run("install reims-ctl-gui", "upstream");
+        assert!(!done, "{log:?}: {err}");
+        assert_eq!(kept, [false, true, true], "{log:?}: {err}");
+        assert_eq!(qemu(&log), 0, "{log:?}");
+    }
+
+    /// The installer's own reading of `--wireless-choice`: the flag takes legacy, upstream or
+    /// none in either form, and refuses a value that is none of them, or none at all, before
+    /// anything else runs. The other flags parse beside it. An option given twice takes its
+    /// last value, --wireless-choice included, and the flags set 1 each time: repeating them
+    /// changes nothing.
+    #[test]
+    fn the_installer_reads_its_wireless_choice_flag() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let arg_loop = between(&text, "\nYES=0 UPDATE=0", "\n# Unset, or anything but 1");
+        // Runs the script's argument loop alone, with `args`, and says what it left of the
+        // options: `arg=`, the flags', and the exit's own. The loop goes to bash on its
+        // standard input, as the installer's own tests run scripts, and `--` ends bash's
+        // options before the arguments, whose first word begins with two dashes.
+        let run = |args: &[&str]| {
+            let body = format!(
+                "set -euo pipefail\n{arg_loop}\necho \
+                 \"arg=$WIRELESS_CHOICE_ARG yes=$YES update=$UPDATE skip=$SKIP_QEMU \
+                 usb=$REMOVE_USB_RULE\"\n"
+            );
+            let mut bash = bash();
+            let out = bash
+                .arg("-s")
+                .arg("--")
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child = out;
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(body.as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        for (args, state) in [
+            (
+                vec!["--wireless-choice", "legacy"],
+                "arg=legacy yes=0 update=0 skip=0 usb=0",
+            ),
+            (
+                vec!["--wireless-choice", "upstream"],
+                "arg=upstream yes=0 update=0 skip=0 usb=0",
+            ),
+            (
+                vec!["--wireless-choice", "none"],
+                "arg=none yes=0 update=0 skip=0 usb=0",
+            ),
+            (
+                vec!["--wireless-choice=upstream"],
+                "arg=upstream yes=0 update=0 skip=0 usb=0",
+            ),
+            (
+                vec!["--wireless-choice=none"],
+                "arg=none yes=0 update=0 skip=0 usb=0",
+            ),
+            (
+                vec!["--yes", "--update", "--wireless-choice", "legacy"],
+                "arg=legacy yes=1 update=1 skip=0 usb=0",
+            ),
+            // An option given twice takes its last value, whichever form each took,
+            // and the flags set 1 each time: repeating them changes nothing.
+            (
+                vec![
+                    "--wireless-choice",
+                    "legacy",
+                    "--wireless-choice",
+                    "upstream",
+                ],
+                "arg=upstream yes=0 update=0 skip=0 usb=0",
+            ),
+            (
+                vec!["--wireless-choice=legacy", "--wireless-choice", "none"],
+                "arg=none yes=0 update=0 skip=0 usb=0",
+            ),
+            (
+                vec![
+                    "--yes",
+                    "--yes",
+                    "--update",
+                    "--update",
+                    "--skip-qemu",
+                    "--skip-qemu",
+                    "--remove-usb-rule",
+                    "--remove-usb-rule",
+                    "--wireless-choice",
+                    "legacy",
+                    "--wireless-choice",
+                    "none",
+                ],
+                "arg=none yes=1 update=1 skip=1 usb=1",
+            ),
+            (vec![], "arg= yes=0 update=0 skip=0 usb=0"),
+        ] {
+            let (code, said, err) = run(&args);
+            assert_eq!(code, Some(0), "{args:?}: {err}");
+            assert_eq!(said.trim(), state, "{args:?}: {said}");
+        }
+        for (args, why) in [
+            (vec!["--wireless-choice"], "needs"),
+            (vec!["--wireless-choice="], "not ''"),
+            (vec!["--wireless-choice", "Legacy"], "not 'Legacy'"),
+            (vec!["--wireless-choice", "upstr"], "not 'upstr'"),
+            (vec!["--wireless-choice=bogus"], "not 'bogus'"),
+        ] {
+            let (code, _said, err) = run(&args);
+            assert_eq!(code, Some(2), "{args:?}: {_said}");
+            assert!(err.contains("--wireless-choice"), "{args:?}: {err}");
+            assert!(err.contains(why), "{args:?}: {err}");
+        }
+    }
+
+    /// The update's self-restart hands the new script the arguments this one ran with, whole.
+    /// The parse loop shifts them away, so the restart runs with ORIG_ARGS, kept before the
+    /// loop, and the script's own exec line: where a bare "$@" would arrive empty there, the
+    /// update's flags and its wireless choice would be lost. Options given twice reach the
+    /// restart whole too, the loop taking their last value on both passes alike. The harness
+    /// here is that mechanism alone -- the save line, the parse loop and the exec line of the
+    /// script, verbatim, in the script's own order -- which re-execs itself once, guarded by
+    /// the sentinel, as the update does where the new script differs. Both passes say what
+    /// they received and the second's parse must match the arguments both received. A
+    /// simulation: no fetch, no update, no network.
+    #[test]
+    fn the_installer_hands_its_arguments_whole_to_the_update_restart() {
+        let env = crate::testenv::Env::new("install-reexec");
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let save_and_loop = between(
+            &text,
+            "\n# The arguments this ran with",
+            "\n# Unset, or anything but 1",
+        );
+        let exec_line = between(&text, "exec bash \"$0\" ${ORIG_ARGS", "\n");
+        let harness = format!(
+            "set -euo pipefail\necho \"argv: argc=$#\"\n{save_and_loop}\n\
+             if [[ ${{REIMS_TEST_REEXEC_PASSED:-0}} == 0 ]]; then\n\
+             export REIMS_TEST_REEXEC_PASSED=1\n\
+             {exec_line}\n\
+             fi\n\
+             echo \"state: arg=$WIRELESS_CHOICE_ARG yes=$YES update=$UPDATE skip=$SKIP_QEMU \
+              usb=$REMOVE_USB_RULE argc=$#\"\n"
+        );
+        let script = env.root.join("harness.sh");
+        std::fs::write(&script, &harness).unwrap();
+        let run = |args: &[&str]| {
+            let mut bash = bash();
+            bash.arg(&script)
+                .args(args)
+                .env_remove("REIMS_TEST_REEXEC_PASSED");
+            let out = bash.output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        for (args, state) in [
+            (
+                vec!["--yes", "--update", "--wireless-choice", "legacy"],
+                "state: arg=legacy yes=1 update=1 skip=0 usb=0 argc=0",
+            ),
+            (
+                vec![
+                    "--update",
+                    "--wireless-choice=upstream",
+                    "--skip-qemu",
+                    "--remove-usb-rule",
+                ],
+                "state: arg=upstream yes=0 update=1 skip=1 usb=1 argc=0",
+            ),
+            // Repeated options reach the restart whole, and the second pass takes their
+            // last value as the loop does.
+            (
+                vec![
+                    "--update",
+                    "--update",
+                    "--skip-qemu",
+                    "--skip-qemu",
+                    "--wireless-choice",
+                    "legacy",
+                    "--wireless-choice",
+                    "upstream",
+                ],
+                "state: arg=upstream yes=0 update=1 skip=1 usb=0 argc=0",
+            ),
+            // No arguments at all: the guarded expansion adds no empty argument, where a
+            // bare expansion of the empty array would, and set -u would refuse it.
+            (vec![], "state: arg= yes=0 update=0 skip=0 usb=0 argc=0"),
+        ] {
+            let (code, said, err) = run(&args);
+            assert_eq!(code, Some(0), "{args:?}: {err}");
+            assert_eq!(
+                said.lines().collect::<Vec<_>>(),
+                [
+                    format!("argv: argc={}", args.len()),
+                    format!("argv: argc={}", args.len()),
+                    state.to_string(),
+                ],
+                "{args:?}: {said}"
+            );
+        }
+    }
+
+    /// The restart's expansion hands each argument whole, quoting and all: a space, an
+    /// apostrophe, a quote and an empty argument each arrive as one argument, not split or
+    /// dropped. The parse loop above takes no argument of its own -- it refuses unknown
+    /// options -- so this runs the save line and the exec line alone, the mechanism of the
+    /// restart, with arguments the loop would never take.
+    #[test]
+    fn the_restart_hands_each_argument_whole() {
+        let env = crate::testenv::Env::new("install-reexec-args");
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let save_line = between(&text, "ORIG_ARGS=(\"$@\")", "\n");
+        let exec_line = between(&text, "exec bash \"$0\" ${ORIG_ARGS", "\n");
+        let harness = format!(
+            "set -euo pipefail\n{save_line}\n\
+             if [[ ${{REIMS_TEST_REEXEC_PASSED:-0}} == 0 ]]; then\n\
+             export REIMS_TEST_REEXEC_PASSED=1\n\
+             {exec_line}\n\
+             fi\n\
+             printf '[%s]' \"$@\"\n\
+             echo\n"
+        );
+        let script = env.root.join("harness.sh");
+        std::fs::write(&script, &harness).unwrap();
+        let mut bash = bash();
+        bash.arg(&script)
+            .args(["a b", "c'd", "e\"f", "", "g"])
+            .env_remove("REIMS_TEST_REEXEC_PASSED");
+        let out = bash.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "[a b][c'd][e\"f][][g]\n"
+        );
+    }
+
+    /// What the installer decides of wireless at its start: an explicit flag wins over what is
+    /// remembered, and records the choice; a remembered choice is reused, and recorded no more.
+    /// The marker file is read exactly: one that cannot be read refuses with an error naming it,
+    /// and one holding anything but the exact word is noted by name and the choice asked for
+    /// (the file's read has a test below). Where none is remembered the install refuses rather
+    /// than guessing, an update too -- as `reims-ctl update` runs this with --update alone and
+    /// cannot pass the flag, an update with no terminal to ask on refuses with a whole command
+    /// to run, the installer itself and its own --update and one choice, rather than falling
+    /// back to the legacy helper. --yes changes nothing: an unattended install guesses nothing.
+    /// Off Linux there is no choice to make: the variables stay unset, and the install runs as
+    /// it has. The tty gate before the question needs a pty, which no test here has; the
+    /// question itself has a test below.
+    #[test]
+    fn the_installer_decides_the_wireless_choice() {
+        let env = crate::testenv::Env::new("install-wireless-decide");
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let functions: String = [
+            "wireless_marker",
+            "read_wireless_marker",
+            "ask_wireless_choice",
+            "decide_wireless_choice",
+        ]
+        .iter()
+        .map(|f| script_function(&text, f))
+        .collect();
+        let config = env.root.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        // Runs the script's decision with `os`, the flag's value `arg`, `update` and `yes` as
+        // the script sets them, and `saved` in the marker's file where there is one: what it
+        // decided -- the choice and whether the record names it -- and what it said. stdin is
+        // no tty, so the question is never reached.
+        let run = |os: &str, arg: &str, update: bool, yes: bool, saved: Option<&str>| {
+            let marker = config.join("wireless-choice");
+            match saved {
+                Some(word) => std::fs::write(&marker, format!("{word}\n")).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&marker);
+                }
+            }
+            let body = format!(
+                "set -euo pipefail\nOS='{os}' WIRELESS_CHOICE_ARG='{arg}' \
+                 UPDATE={} YES={} SELF='install-ctl.sh'\nREIMS_CTL_CONFIG_DIR='{}'\n\
+                 die() {{ printf 'error: %s\\n' \"$*\" >&2; exit 1; }}\n\
+                 warn() {{ printf 'warning: %s\\n' \"$*\" >&2; }}\n\
+                 {functions}\ndecide_wireless_choice\n\
+                 echo \"choice=${{WIRELESS_CHOICE:-unset}} record=${{WIRELESS_RECORD:-unset}}\"\n",
+                u8::from(update),
+                u8::from(yes),
+                config.display()
+            );
+            let mut bash = bash();
+            bash.arg("-c").arg(&body).stdin(std::process::Stdio::null());
+            let out = bash.output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        // An explicit flag wins over what is remembered, and records the choice.
+        let (code, said, err) = run("Linux", "legacy", false, false, Some("upstream"));
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(said.trim(), "choice=legacy record=1", "{said}");
+        // What reims-ctl remembers is reused, and recorded no more.
+        let (code, said, err) = run("Linux", "", false, false, Some("none"));
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(said.trim(), "choice=none record=0", "{said}");
+        // An update reuses a remembered choice too, and records it no more.
+        for saved in ["legacy", "upstream", "none"] {
+            let (code, said, err) = run("Linux", "", true, false, Some(saved));
+            assert_eq!(code, Some(0), "{saved}: {err}");
+            assert_eq!(
+                said.trim(),
+                format!("choice={saved} record=0"),
+                "{saved}: {said}"
+            );
+        }
+        // Where there is no terminal to ask on, an update refuses rather than falling back to
+        // the legacy helper, a file that is not exact included -- noted by name first, as the
+        // read of it is -- and --yes changes nothing: it names a whole command to run -- the
+        // installer itself with its own --update and one choice -- not the choices as a list of
+        // arguments.
+        for yes in [false, true] {
+            for saved in [Some("bogus"), None] {
+                let (code, _said, err) = run("Linux", "", true, yes, saved);
+                assert_eq!(code, Some(1), "yes={yes} saved={saved:?}: {_said}");
+                // The refusal itself, and not the note before it: a file that is not exact is
+                // noted by name first, the note naming the three words, and the refusal names a
+                // whole command to run -- the installer itself with its own --update and one
+                // choice -- not the choices as a list of arguments.
+                let refused = err.lines().find(|l| l.starts_with("error: ")).unwrap_or("");
+                assert!(
+                    refused.contains("install-ctl.sh --update --wireless-choice legacy"),
+                    "yes={yes} saved={saved:?}: {err}"
+                );
+                assert!(
+                    !refused.contains("legacy, upstream"),
+                    "yes={yes} saved={saved:?}: {err}"
+                );
+                if saved == Some("bogus") {
+                    // The file's bytes are none of the six forms: noted by name, then refused.
+                    assert!(
+                        err.contains("does not hold legacy, upstream or none"),
+                        "yes={yes} saved={saved:?}: {err}"
+                    );
+                }
+            }
+        }
+        // Where there is no terminal, no remembered choice and no update, the install refuses,
+        // naming a whole command to run -- and --yes changes nothing.
+        for yes in [false, true] {
+            let (code, _said, err) = run("Linux", "", false, yes, None);
+            assert_eq!(code, Some(1), "yes={yes}: {_said}");
+            let refused = err.lines().find(|l| l.starts_with("error: ")).unwrap_or("");
+            assert!(
+                refused.contains("install-ctl.sh --wireless-choice legacy"),
+                "yes={yes}: {err}"
+            );
+            assert!(!refused.contains("legacy, upstream"), "yes={yes}: {err}");
+        }
+        // Off Linux there is no choice to make: the variables stay unset, and the install runs
+        // as it has.
+        for os in ["Darwin", "FreeBSD", "MSYS_NT-10.0"] {
+            let (code, said, err) = run(os, "", false, false, None);
+            assert_eq!(code, Some(0), "{os}: {err}");
+            assert_eq!(said.trim(), "choice=unset record=unset", "{os}: {said}");
+        }
+    }
+
+    /// The installer's read of the remembered file, exact: each of the six forms reims-ctl's
+    /// writer makes -- the word with zero or one terminal line end, and nothing else -- is the
+    /// choice reused, and recorded no more; anything else -- a half-written word, a trailing
+    /// space, a capital, extra lines, a NUL, a CRLF -- is noted by name and the choice asked
+    /// for, never trusted; a file that cannot be read, a directory in its place, refuses with an
+    /// error naming it, never taken for a missing one; an empty REIMS_CTL_CONFIG_DIR is a
+    /// distinct, relative override -- the marker the file's name alone, in the working
+    /// directory -- and only an unset variable is the XDG's own, as reims-ctl takes it. Stdin
+    /// is no tty, so the asking ends in the refusal that names a whole command to run.
+    #[test]
+    fn the_installer_reads_its_wireless_marker_file() {
+        let env = crate::testenv::Env::new("install-wireless-marker");
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let functions: String = [
+            "xdg",
+            "wireless_marker",
+            "read_wireless_marker",
+            "ask_wireless_choice",
+            "decide_wireless_choice",
+        ]
+        .iter()
+        .map(|f| script_function(&text, f))
+        .collect();
+        let config = env.root.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        // The working directory the script's shell runs in: an empty REIMS_CTL_CONFIG_DIR is a
+        // relative override, its marker the file's name alone in here.
+        let cwd = env.root.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        // Runs the script's decision with REIMS_CTL_CONFIG_DIR as `config` has it -- a value,
+        // None unset -- and XDG_CONFIG_HOME at `xdg_home` where given, the marker file at the
+        // one of them that applies set up by `bytes` (written) or `is_dir` (a directory): what
+        // it decided and what it said.
+        let run = |config: Option<&str>,
+                   xdg_home: Option<&Path>,
+                   bytes: Option<Vec<u8>>,
+                   is_dir: bool| {
+            let marker = match config {
+                // Unset: the XDG's own applies.
+                None => xdg_home.unwrap().join("reims-ctl").join("wireless-choice"),
+                // Empty and set: the file's name alone, relative to the working directory.
+                Some("") => cwd.join("wireless-choice"),
+                Some(dir) => Path::new(dir).join("wireless-choice"),
+            };
+            match std::fs::symlink_metadata(&marker) {
+                Ok(m) if m.is_dir() => std::fs::remove_dir(&marker).unwrap(),
+                Ok(_) => std::fs::remove_file(&marker).unwrap(),
+                Err(_) => {}
+            }
+            if is_dir {
+                std::fs::create_dir(&marker).unwrap();
+            } else if let Some(bytes) = bytes {
+                std::fs::write(&marker, bytes).unwrap();
+            }
+            // The variable as the script sees it: a value, or unset -- and unset must be made
+            // so in the body, for this process's own environment carries the Env's config.
+            let var_line = match config {
+                Some(dir) => format!("REIMS_CTL_CONFIG_DIR='{dir}'\n"),
+                None => "unset REIMS_CTL_CONFIG_DIR\n".to_string(),
+            };
+            let xdg_line = match xdg_home {
+                Some(p) => format!("XDG_CONFIG_HOME='{}'\n", p.display()),
+                None => String::new(),
+            };
+            let body = format!(
+                "set -euo pipefail\nOS='Linux' WIRELESS_CHOICE_ARG='' WINDOWS=0 \
+                 UPDATE=0 YES=0 SELF='install-ctl.sh'\n{var_line}\
+                 {xdg_line}\
+                 die() {{ printf 'error: %s\\n' \"$*\" >&2; exit 1; }}\n\
+                 warn() {{ printf 'warning: %s\\n' \"$*\" >&2; }}\n\
+                 {functions}\ncd '{}'\ndecide_wireless_choice\n\
+                 echo \"choice=${{WIRELESS_CHOICE:-unset}} record=${{WIRELESS_RECORD:-unset}}\"\n",
+                cwd.display()
+            );
+            let mut bash = bash();
+            bash.arg("-c").arg(&body).stdin(std::process::Stdio::null());
+            let out = bash.output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+                marker,
+            )
+        };
+        // Each of the six forms is the choice, reused and recorded no more.
+        for word in ["legacy", "upstream", "none"] {
+            for form in [word.to_string(), format!("{word}\n")] {
+                let bytes = form.into_bytes();
+                let (code, said, err, marker) = run(
+                    Some(config.to_str().unwrap()),
+                    None,
+                    Some(bytes.clone()),
+                    false,
+                );
+                assert_eq!(code, Some(0), "{bytes:?}: {err}");
+                assert_eq!(
+                    said.trim(),
+                    format!("choice={word} record=0"),
+                    "{bytes:?}: {said}"
+                );
+                // Reused: the file is untouched, still the form the writer's word is in.
+                assert_eq!(std::fs::read(&marker).unwrap(), bytes);
+            }
+        }
+        // Anything else is noted by name, then asked for -- and with no terminal to ask on,
+        // refused with a whole command to run.
+        for bad in [
+            vec![],
+            b"upstr\n".to_vec(),
+            b"legacy \n".to_vec(),
+            b"Legacy\n".to_vec(),
+            b"upstream\nand then some\n".to_vec(),
+            b"legacy\r\n".to_vec(),
+            b"legacy\0".to_vec(),
+            b"  none\n".to_vec(),
+        ] {
+            let (code, _said, err, marker) = run(
+                Some(config.to_str().unwrap()),
+                None,
+                Some(bad.clone()),
+                false,
+            );
+            assert_eq!(code, Some(1), "{bad:?}: {_said}");
+            let marker = marker.display().to_string();
+            assert!(
+                err.contains("does not hold legacy, upstream or none") && err.contains(&marker),
+                "{bad:?}: {err}"
+            );
+            assert!(err.contains("no wireless choice"), "{bad:?}: {err}");
+            // Noted, not trusted: the file is left as it was, for the person to mend.
+            assert_eq!(std::fs::read(&marker).unwrap(), bad);
+        }
+        // A file that cannot be read refuses with an error naming it: never the missing-choice
+        // refusal, which would have the install ask as it does for no file at all.
+        let (code, _said, err, marker) = run(Some(config.to_str().unwrap()), None, None, true);
+        assert_eq!(code, Some(1), "{err}");
+        let marker = marker.display().to_string();
+        assert!(
+            err.contains("cannot read") && err.contains(&marker),
+            "{err}"
+        );
+        assert!(!err.contains("none is remembered"), "{err}");
+        // No file is the normal missing: the install asks, and with no terminal refuses.
+        let (code, _said, err, _marker) = run(Some(config.to_str().unwrap()), None, None, false);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains("no wireless choice"), "{err}");
+        // An empty REIMS_CTL_CONFIG_DIR is a distinct, relative override: the marker is the
+        // file's name alone in the working directory, and the XDG's file is no marker of this
+        // even where XDG_CONFIG_HOME names a valid one. Only an unset variable is the XDG's
+        // own, read the same way.
+        let xdg = env.root.join("xdg-config");
+        std::fs::create_dir_all(xdg.join("reims-ctl")).unwrap();
+        std::fs::write(xdg.join("reims-ctl").join("wireless-choice"), b"none\n").unwrap();
+        // Empty and set, no marker of its own in the working directory: the XDG's valid file
+        // is not read, so the install asks and refuses.
+        let (code, _said, err, marker) = run(Some(""), Some(&xdg), None, false);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains("no wireless choice"), "{err}");
+        assert_eq!(marker, cwd.join("wireless-choice"));
+        // Empty and set, with a marker of its own: it is read, whatever the XDG's says.
+        let (code, said, err, _marker) =
+            run(Some(""), Some(&xdg), Some(b"legacy\n".to_vec()), false);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(said.trim(), "choice=legacy record=0", "{said}");
+        // Unset: the XDG's own applies, valid and invalid alike.
+        let (code, said, err, _marker) = run(None, Some(&xdg), Some(b"none\n".to_vec()), false);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(said.trim(), "choice=none record=0", "{said}");
+        let (code, _said, err, _marker) = run(None, Some(&xdg), Some(b"upstr\n".to_vec()), false);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(
+            err.contains("does not hold legacy, upstream or none"),
+            "{err}"
+        );
+    }
+
+    /// What the installer's read refuses where it cannot get at the marker file, with an
+    /// error naming it and never the missing-choice refusal that would have the install ask
+    /// as it does for no file at all: a link that loops refuses whichever user runs it --
+    /// every user's read of it fails the same way -- and so does a marker behind an ancestor
+    /// the user cannot enter, or one its own mode keeps from the read, where the mode does:
+    /// root reads it all the same, so those two are checked where the mode keeps the test's
+    /// user too. A link with no file behind it in a tree the user can enter is the normal
+    /// missing, asked as such.
+    #[cfg(unix)]
+    #[test]
+    fn the_installer_reads_a_marker_it_cannot_get_at() {
+        let env = crate::testenv::Env::new("install-wireless-marker-unreadable");
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let functions: String = [
+            "xdg",
+            "wireless_marker",
+            "read_wireless_marker",
+            "ask_wireless_choice",
+            "decide_wireless_choice",
+        ]
+        .iter()
+        .map(|f| script_function(&text, f))
+        .collect();
+        let config = env.root.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let marker = config.join("wireless-choice");
+        // Runs the script's decision with the config directory at `config`, stdin no tty:
+        // what it decided and what it said.
+        let run = || {
+            let body = format!(
+                "set -euo pipefail\nOS='Linux' WIRELESS_CHOICE_ARG='' WINDOWS=0 \
+                 UPDATE=0 YES=0 SELF='install-ctl.sh'\nREIMS_CTL_CONFIG_DIR='{}'\n\
+                 die() {{ printf 'error: %s\\n' \"$*\" >&2; exit 1; }}\n\
+                 warn() {{ printf 'warning: %s\\n' \"$*\" >&2; }}\n\
+                 {functions}\ndecide_wireless_choice\n\
+                 echo \"choice=${{WIRELESS_CHOICE:-unset}} record=${{WIRELESS_RECORD:-unset}}\"\n",
+                config.display()
+            );
+            let mut bash = bash();
+            bash.arg("-c").arg(&body).stdin(std::process::Stdio::null());
+            let out = bash.output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        // Refused with an error naming the file: never the missing-choice refusal.
+        let refused = |err: &str, what: &str| {
+            let marker = marker.display().to_string();
+            assert!(
+                err.contains("cannot read") && err.contains(&marker),
+                "{what}: {err}"
+            );
+            assert!(!err.contains("no wireless choice"), "{what}: {err}");
+        };
+        // A link that loops: an error whichever user runs it, never a missing file.
+        std::os::unix::fs::symlink("wireless-choice", &marker).unwrap();
+        let (code, _said, err) = run();
+        assert_eq!(code, Some(1), "{err}");
+        refused(&err, "link that loops");
+        std::fs::remove_file(&marker).unwrap();
+        // A link with no file behind it, in a tree the user can enter: the normal missing,
+        // asked as such -- and with no terminal to ask on, refused by naming a whole command.
+        std::os::unix::fs::symlink("nowhere", &marker).unwrap();
+        let (code, _said, err) = run();
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains("no wireless choice"), "{err}");
+        std::fs::remove_file(&marker).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        // A marker behind an ancestor the user cannot enter: an error, where the mode keeps
+        // the test's user from it -- root enters it all the same, and reads the choice.
+        std::fs::write(&marker, b"legacy\n").unwrap();
+        mode(&config, 0o000);
+        if std::fs::read_dir(&config).is_err() {
+            let (code, _said, err) = run();
+            assert_eq!(code, Some(1), "{err}");
+            refused(&err, "marker behind an ancestor the mode keeps");
+        }
+        mode(&config, 0o755);
+        // The marker file itself, kept from the read by its mode: an error, where the mode
+        // keeps the test's user from it.
+        mode(&marker, 0o000);
+        if std::fs::read(&marker).is_err() {
+            let (code, _said, err) = run();
+            assert_eq!(code, Some(1), "{err}");
+            refused(&err, "marker its own mode keeps");
+        }
+        mode(&marker, 0o644);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"legacy\n");
+    }
+
+    /// Where the read's ancestor walk cannot make progress it ends and refuses, never circles:
+    /// a dirname injected that maps every level to the same directory its mode keeps closed
+    /// ends the walk there with the conservative error, for every user alike -- the directory
+    /// stands where no user's read of it succeeds -- and the working directory itself, made
+    /// unenterable by its mode, ends the walk at '.' with the same error, where the mode does:
+    /// root enters it all the same, so that one is checked where the mode keeps the test's user
+    /// too. Each run is bounded here -- a run that has not ended within the deadline is the
+    /// walk circling, and fails this test instead of hanging whatever runs it.
+    #[cfg(unix)]
+    #[test]
+    fn the_marker_walk_ends_where_it_cannot_make_progress() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = crate::testenv::Env::new("install-wireless-walk-progress");
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let functions: String = [
+            "xdg",
+            "wireless_marker",
+            "read_wireless_marker",
+            "ask_wireless_choice",
+            "decide_wireless_choice",
+        ]
+        .iter()
+        .map(|f| script_function(&text, f))
+        .collect();
+        // Runs a body of the script's functions with the stall guard: a run that has not ended
+        // within the deadline is the walk circling a root it cannot pass, and fails the test.
+        let run_bounded = |body: &str| {
+            let mut child = bash()
+                .arg("-c")
+                .arg(body)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {}
+                }
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    panic!("the read's walk stalled: it did not end where it cannot make progress");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let preamble = "set -euo pipefail\nOS='Linux' WIRELESS_CHOICE_ARG='' WINDOWS=0 \
+                        UPDATE=0 YES=0 SELF='install-ctl.sh'\nREIMS_CTL_CONFIG_DIR=''\n\
+                        die() { printf 'error: %s\\n' \"$*\" >&2; exit 1; }\n\
+                        warn() { printf 'warning: %s\\n' \"$*\" >&2; }\n";
+        let cwd = env.root.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        // The refusal of a walk that cannot classify: an error naming the marker, never the
+        // missing-choice refusal that would have the install ask as it does for no file.
+        let refused = |err: &str, what: &str| {
+            assert!(
+                err.contains("cannot read") && err.contains("wireless-choice"),
+                "{what}: {err}"
+            );
+            assert!(!err.contains("no wireless choice"), "{what}: {err}");
+        };
+        // A dirname injected that maps every level to one directory that is not there: the
+        // walk can neither climb past it nor make progress at it, so it ends there with the
+        // conservative error -- and for every user alike, a level that is not there failing
+        // every read the same way.
+        let fakebin = env.root.join("fakebin");
+        std::fs::create_dir_all(&fakebin).unwrap();
+        let never = env.root.join("never-entered");
+        std::fs::write(
+            fakebin.join("dirname"),
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", never.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            fakebin.join("dirname"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let body = format!(
+            "{preamble}PATH='{}':\"$PATH\"\ncd '{}'\n{}\ndecide_wireless_choice\n\
+             echo \"choice=${{WIRELESS_CHOICE:-unset}}\"\n",
+            fakebin.display(),
+            cwd.display(),
+            functions
+        );
+        let (code, _said, err) = run_bounded(&body);
+        assert_eq!(code, Some(1), "{err}");
+        refused(&err, "injected dirname that never climbs");
+        // The working directory itself made unenterable: the walk's first level is '.', which
+        // this shell cannot enter nor stat from outside, and dirname maps to itself -- the walk
+        // ends there with the conservative error, never circling '.' for ever. The body enters
+        // the directory and makes it unenterable itself, as the run that met it did; the mode
+        // is checked to keep the test's user from the directory first, for root enters it all
+        // the same, and put back before the run and after it.
+        let body = format!(
+            "{preamble}cd '{}'\nchmod 000 '{}'\n{}\ndecide_wireless_choice\n\
+             echo \"choice=${{WIRELESS_CHOICE:-unset}}\"\n",
+            cwd.display(),
+            cwd.display(),
+            functions
+        );
+        std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let kept = std::fs::read_dir(&cwd).is_err();
+        std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if kept {
+            let (code, _said, err) = run_bounded(&body);
+            assert_eq!(code, Some(1), "{err}");
+            refused(&err, "working directory its own mode keeps");
+        }
+        // The body left the directory as it made it: put it back, for the Env's cleanup.
+        std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The question the installer asks at a terminal, answered at its standard input: an answer
+    /// that is none of the three is asked again, a whole answer is the choice with the record
+    /// at 1, and input that closes before a whole answer -- at once, or mid-line, whatever the
+    /// partial line held -- is a 1, which leaves the choice to the caller.
+    #[test]
+    fn the_installer_asks_the_wireless_question_and_reads_its_answer() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let ask = script_function(&text, "ask_wireless_choice");
+        let run = |input: &[u8]| {
+            let body = format!(
+                "set -euo pipefail\n{ask}\n\
+                 if ask_wireless_choice; then \
+                 echo \"choice=$WIRELESS_CHOICE record=$WIRELESS_RECORD\"; else echo refused; fi\n"
+            );
+            let mut bash = bash();
+            let out = bash
+                .arg("-c")
+                .arg(&body)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut child = out;
+            {
+                use std::io::Write;
+                child.stdin.as_mut().unwrap().write_all(input).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+        // An answer that is none of the three is asked again.
+        let (code, said) = run(b"bogus\nupstream\n");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(
+            said.contains("Please answer legacy, upstream or none."),
+            "{said}"
+        );
+        assert!(said.contains("choice=upstream record=1"), "{said}");
+        let (code, said) = run(b"none\n");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("choice=none record=1"), "{said}");
+        // Input that closes before an answer: a 1, and the choice left to the caller.
+        let (code, said) = run(b"");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("refused"), "{said}");
+        assert!(!said.contains("choice="), "{said}");
+        // Input that closes mid-answer is the same: the closing ends the input, so the
+        // partial line is no answer -- not even a word that is one of the three without
+        // its line end, and the re-asking never comes to it.
+        let (code, said) = run(b"bogus");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("refused"), "{said}");
+        assert!(!said.contains("Please answer"), "{said}");
+        assert!(!said.contains("choice="), "{said}");
+        let (code, said) = run(b"upstream");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("refused"), "{said}");
+        assert!(!said.contains("choice="), "{said}");
+    }
+
+    /// --remove-usb-rule is maintenance: it leaves the script before the wireless decision
+    /// runs, needing no choice and asking none, wherever the decision would have refused.
+    /// The harness is the script's own parse loop and its own --remove-usb-rule block,
+    /// verbatim, before a stand-in of the decision that says so if it ever runs; the rule
+    /// file is one there is not, and sudo, the question and a rule that was there stand in,
+    /// where the test must not touch the host's. Without the flag the stand-in is reached,
+    /// so the block's exit is what keeps the decision from running with it.
+    #[test]
+    fn the_installer_removes_its_usb_rule_before_any_wireless_choice() {
+        let env = crate::testenv::Env::new("install-remove-usb");
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let parse_loop = between(
+            &text,
+            "\n# The arguments this ran with",
+            "\n# Unset, or anything but 1",
+        );
+        let remove_block = between(
+            &text,
+            "\nif [[ $REMOVE_USB_RULE == 1 ]]; then",
+            "\n# QEMU_TARGETS",
+        );
+        // The decision the flag bypasses comes after the block in the script itself, so
+        // the block's exits are the ones a run meets first.
+        let block_at = text
+            .find("\nif [[ $REMOVE_USB_RULE == 1 ]]; then")
+            .expect("the --remove-usb-rule block");
+        let decide_at = text
+            .find("\ndecide_wireless_choice\n")
+            .expect("the wireless decision");
+        assert!(block_at < decide_at, "the decision runs before the block");
+        let harness = format!(
+            "set -euo pipefail\n{parse_loop}\n\
+             OS=Linux\n\
+             usb_rule_file='{}/absent-70-reims-ctl-usb.rules'\n\
+             say() {{ printf '==> %s\\n' \"$*\"; }}\n\
+             warn() {{ printf 'warning: %s\\n' \"$*\" >&2; }}\n\
+             usb_rule_foreign() {{ echo unexpected: a rule file was there >&2; exit 8; }}\n\
+             ask() {{ echo unexpected: the script asked >&2; exit 8; }}\n\
+             sudo() {{ echo unexpected: sudo ran >&2; exit 8; }}\n\
+             rm() {{ printf 'rm %s\\n' \"$*\"; }}\n\
+             {remove_block}\n\
+             decide_wireless_choice() {{ echo unexpected: the decision ran >&2; exit 9; }}\n\
+             decide_wireless_choice\n\
+             echo reached-decision\n",
+            env.root.display()
+        );
+        // Runs the harness with `args`, as the parse test runs the loop: the script on
+        // bash's standard input, `--` ending its options before the arguments.
+        let run = |args: &[&str]| {
+            let mut bash = bash();
+            let out = bash
+                .arg("-s")
+                .arg("--")
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child = out;
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(harness.as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        // With the flag: the block says what it did and leaves the script, before the
+        // decision and without asking anything.
+        let (code, said, err) = run(&["--remove-usb-rule"]);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(said.contains("There's no"), "{said}");
+        assert!(!said.contains("reached-decision"), "{said}");
+        assert!(!err.contains("unexpected"), "{err}");
+        // Without it the stand-in is reached: the block's exit is what keeps the decision
+        // from running with the flag, not an unreachable stand-in.
+        let (code, _said, err) = run(&["--yes"]);
+        assert_eq!(code, Some(9), "{err}");
+        assert!(err.contains("the decision ran"), "{err}");
     }
 
     /// Runs `body` in bash with the installer's `set_aside` and `put_back` defined, in `dir`;

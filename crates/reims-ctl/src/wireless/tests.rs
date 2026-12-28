@@ -716,3 +716,709 @@ fn a_macos_without_a_driver_is_named() {
          and stays on the wired network"
     );
 }
+
+/// A VM that asks for the host's radios directly, as `--wifi` and `--bluetooth` leave them in its
+/// config: `[wifi]` and/or `[bluetooth]` tables, and the wireless toggle off -- a VM that asks
+/// for a radio directly and has wireless on is refused before either owner takes the hardware
+/// (`refuses_both`), which its own tests check.
+fn radios(env: &crate::testenv::Env, name: &str, wifi: bool, bluetooth: bool) -> Vm {
+    let mut config = format!(
+        "name = \"{name}\"\nprofile = \"q35-x86_64\"\ncpus = 2\nmemory_mib = 4096\n\
+         disk = \"disk.qcow2\"\n[q35]\nopencore = \"opencore.qcow2\"\n\
+         firmware_code = \"OVMF_CODE.fd\"\nfirmware_vars = \"OVMF_VARS.fd\"\n"
+    );
+    if wifi {
+        config += "[wifi]\n";
+    }
+    if bluetooth {
+        config += "[bluetooth]\nhci = 0\n";
+    }
+    Vm {
+        dir: env.root.join(name),
+        config: toml::from_str(&config).unwrap(),
+    }
+}
+
+/// A probe of the services' units that answers `said` of every one, as systemctl's show does: the
+/// states of a service's and its socket's units, in order. [`Answer::NotInstalled`],
+/// [`Answer::Failed`] and [`Answer::Late`] are where systemctl could not be asked at all — it
+/// isn't there, the run failed, or it was late.
+fn probe(said: Answer) -> impl Fn(&str) -> Answer {
+    move |_: &str| said.clone()
+}
+
+/// A probe of the services' units where the services in `standing` are active and enabled, and
+/// the rest are installed, and neither enabled nor active: what systemctl's show says of them,
+/// each unit as a block of its own -- its Id first, then the properties systemd was asked of --
+/// as systemctl writes them, the blocks apart by a blank line.
+fn standing(standing: &[&'static str]) -> impl Fn(&str) -> Answer {
+    move |name: &str| {
+        let (active, file) = if standing.contains(&name) {
+            ("active", "enabled")
+        } else {
+            ("inactive", "static")
+        };
+        Answer::Said(format!(
+            "Id={n}.service\nLoadState=loaded\nActiveState={active}\nUnitFileState={file}\n\n\
+             Id={n}.socket\nLoadState=loaded\nActiveState={active}\nUnitFileState={file}\n",
+            n = name
+        ))
+    }
+}
+
+/// What an install remembered round-trips through its file, exactly: each choice's word with
+/// zero or one terminal line end, and nothing else — the six forms [`remember_choice`] writes —
+/// is the choice; anything else is not: a half-written word, one with a trailing space or a
+/// capital, extra lines or bytes, a NUL, a CRLF line end, is invalid, and a file that is not
+/// there is missing. Invalid or missing, the file is no saved choice and the next install asks
+/// again, overwriting it when the person answers; the installer's script notes an invalid file
+/// by name before asking, and refuses on an unreadable one (`read_wireless_marker`).
+#[test]
+fn the_remembered_choice_is_its_word_alone_on_a_line() {
+    let _env = crate::testenv::Env::new("wireless-choice-remembered");
+    let file = choice_file();
+    assert!(matches!(remembered(), Remembered::Missing));
+    assert_eq!(saved_choice(), None);
+    for choice in [Choice::Legacy, Choice::Upstream, Choice::None] {
+        remember_choice(choice).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{}\n", choice.word())
+        );
+        assert_eq!(remembered(), Remembered::Choice(choice));
+        assert_eq!(saved_choice(), Some(choice));
+        // Written atomically through a file of its own: none is left beside it once the write
+        // ended, whatever it held before.
+        assert!(crate::record::left_beside(&file).is_empty());
+        // The writer's form with its line end is exact too: zero or one terminal LF.
+        std::fs::write(&file, choice.word()).unwrap();
+        assert_eq!(
+            remembered(),
+            Remembered::Choice(choice),
+            "{}",
+            choice.word()
+        );
+        assert_eq!(saved_choice(), Some(choice));
+    }
+    for text in [
+        "",
+        "upstr\n",
+        "legacy \n",
+        "Legacy\n",
+        "LEGACY\n",
+        "legacyly\n",
+        "\n",
+        "  none\n",
+        // What follows the word is not nothing: the file holds the word and a line end, exact.
+        "upstream\nand then some\n",
+        "none\nnone\n",
+        // A CRLF line end, a NUL: bytes that are none of the six forms.
+        "legacy\r\n",
+        "upstream\0",
+        "none\0and then some\n",
+    ] {
+        std::fs::write(&file, text).unwrap();
+        assert!(matches!(remembered(), Remembered::Invalid), "{text:?}");
+        assert_eq!(saved_choice(), None, "{text:?}");
+    }
+}
+
+/// A file that cannot be read is an error, never a missing choice: a directory in the marker's
+/// place says so, and the installer's script refuses on it (`read_wireless_marker`) rather than
+/// asking as it does for a missing file.
+#[test]
+fn a_marker_file_that_cannot_be_read_is_an_error() {
+    let _env = crate::testenv::Env::new("wireless-choice-unreadable");
+    let file = choice_file();
+    // The config directory as `remember_choice` makes it, and a directory in the marker's place:
+    // the read cannot succeed, which is an error, never a missing choice.
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(matches!(remembered(), Remembered::Unreadable(_)));
+    assert_eq!(saved_choice(), None);
+}
+
+/// Every way the read can be kept from the file, never taken for a missing one: a link that
+/// loops is an error for every user alike -- its read fails the same way whoever runs it -- and
+/// a marker behind an ancestor the user cannot enter, or one its own mode keeps from the read,
+/// is an error where the mode does: root reads it all the same, so those two are checked where
+/// the mode keeps the test's user too. A link with no file behind it in a tree the user can
+/// enter is missing: there is no file behind it. The installer's script reads the same file the
+/// same way (`read_wireless_marker`).
+#[test]
+fn a_marker_the_read_cannot_get_at_is_an_error() {
+    let _env = crate::testenv::Env::new("wireless-choice-unreadable-kinds");
+    let file = choice_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A link that loops: an error whichever user runs it.
+        std::os::unix::fs::symlink("wireless-choice", &file).unwrap();
+        assert!(matches!(remembered(), Remembered::Unreadable(_)));
+        assert_eq!(saved_choice(), None);
+        std::fs::remove_file(&file).unwrap();
+        // A link with no file behind it, in a tree the user can enter: missing.
+        std::os::unix::fs::symlink("nowhere", &file).unwrap();
+        assert!(matches!(remembered(), Remembered::Missing));
+        assert_eq!(saved_choice(), None);
+        std::fs::remove_file(&file).unwrap();
+        // A marker behind an ancestor the mode keeps from the user: an error, where the mode
+        // does -- root reads it all the same.
+        std::fs::write(&file, b"legacy\n").unwrap();
+        let dir = file.parent().unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_err() {
+            assert!(matches!(remembered(), Remembered::Unreadable(_)));
+            assert_eq!(saved_choice(), None);
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The marker itself, kept from the read by its mode: an error, where the mode does.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_err() {
+            assert!(matches!(remembered(), Remembered::Unreadable(_)));
+            assert_eq!(saved_choice(), None);
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"legacy\n");
+    }
+}
+
+/// A failed write of the remembered choice leaves the old one: the write goes through a file of
+/// its own renamed over the old ([`crate::record::replace`]), and where the write fails -- a
+/// full disk, as [`crate::record::fail_the_write`] makes one -- the file holds what it held,
+/// the old choice is retained until a save succeeds, and the failure is an error the install
+/// acts on, not a silent change. The fault is the write's own, not the directory's mode: root
+/// writes into a read-only directory all the same, and this fails for every user alike.
+#[test]
+fn a_failed_write_of_the_choice_leaves_the_old_one() {
+    let _env = crate::testenv::Env::new("wireless-choice-keep-old");
+    let file = choice_file();
+    remember_choice(Choice::Legacy).unwrap();
+    crate::record::fail_the_write();
+    let err = remember_choice(Choice::Upstream).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::StorageFull, "{err}");
+    assert_eq!(saved_choice(), Some(Choice::Legacy), "{err}");
+    // The failed write left nothing beside the file either.
+    assert!(crate::record::left_beside(&file).is_empty());
+    // The fault was one write's: the next save succeeds.
+    remember_choice(Choice::Upstream).unwrap();
+    assert_eq!(saved_choice(), Some(Choice::Upstream));
+}
+
+/// The order the installer's record step keeps ([`remember_install_choice`]): an install's
+/// steps run first, and the choice is remembered only once they succeeded -- a failed step
+/// leaves no marker, whatever the choice was; a success writes the exact form the writer makes;
+/// no choice -- the script resolved none -- remembers nothing and leaves what is there; and a
+/// marker save that fails is an error the caller acts on, leaving the old marker, as
+/// [`crate::record::fail_the_write`] makes one. The steps are the test's own, so no install,
+/// network or service runs.
+#[test]
+fn the_choice_is_remembered_only_once_the_install_succeeded() {
+    let _env = crate::testenv::Env::new("wireless-choice-order");
+    let file = choice_file();
+    let failed = || -> anyhow::Result<()> { anyhow::bail!("cargo install failed") };
+    let done = || -> anyhow::Result<()> { Ok(()) };
+    // A failed step writes no marker, whatever the choice was: the steps run first, and the
+    // marker only after them.
+    for choice in [
+        Some(Choice::Legacy),
+        Some(Choice::Upstream),
+        Some(Choice::None),
+        None,
+    ] {
+        let e = remember_install_choice(choice, failed).expect_err("the failed step is the error");
+        assert!(e.to_string().contains("cargo install failed"), "{e:#}");
+        assert!(matches!(remembered(), Remembered::Missing));
+        assert!(!file.exists());
+    }
+    // A success writes the exact form the writer makes, for each choice.
+    for choice in [Choice::Legacy, Choice::Upstream, Choice::None] {
+        remember_install_choice(Some(choice), done).unwrap();
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            format!("{}\n", choice.word()).into_bytes()
+        );
+        assert_eq!(saved_choice(), Some(choice));
+    }
+    // No choice -- the script resolved none -- remembers nothing, and leaves what is there.
+    remember_install_choice(None, done).unwrap();
+    assert_eq!(saved_choice(), Some(Choice::None));
+    std::fs::remove_file(&file).unwrap();
+    remember_install_choice(None, done).unwrap();
+    assert!(!file.exists());
+    // A marker save that fails is an error the caller acts on, and the old marker stays.
+    remember_choice(Choice::Legacy).unwrap();
+    crate::record::fail_the_write();
+    let e = remember_install_choice(Some(Choice::Upstream), done)
+        .expect_err("the failed save is the error");
+    assert!(
+        e.to_string()
+            .contains("remembering the installer's wireless choice"),
+        "{e:#}"
+    );
+    assert_eq!(saved_choice(), Some(Choice::Legacy));
+    assert!(crate::record::left_beside(&file).is_empty());
+    // And the next one succeeds: the fault was one write's.
+    remember_install_choice(Some(Choice::Upstream), done).unwrap();
+    assert_eq!(saved_choice(), Some(Choice::Upstream));
+}
+
+/// What a start says of the host's sharing services where they stand while the VM asks for the
+/// same hardware directly: one sentence per radio the VM asks for and whose service stands, and
+/// none for a radio the VM doesn't ask for, whatever its service stands at.
+#[test]
+fn the_service_that_stands_is_told_of_per_radio_the_vm_asks() {
+    let env = crate::testenv::Env::new("wireless-taken");
+    let names = [airdrop::NAME, bluetooth_sharing::NAME];
+    let both = standing(&names);
+    let wifi_vm = radios(&env, "taken-wifi", true, false);
+    let bt_vm = radios(&env, "taken-bt", false, true);
+    let two_vm = radios(&env, "taken-two", true, true);
+    let plain = radios(&env, "taken-plain", false, false);
+
+    let said = taken_by_choice(&wifi_vm, &both);
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains(airdrop::NAME), "{}", said[0]);
+    assert!(said[0].contains("--wifi"), "{}", said[0]);
+    assert!(!said[0].contains(bluetooth_sharing::NAME), "{}", said[0]);
+    // The notice names the contending service's own units, says the two MAY contend for the
+    // hardware, and no more: it takes no decision for the person, recommends no command that
+    // would take a service out, nor turns the VM to another backend -- and a Wi-Fi conflict says
+    // nothing of the Bluetooth arbiter.
+    assert!(
+        said[0].contains(&format!("{n}.service or {n}.socket", n = airdrop::NAME)),
+        "{}",
+        said[0]
+    );
+    assert!(said[0].contains("may contend"), "{}", said[0]);
+    assert!(
+        said[0].contains(&format!(
+            "systemctl status {n}.service {n}.socket",
+            n = airdrop::NAME
+        )),
+        "{}",
+        said[0]
+    );
+    assert!(!said[0].contains("disable"), "{}", said[0]);
+    assert!(!said[0].contains("wireless instead"), "{}", said[0]);
+    assert!(!said[0].contains("bluetooth-sharing"), "{}", said[0]);
+
+    let said = taken_by_choice(&bt_vm, &both);
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains(bluetooth_sharing::NAME), "{}", said[0]);
+    assert!(said[0].contains("--bluetooth"), "{}", said[0]);
+    assert!(!said[0].contains(airdrop::NAME), "{}", said[0]);
+    assert!(
+        said[0].contains(&format!(
+            "{n}.service or {n}.socket",
+            n = bluetooth_sharing::NAME
+        )),
+        "{}",
+        said[0]
+    );
+    assert!(said[0].contains("may contend"), "{}", said[0]);
+    assert!(
+        said[0].contains(&format!(
+            "systemctl status {n}.service {n}.socket",
+            n = bluetooth_sharing::NAME
+        )),
+        "{}",
+        said[0]
+    );
+    assert!(!said[0].contains("disable"), "{}", said[0]);
+    assert!(!said[0].contains("wireless instead"), "{}", said[0]);
+
+    let said = taken_by_choice(&two_vm, &both);
+    assert_eq!(said.len(), 2);
+    assert!(said[0].contains("--wifi"), "{}", said[0]);
+    assert!(said[1].contains("--bluetooth"), "{}", said[1]);
+
+    // A radio the VM doesn't ask for is no conflict, whatever its service stands at.
+    assert_eq!(
+        taken_by_choice(&wifi_vm, &standing(&[bluetooth_sharing::NAME])),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        taken_by_choice(&bt_vm, &standing(&[airdrop::NAME])),
+        Vec::<String>::new()
+    );
+    // And a VM that asks for no radio is told of nothing, with both services standing.
+    assert_eq!(taken_by_choice(&plain, &both), Vec::<String>::new());
+}
+
+/// A socket that listens takes the VM's connection even with its service stopped, as socket
+/// activation starts the service then: either unit's state is enough, and a service enabled and
+/// not running stands too. A unit installed, and neither enabled nor active, holds nothing and
+/// takes nothing at a start, and says nothing. Each case is systemctl's show of the two units,
+/// each a block of its own with its Id first.
+#[test]
+fn a_socket_that_listens_or_a_service_enabled_stands() {
+    let env = crate::testenv::Env::new("wireless-taken-socket");
+    let vm = radios(&env, "taken-socket", true, false);
+    // The two units as systemctl's show writes them: each a block of its own, its Id first.
+    let units = |service: &str, socket: &str| {
+        format!(
+            "Id={n}.service\n{service}\n\nId={n}.socket\n{socket}\n",
+            n = airdrop::NAME
+        )
+    };
+    let stopped = "LoadState=loaded\nActiveState=inactive\nUnitFileState=static";
+    let listening = "LoadState=loaded\nActiveState=active\nUnitFileState=disabled";
+    let enabled = "LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled";
+    for (what, states) in [
+        // The service stopped, its socket active: socket activation.
+        ("socket", units(stopped, listening)),
+        // The service enabled, and not running: systemd may start it, as socket activation or a
+        // boot asks for it, so the VM may contend for the radio.
+        ("enabled", units(enabled, stopped)),
+        // A state in transition may contend for the hardware while it passes through.
+        (
+            "transition",
+            units(
+                "LoadState=loaded\nActiveState=activating\nUnitFileState=enabled",
+                "LoadState=loaded\nActiveState=deactivating\nUnitFileState=enabled",
+            ),
+        ),
+        // A unit reloading its configuration is doing something now, too.
+        (
+            "reloading",
+            units(
+                "LoadState=loaded\nActiveState=reloading\nUnitFileState=static",
+                stopped,
+            ),
+        ),
+    ] {
+        let said = taken_by_choice(&vm, &probe(Answer::Said(states.clone())));
+        assert_eq!(said.len(), 1, "{what}: {states:?}");
+        assert!(said[0].contains(airdrop::NAME), "{what}: {states:?}");
+    }
+    let disabled = "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled";
+    let absent = "LoadState=not-found\nActiveState=inactive\nUnitFileState=";
+    for (what, states) in [
+        // Neither unit enabled nor active.
+        ("disabled", units(disabled, disabled)),
+        ("static", units(stopped, stopped)),
+        // What a unit that isn't there answers: not found, inactive, and no state of its file.
+        ("absent", units(absent, absent)),
+    ] {
+        assert_eq!(
+            taken_by_choice(&vm, &probe(Answer::Said(states.clone()))),
+            Vec::<String>::new(),
+            "{what}: {states:?}"
+        );
+    }
+}
+
+/// Where systemd couldn't be asked — it isn't there, the run failed, or it was late — or its
+/// answer is not a complete, known account of the units, the VM is told the check could not run,
+/// one notice per radio it asks for: no conflict is made up, and the VM starts as it would
+/// anywhere. What systemd gave a complete, known account of, and none of the units stands at, is
+/// a quiet absence: nothing is claimed, and nothing is said. A confirmed active or enabled unit
+/// warns even where the rest of the account is malformed: contention is what the notice is of.
+#[test]
+fn where_systemd_could_not_say_a_notice_says_the_check_could_not_run() {
+    let env = crate::testenv::Env::new("wireless-taken-unknown");
+    let vm = radios(&env, "taken-unknown", true, true);
+    // systemctl could not be asked at all: one notice per radio the VM asks for, each naming the
+    // check, the service's units, and a read-only status hint.
+    for cannot in [Answer::NotInstalled, Answer::Failed, Answer::Late] {
+        let said = taken_by_choice(&vm, &probe(cannot.clone()));
+        assert_eq!(said.len(), 2, "{cannot:?}");
+        assert!(said[0].contains(airdrop::NAME), "{cannot:?}: {}", said[0]);
+        assert!(said[0].contains("--wifi"), "{cannot:?}: {}", said[0]);
+        assert!(
+            said[0].contains("could not be checked"),
+            "{cannot:?}: {}",
+            said[0]
+        );
+        assert!(
+            said[0].contains("systemctl")
+                && said[0].contains(&format!("{n}.service and {n}.socket", n = airdrop::NAME))
+                && said[0].contains(&format!(
+                    "systemctl status {n}.service {n}.socket",
+                    n = airdrop::NAME
+                )),
+            "{cannot:?}: {}",
+            said[0]
+        );
+        assert!(
+            said[1].contains(bluetooth_sharing::NAME),
+            "{cannot:?}: {}",
+            said[1]
+        );
+        assert!(said[1].contains("--bluetooth"), "{cannot:?}: {}", said[1]);
+        assert!(
+            said[1].contains("could not be checked"),
+            "{cannot:?}: {}",
+            said[1]
+        );
+    }
+    // A run that said nothing a start reads, said of a unit it wasn't asked of, said of one of
+    // the two units and not the other, or said a value systemd's vocabulary doesn't know, or a
+    // unit's block twice over, or a unit it couldn't read: no complete, known account of either
+    // service's units, and a notice per radio. The same output answers of both services -- for
+    // one of them the Id names a unit it wasn't asked of, and for the other the account is not
+    // complete -- so each radio gets its notice.
+    let service = "LoadState=loaded\nActiveState=inactive\nUnitFileState=static";
+    let unit = |states: &str| {
+        format!(
+            "Id={n}.service\n{states}\n\nId={n}.socket\n{states}\n",
+            n = airdrop::NAME
+        )
+    };
+    for garbage in [
+        String::new(),
+        "garbage\n".to_string(),
+        "State=active\n".to_string(),
+        // A property before any Id.
+        "ActiveState=inactive\nUnitFileState=static\n".to_string(),
+        // An Id of a unit systemd wasn't asked of.
+        "Id=other.service\nLoadState=loaded\nActiveState=inactive\nUnitFileState=static\n"
+            .to_string(),
+        // A unit's block twice over.
+        format!("{}{}", unit(service), unit(service)),
+        // One of the two units, and not the other.
+        format!("Id={n}.service\n{service}\n", n = airdrop::NAME),
+        // A value systemd's vocabulary doesn't know, in either property: a known key with an
+        // unknown value is no account either.
+        unit("LoadState=loaded\nActiveState=wrapped\nUnitFileState=static"),
+        unit("LoadState=loaded\nActiveState=inactive\nUnitFileState=wrapped"),
+        // A unit systemd couldn't read: what it says of the unit's other states is no account.
+        unit("LoadState=bad-setting\nActiveState=inactive\nUnitFileState=static"),
+        // A property missing from a block.
+        format!(
+            "Id={n}.service\nLoadState=loaded\nActiveState=inactive\n\nId={n}.socket\n{service}\n",
+            n = airdrop::NAME
+        ),
+    ] {
+        let said = taken_by_choice(&vm, &probe(Answer::Said(garbage.clone())));
+        assert_eq!(said.len(), 2, "{garbage:?}");
+        assert!(said[0].contains(airdrop::NAME), "{garbage:?}: {}", said[0]);
+        assert!(
+            said[0].contains("could not be checked"),
+            "{garbage:?}: {}",
+            said[0]
+        );
+        assert!(
+            said[1].contains(bluetooth_sharing::NAME),
+            "{garbage:?}: {}",
+            said[1]
+        );
+        assert!(
+            said[1].contains("could not be checked"),
+            "{garbage:?}: {}",
+            said[1]
+        );
+    }
+    // A confirmed active unit warns even where the rest of the account is malformed: the service
+    // here is active with a file state systemd doesn't know, and its socket is a unit systemd
+    // couldn't read -- the Wi-Fi radio still gets its contention notice, and the Bluetooth one,
+    // whose account is of a unit it wasn't asked of, the check-could-not-run notice.
+    let active = format!(
+        "Id={n}.service\nLoadState=bad-setting\nActiveState=active\nUnitFileState=wrapped\n\n\
+         Id={n}.socket\nLoadState=stub\nActiveState=inactive\nUnitFileState=\n",
+        n = airdrop::NAME
+    );
+    let said = taken_by_choice(&vm, &probe(Answer::Said(active)));
+    assert_eq!(said.len(), 2);
+    assert!(said[0].contains("may contend"), "{}", said[0]);
+    assert!(!said[0].contains("could not be checked"), "{}", said[0]);
+    assert!(said[1].contains("could not be checked"), "{}", said[1]);
+    // What systemd gave a complete, known account of, and none of the units stands at: a quiet
+    // absence.
+    assert_eq!(taken_by_choice(&vm, &standing(&[])), Vec::<String>::new());
+}
+
+/// The install's remembered choice words the notice where it chose the upstream services, and
+/// never decides whether a service stands: the states systemd says of them now are what the
+/// sentences are of, whatever the install chose. No remembered choice at all leaves no word of
+/// an install.
+#[test]
+fn the_remembered_choice_words_the_notice_and_never_decides_it() {
+    let env = crate::testenv::Env::new("wireless-taken-wording");
+    let vm = radios(&env, "taken-wording", true, false);
+    let awdl = [airdrop::NAME];
+    let arbiter = [bluetooth_sharing::NAME];
+    let awdl_stood = standing(&awdl);
+    let quiet = standing(&arbiter);
+    let chosen = |choice: Choice| {
+        remember_choice(choice).unwrap();
+        taken_by_choice(&vm, &awdl_stood)
+    };
+    let said = chosen(Choice::Upstream);
+    assert_eq!(said.len(), 1);
+    assert!(
+        said[0].starts_with(
+            "The install chose the upstream services; this VM asks for the host's Wi-Fi radio \
+             directly (--wifi)"
+        ),
+        "{}",
+        said[0]
+    );
+    // Legacy, none: the same sentence, and no word of an install.
+    for choice in [Choice::Legacy, Choice::None] {
+        let said = chosen(choice);
+        assert_eq!(said.len(), 1);
+        assert!(
+            said[0].starts_with("this VM asks for the host's Wi-Fi radio directly"),
+            "{choice:?}: {}",
+            said[0]
+        );
+    }
+    // No remembered choice at all leaves no word of an install.
+    std::fs::remove_file(choice_file()).unwrap();
+    assert!(taken_by_choice(&vm, &awdl_stood)[0].starts_with("this VM asks"));
+    // And the choice never decides standing: with the service's units neither enabled nor
+    // active, no choice says anything.
+    for choice in [Choice::Legacy, Choice::Upstream, Choice::None] {
+        remember_choice(choice).unwrap();
+        assert_eq!(
+            taken_by_choice(&vm, &quiet),
+            Vec::<String>::new(),
+            "{choice:?}"
+        );
+    }
+}
+
+/// Off Linux the services are no systemd units', and nothing is asked of them: a Mac, Windows or
+/// other host says nothing of them, whatever the VM asks for.
+#[test]
+fn off_linux_no_service_is_probed() {
+    let env = crate::testenv::Env::new("wireless-taken-off-linux");
+    let vm = radios(&env, "taken-off-linux", true, true);
+    for os in [Os::Mac, Os::Windows, Os::Other] {
+        let host = Host { os, ..LINUX };
+        assert_eq!(taken_by_service(&vm, host), Vec::<String>::new(), "{os:?}");
+    }
+}
+
+/// Integration: what a start is told of the host's sharing services, as [`crate::runtime::warnings`]
+/// assembles them -- the one entry a start, the VM's view and a report all reach through -- with
+/// stand-ins for every tool the host has on PATH, so the host's own `systemctl` is never asked.
+/// The stand-in for systemctl records each query it is given and answers the Wi-Fi service's units
+/// as active and enabled and the arbiter's as installed and disabled: the start is told of the one
+/// that stands, in the notice's own words, and of no other; and the queries it recorded are the
+/// bounded ones, of each service's two units and the four properties, which only the stand-in
+/// wrote, so the real systemctl ran nowhere.
+#[cfg(unix)]
+#[test]
+fn the_warnings_of_a_start_tell_of_the_service_that_stand() {
+    let env = crate::testenv::Env::new("wireless-warnings-start");
+    crate::testenv::no_host_tools(&env);
+    let (awdl, arbiter, record) = (
+        airdrop::NAME,
+        bluetooth_sharing::NAME,
+        env.root.join("systemctl-asked"),
+    );
+    // What the stand-in answers of a service's units: each unit a block of its own, its Id first
+    // and then the properties systemd was asked of, the blocks apart by a blank line, as
+    // systemctl's show writes them.
+    let units = |name: &str, active: &str, file: &str| {
+        format!(
+            "Id={name}.service\nLoadState=loaded\nActiveState={active}\nUnitFileState={file}\n\n\
+             Id={name}.socket\nLoadState=loaded\nActiveState={active}\nUnitFileState={file}\n"
+        )
+    };
+    let awdl_units = units(awdl, "active", "enabled");
+    let arbiter_units = units(arbiter, "inactive", "disabled");
+    let fake = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> '{record}'\n\
+         case \"$4\" in\n\
+         {awdl}.service)\n\
+             cat <<'AWDL'\n{awdl_units}\nAWDL\n\
+             ;;\n\
+         {arbiter}.service)\n\
+             cat <<'ARBITER'\n{arbiter_units}\nARBITER\n\
+             ;;\n\
+         *)\n\
+             exit 1\n\
+             ;;\n\
+         esac\n",
+        record = record.display()
+    );
+    crate::testenv::program(&env.root.join("stand-ins/systemctl"), &fake);
+    let vm = radios(&env, "wireless-warnings-start", true, true);
+    let w = crate::runtime::warnings(&vm, LINUX);
+    // The Wi-Fi service stands and the VM is told of it: the two may contend for the radio, its
+    // units are named, and no command is recommended. The arbiter is installed and disabled, and
+    // says nothing.
+    let told: Vec<&String> = w
+        .iter()
+        .filter(|s| s.contains("asks for the host's"))
+        .collect();
+    assert_eq!(told.len(), 1, "{w:?}");
+    let said = told[0];
+    assert!(said.contains(awdl), "{said}");
+    assert!(said.contains("--wifi"), "{said}");
+    assert!(said.contains("may contend"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "systemctl status {n}.service {n}.socket",
+            n = awdl
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("could not be checked"), "{said}");
+    assert!(!said.contains("disable"), "{said}");
+    assert!(!said.contains("wireless instead"), "{said}");
+    // The queries the stand-in was given, one per service in the order the radios are asked of:
+    // one bounded `show` of the service's two units by their ids, with the four properties.
+    let asked = |name: &str| {
+        format!(
+            "show --no-pager --property=Id,LoadState,ActiveState,UnitFileState {name}.service \
+             {name}.socket\n"
+        )
+    };
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("{}{}", asked(awdl), asked(arbiter))
+    );
+}
+
+/// Integration: where the host's `systemctl` gives no complete, known account of the services'
+/// units -- its stand-in answers of a unit it wasn't asked of -- a start is told the check could
+/// not run, one notice per radio the VM asks for, through the same entry the start's warnings
+/// take: the check is named, the units it could not ask of, and a read-only hint, and no conflict
+/// is made up.
+#[cfg(unix)]
+#[test]
+fn a_start_is_told_when_the_services_could_not_be_checked() {
+    let env = crate::testenv::Env::new("wireless-warnings-unknown");
+    crate::testenv::no_host_tools(&env);
+    // The stand-in for systemctl answers of a unit it wasn't asked of, so neither service's
+    // units get a complete, known account.
+    crate::testenv::program(
+        &env.root.join("stand-ins/systemctl"),
+        "#!/bin/sh\necho 'Id=another.service\nLoadState=loaded\nActiveState=active\n\
+         UnitFileState=enabled'\n",
+    );
+    let vm = radios(&env, "wireless-warnings-unknown", true, true);
+    let w = crate::runtime::warnings(&vm, LINUX);
+    let told: Vec<&String> = w
+        .iter()
+        .filter(|s| s.contains("asks for the host's"))
+        .collect();
+    assert_eq!(told.len(), 2, "{w:?}");
+    for s in &told {
+        assert!(s.contains("could not be checked"), "{s}");
+        assert!(s.contains("systemctl status"), "{s}");
+        assert!(!s.contains("may contend"), "{s}");
+        assert!(!s.contains("disable"), "{s}");
+        assert!(
+            s.contains(airdrop::NAME) || s.contains(bluetooth_sharing::NAME),
+            "{s}"
+        );
+    }
+    assert!(
+        told[0].contains(airdrop::NAME) && told[0].contains("--wifi"),
+        "{}",
+        told[0]
+    );
+    assert!(
+        told[1].contains(bluetooth_sharing::NAME) && told[1].contains("--bluetooth"),
+        "{}",
+        told[1]
+    );
+}

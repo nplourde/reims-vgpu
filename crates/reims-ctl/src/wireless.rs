@@ -47,6 +47,7 @@ use crate::prebuilt::WifiDrivers;
 use crate::qemu::Invocation;
 use crate::runtime::UserManager;
 use crate::vm::{Graphics, UsbDevice, Vm};
+use anyhow::Context;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -260,14 +261,15 @@ pub struct Given {
     pub airdrop: bool,
 }
 
-/// What one `nmcli` run answered ([`nmcli`]).
+/// What one probe run answered: `nmcli` ([`nmcli`]) or `systemctl` ([`systemctl_units`]), each
+/// through [`answer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Answer {
-    /// `nmcli` is not on the PATH.
+    /// It is not on the PATH.
     NotInstalled,
-    /// It ran and failed, as it does where NetworkManager does not run, or could not be run.
+    /// It ran and failed, as nmcli does where NetworkManager does not run, or could not be run.
     Failed,
-    /// It did not end within [`NMCLI_WAIT`].
+    /// It did not end within the wait it was given.
     Late,
     /// It ran and said this on its standard output.
     Said(String),
@@ -592,6 +594,121 @@ pub fn refuses_both(c: &crate::vm::VmConfig) -> Option<&'static str> {
     })
 }
 
+/// What an install provisions for VMs' wireless, and what reims-ctl remembers of that choice for
+/// the next install ([`saved_choice`], [`remember_choice`]). The installer's script
+/// (`scripts/install-ctl.sh`, `decide_wireless_choice`) works it out and passes it to
+/// `__record-install`; it governs the install's provisioning only. Upstream and none set up no
+/// new sharing service, while a service an older install left is renewed as it always has been:
+/// the record step renews older services whatever the choice, with its prompts as ever. A VM's
+/// own `--wireless`, `--wifi` and `--bluetooth` are unaffected, and [`refuses_both`] still refuses
+/// two owners of one radio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Choice {
+    /// The host's Wi-Fi helper, reims-wifi-radio, installed beside reims-ctl with the capabilities
+    /// it needs.
+    Legacy,
+    /// The sharing services `reims-ctl bluetooth-sharing install` sets up; the install prints that
+    /// command and sets up no new service.
+    Upstream,
+    /// No new service set up; a VM can still be given the host's radio in its own config.
+    None,
+}
+
+impl Choice {
+    /// The word the installer's script and the remembered file use.
+    pub fn word(self) -> &'static str {
+        match self {
+            Choice::Legacy => "legacy",
+            Choice::Upstream => "upstream",
+            Choice::None => "none",
+        }
+    }
+}
+
+/// Where the remembered choice is kept ([`crate::paths::config_dir`]), beside the other things
+/// reims-ctl keeps of the host. The file holds exactly the choice's word, with zero or one
+/// terminal line end, and nothing else: any other bytes are no remembered choice ([`remembered`]).
+fn choice_file() -> PathBuf {
+    crate::paths::config_dir().join("wireless-choice")
+}
+
+/// What the marker file at [`choice_file`] says, in each state it can be in: no file at all, one
+/// of the six exact byte forms [`remember_choice`] writes, bytes that are none of them, or a file
+/// that cannot be read. The installer's script reads the same file the same way
+/// (`scripts/install-ctl.sh`, `read_wireless_marker`): missing asks, invalid is noted by name and
+/// asked after, unreadable refuses with an error naming it -- never taken for missing, and never
+/// overwritten by a choice made without the person's word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remembered {
+    /// No file there: an install that never remembered a choice, or one whose file was removed.
+    Missing,
+    /// One of the six exact forms: a choice's word with zero or one terminal LF, and nothing else.
+    Choice(Choice),
+    /// Bytes that are none of the six forms: a half-written word, a trailing space or a capital,
+    /// extra lines or bytes, a NUL, a CRLF line end.
+    Invalid,
+    /// The file could not be read at all -- the kind of the error reading it: a directory in its
+    /// place, or permissions that refuse the read.
+    Unreadable(std::io::ErrorKind),
+}
+
+/// What the marker file says, read as bytes and matched exactly: the six forms are the choice's
+/// word with zero or one terminal LF -- what [`remember_choice`] writes -- and nothing else
+/// counts. A file that is not there, or a link with no file behind it, is [`Remembered::Missing`];
+/// any other error reading is [`Remembered::Unreadable`].
+pub fn remembered() -> Remembered {
+    match std::fs::read(choice_file()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Remembered::Missing,
+        Err(e) => Remembered::Unreadable(e.kind()),
+        Ok(bytes) => match bytes.as_slice() {
+            b"legacy" | b"legacy\n" => Remembered::Choice(Choice::Legacy),
+            b"upstream" | b"upstream\n" => Remembered::Choice(Choice::Upstream),
+            b"none" | b"none\n" => Remembered::Choice(Choice::None),
+            _ => Remembered::Invalid,
+        },
+    }
+}
+
+/// The choice an install remembered, where one is saved and exact: the file holds exactly one of
+/// the six forms [`remembered`] names -- the choice's word with zero or one terminal line end,
+/// and nothing else. Nothing else is a saved choice: a missing file, or one that is not exact --
+/// a half-written word, or one with a trailing space -- leaves the next install to ask again, and
+/// it overwrites the file when the person answers. A file that cannot be read is no saved choice
+/// either; the installer's script refuses on it rather than asking (`read_wireless_marker`).
+pub fn saved_choice() -> Option<Choice> {
+    match remembered() {
+        Remembered::Choice(choice) => Some(choice),
+        _ => None,
+    }
+}
+
+/// Remembers `choice` for the next install, written atomically through a file of its own and
+/// renamed over the old one ([`crate::record::replace`]), so the file holds either what it held or
+/// all of the new choice, after a power cut too.
+pub fn remember_choice(choice: Choice) -> std::io::Result<()> {
+    let file = choice_file();
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    crate::record::replace(&file, format!("{}\n", choice.word()).as_bytes())
+}
+
+/// Runs an install's steps, then remembers `choice` for the next install -- the order the
+/// installer's record step keeps: the marker is written only once the steps succeeded, so a
+/// failed install leaves no choice remembered, and a save that fails is an error the install
+/// acts on, not a silent change. `choice` None -- the script resolved no choice -- remembers
+/// nothing and leaves what is there.
+pub fn remember_install_choice(
+    choice: Option<Choice>,
+    steps: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    steps()?;
+    if let Some(choice) = choice {
+        remember_choice(choice).context("remembering the installer's wireless choice")?;
+    }
+    Ok(())
+}
+
 /// [`check`]'s refusal of what the host answered.
 fn refused(halves: Halves) -> Result<(), Refusal> {
     match (halves.wifi, halves.bluetooth) {
@@ -819,6 +936,302 @@ pub fn left_out(vm: &Vm, host: Host) -> Vec<String> {
     };
     *kept = Some((Instant::now(), vm.name().into(), settings, said.clone()));
     said
+}
+
+/// What a VM's older radios find of the host's sharing services where those are enabled or running
+/// while the VM asks for the same radio directly, a sentence each: `--wifi` and `--bluetooth`
+/// hand the host's radio and adapter to the guest, and the sharing services — AirDrop's AWDL radio
+/// ([`airdrop::NAME`]) and the Bluetooth arbiter ([`bluetooth_sharing::NAME`]) — share the same
+/// hardware with macOS guests, so the two may contend for it. What the services' units stand at
+/// is what systemd says of them now ([`stood`]); the install's remembered choice
+/// ([`saved_choice`]) informs the wording alone, never whether a service stands. Where systemd
+/// could not say a complete, known account of every unit asked of, the VM is told the check could
+/// not run, and no claim is made either way. A notice, which keeps no start from running; each
+/// start prints them once ([`crate::runtime::warnings`]).
+pub fn taken_by_service(vm: &Vm, host: Host) -> Vec<String> {
+    // The services are systemd units, which this host runs only on Linux; and only the radios the
+    // VM asks for are probed. The interface asks each second of the VM it shows, as with
+    // [`left_out`], so an answer is kept for a few seconds.
+    if host.os != Os::Linux {
+        return Vec::new();
+    }
+    const KEPT_FOR: Duration = Duration::from_secs(5);
+    type Kept = (Instant, String, bool, bool, Vec<String>);
+    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+    let asked = (vm.config.wifi.is_some(), vm.config.bluetooth.is_some());
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, name, wifi, bluetooth, said)) = &*kept
+        && at.elapsed() < KEPT_FOR
+        && *name == vm.name()
+        && (*wifi, *bluetooth) == asked
+    {
+        return said.clone();
+    }
+    let said = taken_by_choice(vm, &systemctl_units);
+    *kept = Some((
+        Instant::now(),
+        vm.name().into(),
+        asked.0,
+        asked.1,
+        said.clone(),
+    ));
+    said
+}
+
+/// [`taken_by_service`]'s work, with the probe of what the services' units stand at injected for
+/// the tests: `units` says what `systemctl` says of one service's units ([`systemctl_units`]).
+fn taken_by_choice(vm: &Vm, units: &dyn Fn(&str) -> Answer) -> Vec<String> {
+    // What the install chose for wireless informs the wording where it chose the upstream
+    // services, never whether they stand: the state systemd says of them now is what the
+    // sentences are of. A remembered choice of the legacy helper or of none says no word of
+    // an install.
+    let chose = if saved_choice() == Some(Choice::Upstream) {
+        "The install chose the upstream services; "
+    } else {
+        ""
+    };
+    let mut said = Vec::new();
+    if vm.config.wifi.is_some() {
+        match stood(units, airdrop::NAME) {
+            Standing::Stands => said.push(format!(
+                "{chose}this VM asks for the host's Wi-Fi radio directly (--wifi), and {0}, \
+                 which shares that radio with macOS guests, has a unit that is enabled or active \
+                 -- {0}.service or {0}.socket. The two may contend for the radio, and the \
+                 guest's Wi-Fi may not work. An enabled unit is not proof that the service owns \
+                 the hardware; to see what it does, run systemctl status {0}.service {0}.socket",
+                airdrop::NAME
+            )),
+            Standing::Unknown => said.push(format!(
+                "{chose}this VM asks for the host's Wi-Fi radio directly (--wifi), and whether \
+                 {0}, which shares that radio with macOS guests, is enabled or running could not \
+                 be checked: systemctl could not be asked, or gave no complete account of, its \
+                 units {0}.service and {0}.socket. No claim either way. If the guest's Wi-Fi \
+                 does not work, check the service with systemctl status {0}.service {0}.socket",
+                airdrop::NAME
+            )),
+            // What systemd gave a complete, known account of, and none of the units stands at:
+            // nothing is claimed, and nothing is said.
+            Standing::DoesNotStand => {}
+        }
+    }
+    if vm.config.bluetooth.is_some() {
+        match stood(units, bluetooth_sharing::NAME) {
+            Standing::Stands => said.push(format!(
+                "{chose}this VM asks for the host's Bluetooth adapter directly (--bluetooth), \
+                 and {0}, which shares that adapter with macOS guests, has a unit that is \
+                 enabled or active -- {0}.service or {0}.socket. The two may contend for the \
+                 adapter, and the guest's Bluetooth may not work. An enabled unit is not proof \
+                 that the service owns the hardware; to see what it does, run systemctl status \
+                 {0}.service {0}.socket",
+                bluetooth_sharing::NAME
+            )),
+            Standing::Unknown => said.push(format!(
+                "{chose}this VM asks for the host's Bluetooth adapter directly (--bluetooth), \
+                 and whether {0}, which shares that adapter with macOS guests, is enabled or \
+                 running could not be checked: systemctl could not be asked, or gave no complete \
+                 account of, its units {0}.service and {0}.socket. No claim either way. If the \
+                 guest's Bluetooth does not work, check the service with systemctl status \
+                 {0}.service {0}.socket",
+                bluetooth_sharing::NAME
+            )),
+            Standing::DoesNotStand => {}
+        }
+    }
+    said
+}
+
+/// What `systemctl` says of the units of the service `name` — its `.service` and its `.socket` —
+/// in one bounded read, as [`answer`]'s, and it only reads. Each unit is asked of by its own id,
+/// with the load state beside the active and the file states, so [`stood`] can tell what was said
+/// of each unit from what was said of the other. Where systemd isn't there, the run failed or it
+/// was late, the [`Answer`] says so, and [`stood`] claims nothing of the units.
+fn systemctl_units(name: &str) -> Answer {
+    const WAIT: Duration = Duration::from_secs(2);
+    let service = format!("{name}.service");
+    let socket = format!("{name}.socket");
+    let asked = [
+        "show",
+        "--no-pager",
+        "--property=Id,LoadState,ActiveState,UnitFileState",
+        service.as_str(),
+        socket.as_str(),
+    ];
+    let mut command = Command::new("systemctl");
+    answer(command.args(asked).env("LC_ALL", "C"), WAIT)
+}
+
+/// Whether systemd says the units of a service stand at a start ([`stood`]).
+enum Standing {
+    /// A unit is enabled or active: it stands, and the two may contend for the hardware.
+    Stands,
+    /// systemd gave a complete, known account of every unit asked of, and none of them stands:
+    /// nothing is claimed, and nothing is said.
+    DoesNotStand,
+    /// systemd could not be asked, or its answer is not a complete, known account of the units:
+    /// no claim either way, and a notice that the check could not run.
+    Unknown,
+}
+
+/// The ActiveState values systemd v262's `unit_active_state_table` (src/basic/unit-def.c) gives:
+/// what `systemctl show` says of a unit's ActiveState.
+const ACTIVE_STATES: [&str; 8] = [
+    "active",
+    "reloading",
+    "inactive",
+    "failed",
+    "activating",
+    "deactivating",
+    "maintenance",
+    "refreshing",
+];
+
+/// The ActiveState values that say the unit is doing something now: it stands, and may contend
+/// for the hardware while it passes through, as a unit reloading its configuration does.
+const DOING_NOW: [&str; 6] = [
+    "active",
+    "reloading",
+    "activating",
+    "deactivating",
+    "maintenance",
+    "refreshing",
+];
+
+/// The LoadState values systemd v262's `unit_load_state_table` (src/basic/unit-def.c) gives that
+/// say the unit was read: loaded, masked, and not-found, the last of which systemd gives a unit
+/// that isn't there. The rest -- stub, merged, bad-setting, error -- say the unit could not be
+/// read, and what systemd says of its other states cannot be trusted.
+const READ_LOAD_STATES: [&str; 3] = ["loaded", "masked", "not-found"];
+
+/// The UnitFileState values systemd v262 gives: its `unit_file_state_table`
+/// (src/shared/install.c), whose entries the `UnitFileState` enum (src/shared/unit-file.h) names,
+/// minus `bad`, which says systemd could not tell the unit's state, and is no more known than a
+/// value outside the list. The enum's INVALID sentinel is negative and has no entry in the table:
+/// "invalid" is no value `systemctl show` gives.
+const UNIT_FILE_STATES: [&str; 12] = [
+    "enabled",
+    "enabled-runtime",
+    "linked",
+    "linked-runtime",
+    "alias",
+    "masked",
+    "masked-runtime",
+    "static",
+    "disabled",
+    "indirect",
+    "generated",
+    "transient",
+];
+
+/// The UnitFileState values that say the unit will start at a boot: enabled, and enabled only for
+/// this boot. Such a unit is a potential contention, not proof that the service owns the
+/// hardware.
+const STARTS_AT_BOOT: [&str; 2] = ["enabled", "enabled-runtime"];
+
+/// Whether one unit's block confirms the unit stands: active or doing something now, or enabled
+/// to start at a boot. A missing or unknown reading confirms nothing, and neither does a unit
+/// systemd could not read.
+fn confirms(active: Option<&str>, file: Option<&str>) -> bool {
+    active.is_some_and(|a| DOING_NOW.contains(&a))
+        || file.is_some_and(|f| STARTS_AT_BOOT.contains(&f))
+}
+
+/// Whether one unit's block is a complete, known account of the unit: all three properties given,
+/// each with a value systemd's vocabulary knows -- an empty UnitFileState only with
+/// LoadState=not-found, where systemd gives a unit that isn't there no file state. A unit loaded
+/// or masked, and neither enabled nor active, holds nothing and takes nothing at a start.
+fn complete_account(load: Option<&str>, active: Option<&str>, file: Option<&str>) -> bool {
+    let (Some(load), Some(active), Some(file)) = (load, active, file) else {
+        return false;
+    };
+    READ_LOAD_STATES.contains(&load)
+        && ACTIVE_STATES.contains(&active)
+        && (if load == "not-found" {
+            file.is_empty()
+        } else {
+            UNIT_FILE_STATES.contains(&file)
+        })
+}
+
+/// Whether systemd says the units of the service `name` are enabled or active: a socket that
+/// listens takes a VM's connection even with its service stopped, as socket activation starts the
+/// service then, so either unit's state is enough. A confirmed active or enabled unit raises the
+/// notice even where the rest of systemd's account is unknown or malformed: contention is what
+/// the notice is of, and one confirmed unit is enough to raise it.
+///
+/// [`Standing::DoesNotStand`] takes a complete, known account of every unit asked of: each of
+/// the two named by exactly one block of its own, each with a known LoadState, ActiveState and
+/// UnitFileState, and none of them standing. A unit systemd reports as not-found is absent, and
+/// says nothing. Duplicates, partial blocks, unknown keys or values, or units systemd did not
+/// describe are [`Standing::Unknown`]: no claim of what the units stand at either way, and a
+/// notice that the check could not run, rather than a service's absence or a conflict made up.
+fn stood(units: &dyn Fn(&str) -> Answer, name: &str) -> Standing {
+    let said = match units(name) {
+        Answer::Said(said) => said,
+        _ => return Standing::Unknown,
+    };
+    let service = format!("{name}.service");
+    let socket = format!("{name}.socket");
+    // The reading as blocks: systemctl show writes each unit's properties as a block whose first
+    // line is its Id, and separates the blocks with a blank line. A line before any Id is no
+    // block's, and taints the reading.
+    let mut tainted = false;
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    for line in said.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("Id=") {
+            blocks.push(vec![line]);
+        } else if let Some(last) = blocks.last_mut() {
+            last.push(line);
+        } else {
+            tainted = true;
+        }
+    }
+    // What systemd said of each unit asked of: how many blocks named it, whether any reading of
+    // it confirms it stands, and whether every reading was a complete, known account of it.
+    let mut named = [0usize; 2];
+    let mut stands = [false; 2];
+    let mut complete = [true; 2];
+    for block in blocks {
+        // The block's Id names the unit it is of, where that is one asked of.
+        let Some((_, unit)) = block[0].split_once('=') else {
+            tainted = true;
+            continue;
+        };
+        let Some(which) = [service.as_str(), socket.as_str()]
+            .iter()
+            .position(|&asked| asked == unit)
+        else {
+            // An Id of a unit systemd wasn't asked of: the reading is no account of the two.
+            tainted = true;
+            continue;
+        };
+        named[which] += 1;
+        // The block's properties: each of the three systemd was asked of, at most once.
+        let mut load = None;
+        let mut active = None;
+        let mut file = None;
+        for line in &block[1..] {
+            match line.split_once('=') {
+                Some(("LoadState", value)) if load.is_none() => load = Some(value),
+                Some(("ActiveState", value)) if active.is_none() => active = Some(value),
+                Some(("UnitFileState", value)) if file.is_none() => file = Some(value),
+                // A key repeated within the block, a key systemd wasn't asked of, or a line that
+                // isn't a property at all.
+                _ => tainted = true,
+            }
+        }
+        stands[which] |= confirms(active, file);
+        complete[which] &= complete_account(load, active, file);
+    }
+    if stands.iter().any(|&stands| stands) {
+        return Standing::Stands;
+    }
+    if tainted || !(0..2).all(|which| named[which] == 1 && complete[which]) {
+        return Standing::Unknown;
+    }
+    Standing::DoesNotStand
 }
 
 // What the drivers of the VM's Wi-Fi card start on, as their own list has it

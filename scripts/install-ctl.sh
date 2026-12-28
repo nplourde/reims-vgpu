@@ -4,6 +4,7 @@
 # GPU device on this checkout's reims-vgpu.
 #
 #   scripts/install-ctl.sh [--yes] [--update] [--skip-qemu]
+#       [--wireless-choice legacy|upstream|none]
 #   scripts/install-ctl.sh --remove-usb-rule [--yes]
 #
 # The library runs on Vulkan everywhere (on a Mac on Mesa's KosmicKrisp, which
@@ -39,9 +40,9 @@
 #   4. installs reims-ctl with cargo install (into ~/.cargo/bin, or
 #      CARGO_INSTALL_ROOT's bin), which links qemu/current to the QEMU just
 #      built, which matches it, and removes old builds that nothing runs
-#      (__record-install); beside it, on Linux, reims-wifi-radio, the
-#      host's Wi-Fi radio given to a VM (crates/reims-ctl/src/wifi.rs),
-#      with the file capabilities it needs;
+#      (__record-install); beside it, on Linux, where the wireless choice is
+#      legacy, reims-wifi-radio, the host's Wi-Fi radio given to a VM
+#      (crates/reims-ctl/src/wifi.rs), with the file capabilities it needs;
 #   5. installs reims-util beside it, which makes a new x86-64 VM's OpenCore
 #      image and downloads its macOS installer from Apple, where x86-64 VMs
 #      run, and downloads Ambrosia, the arm64 VMs' firmware, where they run.
@@ -59,6 +60,15 @@
 #      there that it did not write as it is.
 #
 # --yes       install what is missing without asking (rustup with -y too)
+# --wireless-choice legacy|upstream|none
+#             on Linux, what the install provisions for wireless: legacy puts
+#             reims-wifi-radio beside reims-ctl, with the capabilities it needs;
+#             upstream puts none of it and prints the command that sets up the
+#             sharing services; none sets nothing up. A first install asks once
+#             on a terminal, and remembers the answer for the next install; an
+#             update keeps the remembered choice, or asks on a terminal too, and
+#             refuses where there is no terminal to ask on. A VM's own
+#             --wireless, --wifi and --bluetooth are unaffected.
 # --update    pull this checkout first (fast-forward only), putting back the
 #             committed Cargo.lock the build rewrote; where the remote branch
 #             was force-pushed, the checkout's commit is kept on a branch
@@ -100,22 +110,45 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The PATH this ran with, which the user's shell has; the build's own puts rustup's first.
 START_PATH="$PATH"
-YES=0 UPDATE=0 SKIP_QEMU=0 REMOVE_USB_RULE=0
-for arg in "$@"; do
-  case "$arg" in
+# The arguments this ran with, kept whole before the loop below shifts them away: the
+# update's self-restart hands them to the new script unchanged, quoting, values and
+# flags and all, where a bare "$@" would arrive empty.
+ORIG_ARGS=("$@")
+YES=0 UPDATE=0 SKIP_QEMU=0 REMOVE_USB_RULE=0 WIRELESS_CHOICE_ARG=''
+# The loop takes every option as often as it is given: --wireless-choice's last value
+# wins, and --yes, --update, --skip-qemu and --remove-usb-rule set 1 each time, so
+# repeating them changes nothing.
+while [ $# -gt 0 ]; do
+  case "$1" in
     --yes | -y) YES=1 ;;
     --update) UPDATE=1 ;;
     --skip-qemu) SKIP_QEMU=1 ;;
     --remove-usb-rule) REMOVE_USB_RULE=1 ;;
+    --wireless-choice)
+      WIRELESS_CHOICE_ARG=${2-}
+      case $WIRELESS_CHOICE_ARG in
+        legacy | upstream | none) shift ;;
+        '') echo "--wireless-choice needs legacy, upstream or none (see --help)" >&2; exit 2 ;;
+        *) echo "--wireless-choice is legacy, upstream or none, not '$WIRELESS_CHOICE_ARG' (see --help)" >&2; exit 2 ;;
+      esac
+      ;;
+    --wireless-choice=*)
+      WIRELESS_CHOICE_ARG=${1#*=}
+      case $WIRELESS_CHOICE_ARG in
+        legacy | upstream | none) ;;
+        *) echo "--wireless-choice is legacy, upstream or none, not '$WIRELESS_CHOICE_ARG' (see --help)" >&2; exit 2 ;;
+      esac
+      ;;
     -h | --help)
       sed -n '2,/^set -euo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
-      echo "unknown option: $arg (see --help)" >&2
+      echo "unknown option: $1 (see --help)" >&2
       exit 2
       ;;
   esac
+  [ $# -eq 0 ] || shift
 done
 # Unset, or anything but 1, the host's checks run.
 SKIP_HOST_CHECKS=0
@@ -437,14 +470,230 @@ if [[ $UPDATE == 1 ]]; then
     # bash reads on from the file it opened, which the move replaced: where the
     # move changed this script, the new one runs the update instead, its pull
     # then a no-op, so its dependencies and QEMU options reach this update.
+    # It runs with the arguments this one ran with, ORIG_ARGS, kept whole before
+    # the parse loop above shifted them away.
     if ! git -C "$ROOT" diff --quiet "$start" HEAD -- scripts/install-ctl.sh; then
       say "The update changed scripts/install-ctl.sh: running the new one"
-      exec bash "$0" "$@"
+      exec bash "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
     fi
   else
     warn "the checkout's branch tracks no remote branch: building it as it is"
   fi
 fi
+
+# ------------------------------------------------------------------ wireless choice
+
+# wireless_marker: where reims-ctl keeps the choice an install remembered for
+# the next one (crates/reims-ctl/src/wireless.rs, remembered and
+# remember_choice): REIMS_CTL_CONFIG_DIR's own when it is set -- taken as it
+# is, as reims-ctl's own config dir takes it: an empty one the file's name
+# alone, relative to this shell's working directory, and one trailing slash
+# stripped so only one joins the name -- else XDG_CONFIG_HOME's reims-ctl
+# folder. The file holds exactly the choice's word, with zero or one terminal
+# line end, and nothing else: any other bytes are no remembered choice.
+wireless_marker() {
+  if [[ ${REIMS_CTL_CONFIG_DIR+set} == set ]]; then
+    if [[ -z $REIMS_CTL_CONFIG_DIR ]]; then
+      printf '%s' wireless-choice
+    else
+      printf '%s' "${REIMS_CTL_CONFIG_DIR%/}/wireless-choice"
+    fi
+  else
+    printf '%s' "$(xdg XDG_CONFIG_HOME .config)/reims-ctl/wireless-choice"
+  fi
+}
+
+# read_wireless_marker: what the marker file says, as "rc form" on one line.
+# rc 0, form empty, where there is no file -- a link with no file behind it has
+# none, and so has a marker whose tree is missing all the way down; 1 with the
+# choice's word where the file holds exactly one of the six forms reims-ctl's
+# writer makes -- the word, with zero or one terminal line end, and nothing
+# else; 3 with the fixed note "invalid format" where it holds anything else --
+# no byte of the file is echoed and no scan of it runs beyond the six short
+# comparisons; and 2 where it cannot be read -- a directory in its place,
+# permissions that refuse the read, an ancestor that keeps the user from it, a
+# link that loops or leads behind one -- which the caller refuses on, never
+# taking for a missing file. reims-ctl reads the same file the same way
+# (wireless.rs, remembered).
+read_wireless_marker() {
+  local marker rc=2 form='' d next closed='' w
+  marker=$(wireless_marker)
+  # Where an ancestor keeps this shell from entering it, the marker behind it
+  # cannot be told missing from unreadable from outside: the walk climbs from
+  # the marker's own directory to the highest level that could not be entered,
+  # and its verdict is that level's -- one its accessible parent can see is
+  # there, and whatever stands behind it is no answer this reader can give;
+  # one not there is a tree that is missing all the way down. The climb ends
+  # where dirname makes no further progress -- the working directory itself,
+  # '.' or '..', or any level dirname maps to itself -- so the walk cannot
+  # circle such a root for ever: it ends there, and the verdict below is the
+  # conservative one, an error rather than a guess at missing.
+  d=$(dirname "$marker")
+  while :; do
+    if (cd -- "$d") 2>/dev/null; then
+      break
+    fi
+    closed=$d
+    if [[ $d == / ]]; then
+      break
+    fi
+    next=$(dirname "$d")
+    if [[ $next == "$d" ]]; then
+      break
+    fi
+    d=$next
+  done
+  if [[ -n $closed ]]; then
+    if [[ -e $closed ]]; then
+      # There, but this shell cannot enter it.
+      rc=2
+    elif [[ -L $closed ]]; then
+      # A broken link above the marker: missing where the link's own tree
+      # resolves and nothing is behind it, and an error -- a loop, or a target
+      # behind a directory that keeps the user from it -- where it does not.
+      if readlink -f -- "$closed" >/dev/null 2>&1; then
+        rc=0
+      else
+        rc=2
+      fi
+    elif [[ $d == "$closed" ]]; then
+      # The walk ended at this very level -- the working directory itself, or
+      # another root dirname maps to itself -- so there is no level above it
+      # this shell entered to tell an absent file from one its stat cannot
+      # reach: the conservative answer, an error rather than a guess at
+      # missing.
+      rc=2
+    else
+      # The walk ended at a level this shell entered above it: that level's
+      # own listing says this one is not there, and nothing stands behind it.
+      rc=0
+    fi
+  elif [[ ! -e $marker && ! -L $marker ]]; then
+    # No file at all: the normal missing.
+    rc=0
+  elif [[ ! -e $marker ]]; then
+    # A link with nothing behind it: missing where readlink can resolve the
+    # link's own tree, and an error -- a loop, a target behind a directory that
+    # keeps the user from it, a tree wholly missing -- where it cannot.
+    if readlink -f -- "$marker" >/dev/null 2>&1; then
+      rc=0
+    else
+      rc=2
+    fi
+  elif [[ ! -f $marker ]]; then
+    # Not a regular file: a directory, a device, ...
+    rc=2
+  elif [[ ! -r $marker ]]; then
+    # Permissions keep the read.
+    rc=2
+  else
+    # The six forms reims-ctl's writer makes are the choice; anything else is
+    # noted and not trusted. cmp's own trouble (its 2) is no form's answer
+    # either: an error, never invalid content.
+    rc=3
+    for w in legacy upstream none; do
+      if cmp -s <(printf '%s' "$w") "$marker"; then
+        form=$w
+        rc=1
+        break
+      elif [[ $? == 2 ]]; then
+        rc=2
+        break
+      elif cmp -s <(printf '%s\n' "$w") "$marker"; then
+        form=$w
+        rc=1
+        break
+      elif [[ $? == 2 ]]; then
+        rc=2
+        break
+      fi
+    done
+    if [[ $rc == 3 ]]; then
+      # A fixed note, never the file's own bytes: nothing of the file is
+      # echoed, and no scan of it runs beyond the six short comparisons.
+      form='invalid format'
+    fi
+  fi
+  printf '%s %s\n' "$rc" "$form"
+  return 0
+}
+
+# ask_wireless_choice: the question, and the answer to it in WIRELESS_CHOICE,
+# with WIRELESS_RECORD 1 where the user answered. A terminal's input: an answer
+# that is none of the three is asked again, and input that closes before an
+# answer is a 1, which leaves the choice to the caller.
+ask_wireless_choice() {
+  local answer
+  echo "How should this host's wireless reach VMs?"
+  echo "  legacy    the host's Wi-Fi helper, reims-wifi-radio, installed with"
+  echo "            the capabilities it needs; a VM asks for it with --wifi"
+  echo "  upstream  the sharing services reims-ctl bluetooth-sharing install"
+  echo "            sets up; this install prints that command and sets up no"
+  echo "            new service; a service an older install left is renewed"
+  echo "            as it always has been"
+  echo "  none      nothing set up; a VM can still be given the host's radio"
+  echo "            in its own config"
+  while true; do
+    read -r -p "legacy, upstream or none? " answer || return 1
+    case $answer in
+      legacy | upstream | none)
+        WIRELESS_CHOICE=$answer
+        WIRELESS_RECORD=1
+        return 0
+        ;;
+      *) echo "Please answer legacy, upstream or none." ;;
+    esac
+  done
+}
+
+# decide_wireless_choice: what this install provisions for wireless, in
+# WIRELESS_CHOICE (legacy, upstream or none), and whether the record at the end
+# names the choice (WIRELESS_RECORD). On Linux alone: an explicit
+# --wireless-choice wins, before the marker file is read, so it replaces a
+# remembered one whatever that held; a choice reims-ctl remembers is reused,
+# its file read exactly (read_wireless_marker): one that cannot be read refuses
+# with an error naming it, one that holds anything but the exact word is noted
+# and the choice asked for. A terminal is asked once, an update included, as
+# reims-ctl update hands it this script's standard input. Where there is no
+# terminal to ask on the install refuses rather than guessing, an update
+# naming the option with its own --update, as reims-ctl update runs this with
+# --update alone and cannot pass the option. Off Linux there is no choice to
+# make: the variables stay unset, and the install runs as it has.
+decide_wireless_choice() {
+  [[ $OS == Linux ]] || return 0
+  if [[ -n $WIRELESS_CHOICE_ARG ]]; then
+    WIRELESS_CHOICE=$WIRELESS_CHOICE_ARG
+    WIRELESS_RECORD=1
+    return 0
+  fi
+  local marker marker_info rc saved
+  marker=$(wireless_marker)
+  marker_info=$(read_wireless_marker)
+  rc=${marker_info%% *}
+  saved=${marker_info#* }
+  case $rc in
+    0) ;;
+    1)
+      WIRELESS_CHOICE=$saved
+      WIRELESS_RECORD=0
+      return 0
+      ;;
+    2)
+      die "cannot read $marker: the wireless choice's file is not one this install can read: give it back to the user, or remove it and run again -- a remembered choice is only legacy, upstream or none"
+      ;;
+    *)
+      warn "$marker does not hold legacy, upstream or none: an invalid format -- exactly one of those three words, with at most a single terminal line end -- so this install asks instead of trusting it"
+      ;;
+  esac
+  if [[ -t 0 ]]; then
+    ask_wireless_choice && return 0
+  fi
+  if [[ $UPDATE == 1 ]]; then
+    die "no wireless choice: this update cannot ask, and none is remembered: run $SELF --update --wireless-choice legacy (or upstream, or none; see --help), or from a terminal, where it asks"
+  fi
+  die "no wireless choice: this install cannot ask, and none is remembered: run $SELF --wireless-choice legacy (or upstream, or none; see --help), or from a terminal, where it asks"
+}
+decide_wireless_choice
 
 # ------------------------------------------------------------------ line ends
 
@@ -1202,7 +1451,9 @@ install_ctl() { # its crate
 (cd "$ROOT" && CARGO_TARGET_DIR="$BUILDS/ctl-target" cargo build --release --locked --quiet --manifest-path crates/reims-ctl-gui/Cargo.toml)
 # Build the radio helper before replacing either launcher program too. A failed
 # helper build must leave the installed launcher and its recorded QEMU together.
-if [[ $WINDOWS != 1 ]]; then
+# The wireless choices that set none up skip it and the install below, leaving
+# whatever helper is there as it is.
+if [[ $WINDOWS != 1 && ${WIRELESS_CHOICE:-} != upstream && ${WIRELESS_CHOICE:-} != none ]]; then
   say "Building reims-wifi-radio"
   WIFI_BIN="$(dirname "$BIN")/reims-wifi-radio"
   WIFI_TARGET="$CACHE/wifi-target"
@@ -1220,8 +1471,10 @@ replacing "$BIN" install_ctl reims-ctl
 # interface's state, CAP_NET_RAW to put 802.11 frames on the air - which only root may
 # set on a file: asked for once with sudo. Where they are not set the helper cannot touch
 # the radio, and a VM with --wifi ends its start with the helper's log (wifi.rs), not a
-# broken VM.
-if [[ $WINDOWS != 1 ]]; then
+# broken VM. The choices that set none up skip this too, as they skip the build
+# above: an install of upstream or none leaves the helper, and its capabilities,
+# to whatever is there.
+if [[ $WINDOWS != 1 && ${WIRELESS_CHOICE:-} != upstream && ${WIRELESS_CHOICE:-} != none ]]; then
   # File capabilities live on the file and go with any rewrite of it, so an update whose
   # helper did not change leaves the installed one - and its capabilities, and the sudo
   # that set them - alone. A changed one goes in by rename, which a running helper
@@ -1280,6 +1533,12 @@ replacing "$GUI" install_ctl reims-ctl-gui
 # downloading an installer).
 record=(--repo "$ROOT" --qemu "$QEMU_DIR")
 [[ $WINDOWS == 0 ]] || record=(--repo "$(cygpath -w "$ROOT")" --qemu "$(cygpath -w "$QEMU_DIR")" --shell "$(cygpath -w "$BASH")")
+# The record names the wireless choice only where this install resolved one
+# explicitly -- a --wireless-choice flag, or a terminal's answer -- not a
+# remembered choice it reused (decide_wireless_choice).
+if [[ ${WIRELESS_RECORD:-0} == 1 ]]; then
+  record+=(--wireless-choice "$WIRELESS_CHOICE")
+fi
 # On Windows reims-ctl builds reims-util there, not in its cache.
 [[ $WINDOWS == 0 ]] || letters_fit "$CACHE" || export CARGO_TARGET_DIR="$(cygpath -w "$BUILDS")"
 replacing "$(dirname "$BIN")/reims-util$EXE" "$BIN" __record-install "${record[@]}" --commit "$COMMIT"
@@ -1329,5 +1588,16 @@ echo "  reims-ctl help       the same from a shell"
 echo "  QEMU                 $(shown "$QEMU_DIR")"
 echo
 [[ $WINDOWS == 1 ]] || mac_gpu_note
+if [[ ${WIRELESS_CHOICE:-} == upstream ]]; then
+  echo
+  echo "Wireless, the upstream way: this install set up no new service for VMs'"
+  echo "wireless, and left any helper that was there as it was. To share this"
+  echo "host's Bluetooth and Wi-Fi (AirDrop's AWDL) with VMs through the"
+  echo "host's own sharing services, run -- it asks for your password, and"
+  echo "installs the services once:"
+  echo "  reims-ctl bluetooth-sharing install"
+  echo "The programs it installs are beside the QEMU build above. A VM asks for"
+  echo "them with --wireless in its own config."
+fi
 check_note "$BIN"
 [[ -z ${kernel_note:-} ]] || warn "$kernel_note"

@@ -72,12 +72,15 @@ build() {
     # The toolchain rust-toolchain.toml pins, through Arch Linux's rustup.
     (cd "$src" && rustup toolchain install)
     # install-ctl.sh into a staging directory, as the release workflow runs it, and the binaries'
-    # version line the release's (crates/reims-ctl/build.rs).
+    # version line the release's (crates/reims-ctl/build.rs). The wireless choice is none: this
+    # builds the package's programs, it provisions no radios of the build host, and the choice the
+    # install remembers lands in the staging directory's own config -- not the build operator's, and
+    # not in the package, whose `package` reads only the staging data and cargo roots.
     REIMS_INSTALL_SKIP_HOST_CHECKS=1 \
         XDG_DATA_HOME="$srcdir/stage/data" XDG_CACHE_HOME="$srcdir/stage/cache" \
         CARGO_INSTALL_ROOT="$srcdir/stage/cargo" CARGO_TARGET_DIR="$srcdir/target" \
-        REIMS_VGPU_VERSION="$REIMSOS_VERSION" \
-        "$src/scripts/install-ctl.sh" --yes
+        REIMS_VGPU_VERSION="$REIMSOS_VERSION" REIMS_CTL_CONFIG_DIR="$srcdir/stage/config" \
+        "$src/scripts/install-ctl.sh" --yes --wireless-choice none
     "$src/.github/release.sh" package linux-x86_64 "$REIMSOS_VERSION" "$srcdir/stage" "$srcdir/out"
 }
 

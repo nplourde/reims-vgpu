@@ -127,6 +127,22 @@ pub fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     o.open(path)
 }
 
+// A test's fault ([`fail_the_write`]), on the thread that asked for it: set before the write
+// that should fail, consulted by that write's step alone and taken by it. Test builds only.
+#[cfg(test)]
+thread_local! {
+    static FAIL_THE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next write through [`replace`] on this thread fail at its write step, as a full
+/// disk would: the file keeps what it held, and nothing is left beside it. A test's seam for a
+/// failed save -- a directory's mode cannot make the failure, as root writes into a read-only
+/// directory all the same -- compiled in test builds alone.
+#[cfg(test)]
+pub fn fail_the_write() {
+    FAIL_THE_WRITE.with(|f| f.set(true));
+}
+
 /// [`replace`], through the file `new` makes beside `file`.
 fn replace_through(
     file: &Path,
@@ -137,6 +153,10 @@ fn replace_through(
     let tmp = beside(file);
     let written = new(&tmp)
         .and_then(|mut f| {
+            #[cfg(test)]
+            if FAIL_THE_WRITE.with(|f| f.replace(false)) {
+                return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+            }
             std::io::Write::write_all(&mut f, bytes)?;
             reims_restore::sys::synced(&f)
         })

@@ -6,11 +6,13 @@
 #       HEAD's version: its committer date in UTC and the first 7 characters of its hash,
 #       2026-12-05.c5bc54c, as reims-ctl's build reads it (crates/reims-ctl/src/build_version.rs).
 #   .github/release.sh install
-#       scripts/install-ctl.sh --yes, as a user installs reims-vgpu, into the directories the
-#       environment names, with a stand-in for sudo first on the PATH that tells what it is asked:
-#       the install may have sudo install its packages, which it says first, and nothing else. On
-#       Windows then scripts/install.ps1's dry run, where symbolic links can be made and where
-#       they cannot (Developer Mode off).
+#       scripts/install-ctl.sh --yes --wireless-choice none, as a user installs reims-vgpu, into
+#       the directories the environment names: the rehearsal builds the artifacts a release ships,
+#       it provisions no radios of the runner, and the choice it remembers lands in a directory of
+#       the run's own, not the runner account's config. With a stand-in for sudo first on the PATH
+#       that tells what it is asked: the install may have sudo install its packages, which it says
+#       first, and nothing else. On Windows then scripts/install.ps1's dry run, where symbolic
+#       links can be made and where they cannot (Developer Mode off).
 #   .github/release.sh package PLATFORM VERSION STAGE OUT
 #       The archive of what scripts/install-ctl.sh installed into STAGE (its XDG_DATA_HOME is
 #       STAGE/data, its CARGO_INSTALL_ROOT STAGE/cargo), written into OUT as
@@ -31,10 +33,12 @@
 #       (on arm64 hosts, whose VMs are made from an IPSW).
 #   .github/release.sh routes ARCHIVE PLATFORM VERSION STAGE
 #       This commit built as a user builds it, with no version given, so each build reads it from
-#       git: by scripts/install-ctl.sh --skip-qemu, keeping the QEMU STAGE holds, and then by that
-#       install's `reims-ctl update`, in folders whose name has a space, an apostrophe and a letter
-#       outside ASCII, as a user's name can bring them. Their reims-ctl must print ARCHIVE's
-#       version line, VERSION's, and neither may run sudo.
+#       git: by scripts/install-ctl.sh --skip-qemu --wireless-choice none, keeping the QEMU STAGE
+#       holds, and then by that install's `reims-ctl update`, which runs the installer with
+#       --update alone and so reads back the choice the staged install remembered in a directory
+#       of this run's own. In folders whose name has a space, an apostrophe and a letter outside
+#       ASCII, as a user's name can bring them. Their reims-ctl must print ARCHIVE's version line,
+#       VERSION's, and neither may run sudo.
 #   .github/release.sh repository REPO DIR
 #       Copies into DIR what a release carries of Reims OS's packages, from REPO,
 #       os/build-pkgs.sh's repository, checked against its SHA256SUMS: the three packages, and the
@@ -887,7 +891,7 @@ sudo_only() {
 }
 
 user_install() {
-  local log out missing want
+  local log cfg out missing want
   # QEMU reads DMGs compressed with bzip2 by libbz2, which not every distribution has under one
   # name (LINUX_LIBRARIES): with the link of the shared one gone, QEMU's build links Debian's static
   # libbz2.a into its programs.
@@ -896,7 +900,14 @@ user_install() {
     sudo rm "$(dpkg -L libbz2-dev | grep '/libbz2\.so$')"
   fi
   log=$(mktemp "$(unix "${RUNNER_TEMP:-/tmp}")/sudo-log.XXXXXX")
-  sudo_told "$log" bash "$ROOT/scripts/install-ctl.sh" --yes
+  # The install's wireless choice is none: this rehearsal builds the artifacts a release ships, it
+  # provisions no radios of the runner. The marker the install remembers the choice at lands in a
+  # directory of this run's own, not the runner account's config.
+  cfg=$(mktemp -d "$(unix "${RUNNER_TEMP:-/tmp}")/config.XXXXXX")
+  (
+    export REIMS_CTL_CONFIG_DIR="$(native "$cfg")"
+    sudo_told "$log" bash "$ROOT/scripts/install-ctl.sh" --yes --wireless-choice none
+  )
   # apt's lists and packages, in the one sudo that offer_missing runs.
   sudo_only "$log" 'sh -c apt-get update && apt-get install -y "\$@" sh .+'
   echo "install: sudo ran $(wc -l <"$log" | tr -d ' ') times, for the packages alone"
@@ -928,13 +939,19 @@ routes() { # ARCHIVE PLATFORM VERSION STAGE
   # A user's builds, in this checkout: no version given, the host's checks skipped as the
   # staged install skipped them, and the staged install's QEMU, which install-ctl.sh records.
   unset REIMS_VGPU_VERSION
-  export REIMS_INSTALL_SKIP_HOST_CHECKS=1 XDG_DATA_HOME CARGO_INSTALL_ROOT XDG_CACHE_HOME
+  export REIMS_INSTALL_SKIP_HOST_CHECKS=1 XDG_DATA_HOME CARGO_INSTALL_ROOT XDG_CACHE_HOME \
+    REIMS_CTL_CONFIG_DIR
   XDG_DATA_HOME=$(native "$stage/data")
   CARGO_INSTALL_ROOT=$(native "$dir/cargo")
   # install-ctl.sh with a cache of its own, so it builds reims-ctl from nothing.
   XDG_CACHE_HOME=$(native "$dir/cache")
-  echo "::group::scripts/install-ctl.sh --yes --skip-qemu"
-  sudo_told "$log" bash "$ROOT/scripts/install-ctl.sh" --yes --skip-qemu
+  # The wireless choice is none: these builds rehearse the artifacts a release ships, they
+  # provision no radios of the runner. The marker the install remembers the choice at stays in
+  # this run's directory, and the update below, which runs install-ctl.sh --update alone as
+  # reims-ctl update does, reads that same directory back instead of asking.
+  REIMS_CTL_CONFIG_DIR=$(native "$dir/config")
+  echo "::group::scripts/install-ctl.sh --yes --skip-qemu --wireless-choice none"
+  sudo_told "$log" bash "$ROOT/scripts/install-ctl.sh" --yes --skip-qemu --wireless-choice none
   sudo_only "$log" 'none'
   echo "::endgroup::"
   install=$("$dir/cargo/bin/reims-ctl$exe" --version)

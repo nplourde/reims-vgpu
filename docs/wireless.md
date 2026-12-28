@@ -234,6 +234,29 @@ you've renewed it.
 If your computer has only one of Wi-Fi and Bluetooth, the VM gets that one, and `reims-ctl show mac`
 says why it has no other. `reims-ctl set mac --wireless false` turns it off.
 
+## When a VM asks for the radio directly
+
+A VM can be given your computer's radio itself, rather than shared through the services above:
+`reims-ctl set mac --wifi host` gives it the host's Wi-Fi radio
+([qemu.md](qemu.md#x86-64-macos-guests-wi-fi)), and `--bluetooth host` its Bluetooth adapter
+([qemu.md](qemu.md#x86-64-macos-guests-bluetooth)). The guest and the sharing services then use
+the same hardware, and may contend for it.
+
+On a Linux host, at such a VM's start, `reims-ctl` asks systemd once per service what its units
+stand at — AirDrop's `reims-vgpu-awdl-radio` and the Bluetooth service's `reims-vgpu-bt-arbiter`,
+each with its `.service` and `.socket` — and warns where a unit is enabled or active: that the two
+may contend for the radio or adapter, that the guest's Wi-Fi or Bluetooth may not work, and the
+`systemctl status` command to see what the service does. Where systemd gives no complete account,
+the VM is told the check could not run, and no claim is made either way. Where nothing stands,
+nothing is said. A VM whose install chose the upstream services is told that first
+([the wireless choice](install-from-source.md#the-wireless-choice)).
+
+The warning is a warning: the VM starts all the same, and nothing is stopped, disabled or removed.
+A start prints it before it runs QEMU, the interface shows it in the VM's view, and a report lists
+it. The answer is kept for 5 seconds per VM, as the interface asks each second of the VM it shows:
+a service enabled or started within those seconds may go unnoticed. That keeping is a trade for the
+interface's speed — not a lock on the hardware, and no necessity of the check itself.
+
 ## AirPlay to the VM
 
 Where a VM has AirDrop, another Mac can show its screen in it by AirPlay, if the VM is an Intel Mac VM

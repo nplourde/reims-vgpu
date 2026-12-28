@@ -614,6 +614,11 @@ pub enum Cmd {
         /// The bash that ran the install, which `update` runs it in again: on Windows, MSYS2's.
         #[arg(long)]
         shell: Option<PathBuf>,
+        /// What the installer resolved for VMs' wireless, remembered for the next install
+        /// (wireless::Choice); the script passes it where the install resolved one explicitly, a
+        /// flag or a terminal's answer, and not a remembered choice it reused.
+        #[arg(long, value_enum)]
+        wireless_choice: Option<crate::wireless::Choice>,
     },
 }
 
@@ -2156,42 +2161,49 @@ pub fn main(cli: Cli) -> Result<i32> {
             qemu,
             commit,
             shell,
+            wireless_choice,
         } => {
             if let Some(qemu) = &qemu {
                 install::take_qemu(qemu)?;
             }
             // The record names the install's commit once the steps below are done
             // (install::Install::save_around), so a failed one leaves `update` to run again.
-            install::Install {
-                repo: repo.clone(),
-                commit,
-                qemu: qemu.unwrap_or_default(),
-                installed_at: runtime::now_stamp("%Y-%m-%d %H:%M:%S %z"),
-                shell: shell.unwrap_or_default(),
-            }
-            .save_around(|| {
-                // What an arm64 VM boots on, so its first start needs no network (ambrosia.rs).
-                if Profile::supported_on(host).contains(&Profile::VmappleArm64)
-                    && !crate::ambrosia::is_kept()
-                {
-                    println!(
-                        "==> Downloading Ambrosia {}, the arm64 VMs' firmware",
-                        crate::ambrosia::VERSION
-                    );
-                    crate::ambrosia::image()?;
+            // What the installer resolved for VMs' wireless (scripts/install-ctl.sh,
+            // decide_wireless_choice) is remembered for the next install once those steps
+            // succeeded, and only where the script resolved one explicitly: a failed install
+            // leaves no choice remembered, and a failed save is an error acted on here.
+            crate::wireless::remember_install_choice(wireless_choice, || {
+                install::Install {
+                    repo: repo.clone(),
+                    commit,
+                    qemu: qemu.unwrap_or_default(),
+                    installed_at: runtime::now_stamp("%Y-%m-%d %H:%M:%S %z"),
+                    shell: shell.unwrap_or_default(),
                 }
-                // What makes a new x86-64 VM's OpenCore image and installer, and on any host one
-                // already beside reims-ctl, moved to the commit reims-ctl pins (reims_util.rs).
-                if host.default_profile() == Some(Profile::Q35X86_64)
-                    || reims_util::beside().is_some()
-                {
-                    println!(
-                        "==> Installing reims-util at {} (cargo install)",
-                        &reims_util::REV[..7]
-                    );
-                    reims_util::install(&repo)?;
-                }
-                Ok(())
+                .save_around(|| {
+                    // What an arm64 VM boots on, so its first start needs no network (ambrosia.rs).
+                    if Profile::supported_on(host).contains(&Profile::VmappleArm64)
+                        && !crate::ambrosia::is_kept()
+                    {
+                        println!(
+                            "==> Downloading Ambrosia {}, the arm64 VMs' firmware",
+                            crate::ambrosia::VERSION
+                        );
+                        crate::ambrosia::image()?;
+                    }
+                    // What makes a new x86-64 VM's OpenCore image and installer, and on any host one
+                    // already beside reims-ctl, moved to the commit reims-ctl pins (reims_util.rs).
+                    if host.default_profile() == Some(Profile::Q35X86_64)
+                        || reims_util::beside().is_some()
+                    {
+                        println!(
+                            "==> Installing reims-util at {} (cargo install)",
+                            &reims_util::REV[..7]
+                        );
+                        reims_util::install(&repo)?;
+                    }
+                    Ok(())
+                })
             })?;
             crate::app_entry::install();
             Services::here().renew(&mut |line| println!("{line}"));
@@ -6692,6 +6704,50 @@ mod tests {
             "{refused:#}"
         );
         assert_eq!(saved(), before);
+    }
+
+    /// The installer passes the wireless choice it resolved to `record-install`, as one of the
+    /// three words, and only where it resolved one explicitly: a `--wireless-choice` flag or a
+    /// terminal's answer. A remembered choice it reused passes no option at all, and a word that
+    /// isn't one of the three is refused, as the installer's script refuses it too.
+    #[test]
+    fn record_install_takes_the_wireless_choice_or_none() {
+        use crate::wireless::Choice;
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["reims-ctl", "__record-install", "--repo", "/r"];
+            argv.extend_from_slice(extra);
+            match Cli::try_parse_from(argv).unwrap().command {
+                Some(Cmd::RecordInstall {
+                    wireless_choice, ..
+                }) => wireless_choice,
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(
+            parse(&["--wireless-choice", "legacy"]),
+            Some(Choice::Legacy)
+        );
+        assert_eq!(
+            parse(&["--wireless-choice", "upstream"]),
+            Some(Choice::Upstream)
+        );
+        assert_eq!(parse(&["--wireless-choice", "none"]), Some(Choice::None));
+        assert_eq!(
+            parse(&["--wireless-choice=upstream"]),
+            Some(Choice::Upstream)
+        );
+        for bad in [
+            vec!["--wireless-choice"],
+            vec!["--wireless-choice", "Legacy"],
+            vec!["--wireless-choice", ""],
+            vec!["--wireless-choice=bogus"],
+            vec!["--wireless-choice="],
+        ] {
+            let mut argv = vec!["reims-ctl", "__record-install", "--repo", "/r"];
+            argv.extend_from_slice(&bad);
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        }
     }
 
     /// On Windows, `create` and `set` given a forward on every interface say, once, that other
